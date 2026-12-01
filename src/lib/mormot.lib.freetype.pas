@@ -244,6 +244,9 @@ type
   TFreeTypeFontFace = class(TInterfacedObject, IFontFace)
   protected
     fFont: PFreeTypeFont;
+    fHmtx: TFontHmtx;
+    fHmtxRead: integer; // 0 = not read yet, 1 = read, -1 = no hmtx
+    function HasHmtx: boolean;
   public
     /// take ownership of Font
     constructor Create(Font: PFreeTypeFont);
@@ -662,6 +665,20 @@ begin
   result := true;
 end;
 
+function TFreeTypeFontFace.HasHmtx: boolean;
+begin
+  // FT_Load_Glyph takes the advance of a component flagged USE_MY_METRICS
+  // (Verdana's glyph 380: 1296, its hmtx 1291) - hmtx is what the embedded
+  // program says, so what /Widths and /W have to say
+  if fHmtxRead = 0 then
+    if (fFont <> nil) and
+       FontHmtxLoad(GetFontData, fHmtx) then
+      fHmtxRead := 1
+    else
+      fHmtxRead := -1;
+  result := fHmtxRead > 0;
+end;
+
 function TFreeTypeFontFace.GetCharAbcWidths(FirstChar, LastChar: cardinal;
   out Widths: TFontCharAbcArray): boolean;
 var
@@ -718,7 +735,12 @@ begin
     begin
       if code <= high(byte) then
         code := WinAnsiConvert.AnsiToWide[code];
-      loaded := FreeType.LoadChar(ctx^.Face, code, FT_LOAD_NO_SCALE) = 0;
+      // as FT_Load_Char: without a charmap, the code is the glyph index
+      if PFT_FaceRec(ctx^.Face)^.charmap = nil then
+        glyph := code
+      else
+        glyph := FreeType.GetCharIndex(ctx^.Face, code);
+      loaded := FreeType.LoadGlyph(ctx^.Face, glyph, FT_LOAD_NO_SCALE) = 0;
     end;
     if loaded then
     begin
@@ -738,9 +760,17 @@ begin
       // enough to break ISO 14289-1 7.21.5, which allows 1. Scale the
       // advance once, and give abcB whatever the two bearings leave over, so
       // the sum is exact by construction.
-      total := ScaleDesignUnit(adv, ctx^.UnitsPerEM);
+      if HasHmtx then
+        total := FontHmtxAdvance(fHmtx, glyph, 1000)
+      else
+        total := ScaleDesignUnit(adv, ctx^.UnitsPerEM);
       a := ScaleDesignUnit(lsb, ctx^.UnitsPerEM);
       c := ScaleDesignUnit(rsb, ctx^.UnitsPerEM);
+      if total < a + c then
+      begin
+        a := 0; // bearings wider than the advance: only the sum is used
+        c := 0;
+      end;
       Widths[i].abcA := a;
       Widths[i].abcB := cardinal(total - a - c);
       Widths[i].abcC := c;
@@ -752,15 +782,18 @@ end;
 function TFreeTypeFontFace.GetGlyphAdvance(Glyph: cardinal;
   out Advance: integer): boolean;
 begin
-  // design units scaled once, as GetCharAbcWidths scales the advance
+  // the hmtx advance (or the design units) scaled once, as GetCharAbcWidths
   result := false;
   Advance := 0;
   if (fFont = nil) or
      (FreeType.LoadGlyph(fFont^.Face, Glyph, FT_LOAD_NO_SCALE) <> 0) then
     exit;
-  Advance := ScaleDesignUnit(
-    PFT_GlyphSlotRec(PFT_FaceRec(fFont^.Face)^.glyph)^.metrics.horiAdvance,
-    fFont^.UnitsPerEM);
+  if HasHmtx then
+    Advance := FontHmtxAdvance(fHmtx, Glyph, 1000) // as GetCharAbcWidths
+  else
+    Advance := ScaleDesignUnit(
+      PFT_GlyphSlotRec(PFT_FaceRec(fFont^.Face)^.glyph)^.metrics.horiAdvance,
+      fFont^.UnitsPerEM);
   result := true;
 end;
 

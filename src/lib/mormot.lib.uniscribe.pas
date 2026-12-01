@@ -384,12 +384,18 @@ type
   /// Windows GDI implementation of IFontFace
   // - owns its HFONT, and a memory device context it is selected into, made
   // when first needed - Handle is the HFONT
+  // - the advances are those of the hmtx table, scaled once to the size of
+  // the font (FontHmtxAdvance), as the FreeType backend gives them
   TGdiFontFace = class(TInterfacedObject, IFontFace)
   protected
     fFont: HFONT;
     fDC: HDC;
     fOldFont: HGDIOBJ;
+    fHmtx: TFontHmtx;
+    fPixels: integer; // the em in pixels; 0 = not read yet, -1 = no hmtx
+    fSymbol: boolean;
     function DC: HDC;
+    function HasHmtx: boolean;
   public
     /// take ownership of Font
     constructor Create(Font: HFONT);
@@ -538,6 +544,54 @@ begin
   result := fDC;
 end;
 
+const
+  /// GetGlyphIndicesW() flag: unmapped code points come back as $ffff
+  // - without it they resolve to glyph 0, which would keep .notdef for them
+  GGI_MARK_NONEXISTING_GLYPHS = 1;
+
+// not declared by the FPC windows unit nor by Delphi 7
+function GetGlyphIndicesW(DC: HDC; Str: PWideChar; Count: integer;
+  Glyphs: PWord; Flags: cardinal): cardinal; stdcall;
+  external 'gdi32.dll' name 'GetGlyphIndicesW';
+
+// not declared by the FPC windows unit, nor as such by Delphi 7
+function GetGlyphIndicesA(DC: HDC; Str: PAnsiChar; Count: integer;
+  Glyphs: PWord; Flags: cardinal): cardinal; stdcall;
+  external 'gdi32.dll' name 'GetGlyphIndicesA';
+
+// the charset of the face selected into DC - its own name, to depend on
+// no declaration of the RTL
+function GdiTextCharset(DC: HDC): integer; stdcall;
+  external 'gdi32.dll' name 'GetTextCharset';
+
+// gdi32 since Windows 2000; FPC's Windows unit leaves it commented out
+function GetCharABCWidthsI(DC: HDC; giFirst, cgi: cardinal; pgi: PWord;
+  lpabc: PABC): BOOL; stdcall; external 'gdi32.dll' name 'GetCharABCWidthsI';
+
+function TGdiFontFace.HasHmtx: boolean;
+var
+  lf: TLogFontW;
+begin
+  // GDI hints its advances at the size of the font (Verdana's i: 272 at
+  // -1000, hmtx 274), and adds a synthesized bold to the regular program
+  // which is embedded: hmtx it is, at the em of the font in pixels
+  if fPixels = 0 then
+  begin
+    fPixels := -1;
+    if (DC <> 0) and
+       (GetObjectW(fFont, SizeOf(lf), @lf) = SizeOf(lf)) and
+       (lf.lfHeight < 0) and // an em height in pixels, not a cell height
+       (lf.lfWidth = 0) and
+       FontHmtxLoad(GetFontData, fHmtx) then
+    begin
+      fPixels := -lf.lfHeight;
+      // the face GDI selected: Wingdings asked with DEFAULT_CHARSET is one
+      fSymbol := GdiTextCharset(fDC) = SYMBOL_CHARSET;
+    end;
+  end;
+  result := fPixels > 0;
+end;
+
 function TGdiFontFace.Handle: TFontHandle;
 begin
   result := TFontHandle(fFont);
@@ -603,9 +657,13 @@ end;
 function TGdiFontFace.GetCharAbcWidths(FirstChar, LastChar: cardinal;
   out Widths: TFontCharAbcArray): boolean;
 var
-  n: integer;
-  W: array of TABC;
+  n, total: integer;
+  W, G: array of TABC;
   i: integer;
+  chars: RawByteString;
+  glyphs: array of word;
+  wide: SynUnicode;
+  hmtx: boolean;
 begin
   n := integer(LastChar) - integer(FirstChar) + 1;
   if n <= 0 then
@@ -618,21 +676,66 @@ begin
   // ANSI_CHARSET, as the PDF engine creates its fonts, 128..159 resolve to their
   // WinAnsi characters, as the IFontProvider contract requires
   result := GetCharABCWidthsA(DC, FirstChar, LastChar, W[0]);
-  if result then
+  if not result then
+    exit;
+  // the glyphs of the bytes, for their hmtx advance: WinAnsi characters, as
+  // the IFontProvider contract wants them whatever the charset; a symbol
+  // font maps the bytes themselves, as GetCharABCWidthsA; an unmapped one
+  // is .notdef, as a viewer draws it
+  hmtx := HasHmtx and
+          (LastChar <= 255);
+  if hmtx then
   begin
-    SetLength(Widths, n);
-    for i := 0 to n - 1 do
+    SetLength(glyphs, n);
+    if fSymbol then
     begin
-      Widths[i].abcA := W[i].abcA;
-      Widths[i].abcB := W[i].abcB;
-      Widths[i].abcC := W[i].abcC;
+      FastSetRawByteString(chars, nil, n);
+      for i := 0 to n - 1 do
+        PByteArray(chars)[i] := FirstChar + cardinal(i);
+      // one result per byte, or GDI's values
+      hmtx := GetGlyphIndicesA(DC, pointer(chars), n, pointer(glyphs),
+        GGI_MARK_NONEXISTING_GLYPHS) = cardinal(n);
+    end
+    else
+    begin
+      SetLength(wide, n);
+      for i := 0 to n - 1 do
+        PWordArray(wide)[i] := WinAnsiConvert.AnsiToWide[FirstChar + cardinal(i)];
+      // one result per byte, or GDI's values
+      hmtx := GetGlyphIndicesW(DC, pointer(wide), n, pointer(glyphs),
+        GGI_MARK_NONEXISTING_GLYPHS) = cardinal(n);
+    end;
+    if hmtx then
+    begin
+      for i := 0 to n - 1 do
+        if glyphs[i] = $ffff then
+          glyphs[i] := 0;
+      // the bearings of the very glyphs, not of what the charset maps to
+      SetLength(G, n);
+      if GetCharABCWidthsI(DC, 0, n, pointer(glyphs), pointer(G)) then
+        W := G;
+    end;
+  end;
+  SetLength(Widths, n);
+  for i := 0 to n - 1 do
+  begin
+    Widths[i].abcA := W[i].abcA;
+    Widths[i].abcB := W[i].abcB;
+    Widths[i].abcC := W[i].abcC;
+    if not hmtx then
+      continue;
+    total := FontHmtxAdvance(fHmtx, glyphs[i], fPixels);
+    if total >= W[i].abcA + W[i].abcC then
+      Widths[i].abcB := total - W[i].abcA - W[i].abcC
+    else
+    begin
+      // bearings wider than the advance: only the sum is used
+      Widths[i].abcA := 0;
+      Widths[i].abcB := total;
+      Widths[i].abcC := 0;
     end;
   end;
 end;
-
-// gdi32 since Windows 2000; FPC's Windows unit leaves it commented out
-function GetCharABCWidthsI(DC: HDC; giFirst, cgi: cardinal; pgi: PWord;
-  lpabc: PABC): BOOL; stdcall; external 'gdi32.dll' name 'GetCharABCWidthsI';
 
 function TGdiFontFace.GetGlyphAdvance(Glyph: cardinal;
   out Advance: integer): boolean;
@@ -640,10 +743,12 @@ var
   abc: TABC;
 begin
   result := GetCharABCWidthsI(DC, Glyph, 1, nil, @abc);
-  if result then
-    Advance := abc.abcA + integer(abc.abcB) + abc.abcC
+  if not result then
+    Advance := 0
+  else if HasHmtx then
+    Advance := FontHmtxAdvance(fHmtx, Glyph, fPixels) // as GetCharAbcWidths
   else
-    Advance := 0;
+    Advance := abc.abcA + integer(abc.abcB) + abc.abcC;
 end;
 
 function TGdiFontFace.GetFontData(TableTag, Offset: cardinal; Buffer: pointer;
@@ -1030,16 +1135,6 @@ end;
 
 
 { TFontSubSubsetter }
-
-const
-  /// GetGlyphIndicesW() flag: unmapped code points come back as $ffff
-  // - without it they resolve to glyph 0, which would keep .notdef for them
-  GGI_MARK_NONEXISTING_GLYPHS = 1;
-
-// not declared by the FPC windows unit nor by Delphi 7
-function GetGlyphIndicesW(DC: HDC; Str: PWideChar; Count: integer;
-  Glyphs: PWord; Flags: cardinal): cardinal; stdcall;
-  external 'gdi32.dll' name 'GetGlyphIndicesW';
 
 type
   TTtfTableDirectory = packed record

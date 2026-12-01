@@ -10,6 +10,7 @@ unit mormot.lib.core;
    - Font Types: Specification, Metrics, Glyph Widths
    - Font Interfaces: Face, Provider, Enumerator, Shaper, Subsetter
    - Font Files: TrueType Collections
+   - Font Files: Advances of the hmtx Table
    - Registered Font Data
    - Font Services Registration
 
@@ -320,6 +321,41 @@ function ExtractSfntFromTtc(const ATtc: RawByteString;
 function TtcFaceIndex(const Ttc, Face: RawByteString): integer;
 
 
+{ ****************** Font Files: Advances of the hmtx Table }
+
+type
+  /// reads a table of a face, as IFontFace.GetFontData
+  TFontDataReader = function(TableTag, Offset: cardinal; Buffer: pointer;
+    BufferSize: cardinal): cardinal of object;
+
+  /// the glyph advances of a face, as its hmtx table states them
+  // - what an embedded font program says, so what /Widths and /W have to say
+  // (PDF/A 6.2.11.5, PDF/UA 7.21.5) - neither GDI's widths, hinted at the
+  // size of the font and with a synthesized bold, nor FreeType's, taken from
+  // a component flagged USE_MY_METRICS
+  TFontHmtx = record
+    /// the raw hmtx table
+    Hmtx: RawByteString;
+    /// numberOfHMetrics of the hhea table
+    LongMetrics: integer;
+    /// numGlyphs of the maxp table
+    GlyphCount: integer;
+    /// unitsPerEm of the head table
+    UnitsPerEm: integer;
+  end;
+
+/// read the head, hhea, maxp and hmtx tables of a face
+// - false if one is missing or too short: the caller keeps its own advances
+function FontHmtxLoad(const Reader: TFontDataReader;
+  out Metrics: TFontHmtx): boolean;
+
+/// the advance of Glyph, scaled once to Em units per em and rounded
+// - a glyph the face does not have is .notdef, the glyphs after the last
+// long metric share its advance
+function FontHmtxAdvance(const Metrics: TFontHmtx; Glyph: cardinal;
+  Em: integer): integer;
+
+
 { ****************** Registered Font Data }
 
 /// register a font from its bytes, so that the backends find it by its name
@@ -492,6 +528,65 @@ begin
       inc(sum, bswap32(PCardinalArray(dst)^[i]));
     PCardinal(dst + hd + 8)^ := bswap32(cardinal($B1B0AFBA) - sum);
   end;
+end;
+
+
+{ ****************** Font Files: Advances of the hmtx Table }
+
+function ReadFontTable(const Reader: TFontDataReader; Tag: cardinal;
+  Size: integer; out Data: RawByteString): boolean;
+var
+  len: cardinal;
+begin
+  // a table shorter than needed is broken (a reader may go on into the
+  // next one); of a longer one, the bytes needed only
+  result := false;
+  len := Reader(Tag, 0, nil, 0);
+  if (len = FONT_DATA_ERROR) or
+     (len < cardinal(Size)) then
+    exit;
+  FastSetRawByteString(Data, nil, Size);
+  result := Reader(Tag, 0, pointer(Data), Size) = cardinal(Size);
+end;
+
+function BigEndian16(const Data: RawByteString; Offset: PtrInt): integer;
+begin
+  result := (ord(Data[Offset + 1]) shl 8) or ord(Data[Offset + 2]);
+end;
+
+function FontHmtxLoad(const Reader: TFontDataReader;
+  out Metrics: TFontHmtx): boolean;
+var
+  head, hhea, maxp: RawByteString;
+begin
+  // the tags as GetFontData takes them: little-endian 'head', 'hhea'...
+  result := ReadFontTable(Reader, $64616568, 20, head) and
+            ReadFontTable(Reader, $61656868, 36, hhea) and
+            ReadFontTable(Reader, $7078616d, 6, maxp);
+  if not result then
+    exit;
+  Metrics.UnitsPerEm := BigEndian16(head, 18);
+  Metrics.LongMetrics := BigEndian16(hhea, 34);
+  Metrics.GlyphCount := BigEndian16(maxp, 4);
+  // long metrics, then a left side bearing for each glyph after them
+  result := (Metrics.UnitsPerEm > 0) and
+            (Metrics.LongMetrics > 0) and
+            (Metrics.LongMetrics <= Metrics.GlyphCount) and
+            ReadFontTable(Reader, $78746d68, Metrics.LongMetrics * 4 +
+              (Metrics.GlyphCount - Metrics.LongMetrics) * 2, Metrics.Hmtx);
+  if not result then
+    Metrics.Hmtx := '';
+end;
+
+function FontHmtxAdvance(const Metrics: TFontHmtx; Glyph: cardinal;
+  Em: integer): integer;
+begin
+  if Glyph >= cardinal(Metrics.GlyphCount) then
+    Glyph := 0;
+  if Glyph >= cardinal(Metrics.LongMetrics) then
+    Glyph := Metrics.LongMetrics - 1;
+  result := (Int64(BigEndian16(Metrics.Hmtx, Glyph * 4)) * Em +
+    Metrics.UnitsPerEm shr 1) div Metrics.UnitsPerEm;
 end;
 
 
