@@ -195,6 +195,10 @@ function IsStringJson(P: PUtf8Char; len: PtrInt): boolean; overload;
 /// test if the supplied buffer is a valid JSON number with no trailing space
 function IsNumberJson(P: PUtf8Char): boolean;
 
+/// test if the supplied variable is case-sensitive 'null' JSON identifier
+function IsNullJson(const U: RawUtf8): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+
 /// test if the supplied buffer is a valid JSON true/false boolean with no space
 function IsBooleanJson(P: PUtf8Char; V: PBoolean = nil): boolean;
   {$ifdef HASINLINE} inline; {$endif}
@@ -581,6 +585,10 @@ procedure QuotedStrJson(P: PUtf8Char; PLen: PtrInt; var result: RawUtf8;
 function QuotedStrJson(const aText: RawUtf8): RawUtf8; overload;
   {$ifdef HASINLINE}inline;{$endif}
 
+/// append UTF-8 content as JSON-escaped text into a TSynTempAdder instance
+// - P may contain #0 bytes, which are escaped as \u0000
+procedure AdderJsonEscape(var Dest: TSynTempAdder; P, PEnd: PUtf8Char);
+
 const
   FIELDCOUNT_PATTERN: PUtf8Char = '{"fieldCount":'; // PatternLen = 14 chars
   ROWCOUNT_PATTERN: PUtf8Char   = ',"rowCount":';   // PatternLen = 12 chars
@@ -965,7 +973,8 @@ type
   /// event signature for TPreprocAbstract.OnAddDebugComment callback
   TOnPreprocAddDebugComment = procedure(const info: ShortString) of object;
   /// flags used to identify the $(ident) variables stored by TPreprocAbstract
-  TPreprocMarker = (pmTemplate, pmConstNum, pmEscapedString, pmPlainString);
+  TPreprocMarker = (
+    pmTemplate, pmConstNum, pmEscapedString, pmPlainString);
 
   /// abstract class used for JSON or Text pre-processing as $(ident) and $if$
   // - pre-processing logic is properly implemented in mormot.core.fmt.pas
@@ -2649,7 +2658,10 @@ begin // see jtSlash support in GotoEnd()
       repeat
         inc(P);
         if P^ = #0 then
+        begin
+          result := P; // end of input also terminates a line comment
           exit;
+        end;
       until P^ = #10;    // till the end of the line
       P := IgnoreAndGotoNextNotSpace(P);
     end
@@ -3053,7 +3065,8 @@ begin
   end
   else
   begin
-    if jrfTrailingComma in Fmt then
+    if (jrfTrailingComma in Fmt) and
+       (StackCount <> 0) then
       W.AddDirect(',');
     if State = stObjectValue then
       State := stObjectName;
@@ -3436,6 +3449,7 @@ ident:    Value := P;
           W.Add(P^);
           inc(P);
           if (jrfTrailingComma in Fmt) and
+             (StackCount <> 0) and
              not (State in [stObjectNameFirst, stValueFirst]) then
             W.AddDirect(',');
           if State = stObjectValue then
@@ -3637,6 +3651,12 @@ begin
         end;
     end;
   result := false;
+end;
+
+function IsNullJson(const U: RawUtf8): boolean;
+begin
+  result := (pointer(U) <> nil) and
+            (PInteger(U)^ = NULL_LOW);
 end;
 
 function IsConstantOrNumberJson(P: PUtf8Char; len: PtrUInt): boolean;
@@ -5004,6 +5024,39 @@ begin
   QuotedStrJson(pointer(aText), Length(aText), result, '', '');
 end;
 
+procedure AdderJsonEscape(var Dest: TSynTempAdder; P, PEnd: PUtf8Char);
+var
+  b: PUtf8Char;
+  x: PCardinalArray;
+  esc: byte;
+begin
+  if (P = nil) or
+     (PtrUInt(PEnd) <= PtrUInt(P)) then
+    exit;
+  repeat
+    b := P;
+    while (P < PEnd) and
+          (JSON_ESCAPE[byte(P^)] = JSON_ESCAPE_NONE) do
+      inc(P);
+    Dest.Add(b, P - b); // copy unescaped text at once
+    if P >= PEnd then
+      break;
+    esc := JSON_ESCAPE[byte(P^)];
+    if esc <= JSON_ESCAPE_UNICODEHEX then
+    begin
+      x := Dest.Add(6);
+      x[0] := JSON_UHEXC;
+      x[1] := TwoDigitsHexW[P^];
+    end
+    else
+    begin
+      Dest.Add('\');
+      Dest.AddDirect(AnsiChar(esc));
+    end;
+    inc(P);
+  until false;
+end;
+
 function Expect(var P: PUtf8Char; Pattern: PUtf8Char; PatternLen: PtrInt): boolean;
 var
   i: PtrInt;
@@ -5384,15 +5437,12 @@ begin
     else
       W.AddShort4(NULL_LOW);
     exit;
-  end
-  else
-    W.Add('"');
+  end;
   bak := W.CustomOptions;
   if woDateTimeWithZSuffix in Options then
     include(W.fCustomOptions, twoDateTimeWithZ);
-  W.AddDateTime(Value, 'T', #0, WithMS);
+  W.AddDateTime(Value, 'T', '"', WithMS);
   W.CustomOptions := bak;
-  W.AddDirect('"');
 end;
 
 procedure TJsonSaveContext.AddShortBoolean(PS: PShortString; Value: boolean);
@@ -7079,6 +7129,7 @@ function TJsonWriter.AddJsonReformat(Json: PUtf8Char;
 var
   parser: TJsonParser; // reuse the GotoEnd very efficient state machine
   start: PUtf8Char;    // Hjson assume an implicit object
+  level: integer;
 begin
   result := false;
   if Json = nil then
@@ -7092,6 +7143,7 @@ begin
      not Preproc.InheritsFrom(TPreprocAbstract) then
     Preproc := nil;
   parser.InitReformat(Format, self, TPreprocAbstract(Preproc));
+  level := fHumanReadableLevel;
   start := Json;
   if not (start^ in ['{', '[']) then
     start := GotoNextWithoutComment(start);
@@ -7099,6 +7151,8 @@ begin
   begin
     AddDirect('{'); // Hjson may start with an implicit object
     inc(fHumanReadableLevel);
+    parser.Stack[0] := parser.State;
+    parser.StackCount := 1; // account for the opening brace emitted above
     parser.State := stObjectNameFirst;
   end
   else
@@ -7106,6 +7160,13 @@ begin
   result := parser.Reformat(Json);
   if start = nil then // no manual ending } of HJson implicit object
     exit;
+  result := result and
+            (parser.StackCount = 1);
+  if not result then
+  begin
+    fHumanReadableLevel := level;
+    exit; // do not close an incomplete or already-closed implicit object
+  end;
   if (jrfTrailingComma in parser.Fmt) and
      not (parser.State in [stObjectNameFirst, stValueFirst]) then
     AddDirect(',');

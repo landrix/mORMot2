@@ -78,9 +78,17 @@ Event-Driven Network Classes and Functions
 - Low-Level Non-blocking Connections
 - Client or Server Asynchronous Process
 - `THttpAsyncServer` Event-Driven HTTP Server
+
+Used e.g. by `mormot.net.relay`, `mormot.net.proxy` and `mormot.net.rtsphttp` to handle thousands on concurrent streams, with minimal resources, in a cross-platform way.
+
+### mormot.net.proxy
+
+HTTP Server With Proxy and Cache
+- FastCGI Asynchronous Client Connections
+- High Level Web Server Definitions
 - `THttpProxyServer` HTTP Server With Proxy and Cache
 
-Used e.g. by both `mormot.net.relay` and `mormot.net.rtsphttp` to handle thousands on concurrent streams, with minimal resources, in a cross-platform way.
+Serves local folders, remote URIs with memory and disk cache, FastCGI applications (e.g. php-fpm), or custom events, over a `THttpAsyncServer`.
 
 ### mormot.net.ws.core
 

@@ -10,7 +10,6 @@ unit mormot.net.async;
    - Low-Level Non-blocking Connections
    - Client or Server Asynchronous Process
    - THttpAsyncServer Event-Driven HTTP Server
-   - THttpProxyServer HTTP Server With Proxy and Cache
 
   *****************************************************************************
 
@@ -307,6 +306,9 @@ type
       const caller: ShortString); // set connection:=nil and close+GC
     function RawWrite(connection: TPollAsyncConnection;
       var data: PByte; var datalen: integer): boolean;
+    function WriteCore(connection: TPollAsyncConnection;
+      data: pointer; datalen: integer; timeout: integer;
+      closeOnFailure: boolean): boolean;
     function DoAfterWrite(const caller: ShortString;
       connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     procedure ProcessWaitingWrite; // pending soWaitWrite
@@ -490,6 +492,14 @@ type
     // - can be executed from an TAsyncConnection.OnRead method
     function Write(connection: TPollAsyncConnection;
       data: pointer; datalen: integer; timeout: integer = 5000): boolean; override;
+    /// add some data to the asynchronous output buffer of a given connection
+    // - won't close the connection on failure, unlike Write(): the caller owns
+    // closing, e.g. from the OnRead method of another connection
+    // - acquires the connection write lock, and may call AfterWrite() within
+    // this lock if all data could be sent immediately
+    // - returns true if the data was sent or queued
+    function WriteNoClose(connection: TPollAsyncConnection;
+      data: pointer; datalen: integer; timeout: integer): boolean;
   published
     /// how many connections have been handled by the poll, from the beginning
     property Total: integer
@@ -640,8 +650,8 @@ type
     fGCLast, fGCTix1, fGCTix2: integer;
     fOnIdle: array of TOnPollSocketsIdle;
     fThreadClients: record // used by TAsyncClient
-      Count, Timeout: integer;
-      Address, Port: RawUtf8;
+      Count: integer;         // how many clients should be created at startup
+      Address, Port: RawUtf8; // the remote server to connect to
     end;
     function AllThreadsStarted: boolean; virtual;
     procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
@@ -712,7 +722,7 @@ type
     // - will also thread-safely attempt to acquire one of the connection's lock
     // - returns nil if the handle was not found and acquired within WaitTimeoutMS
     function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-      LockWriter: boolean; WaitTimeoutMS: cardinal): pointer;
+      LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0): pointer;
     /// low-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search, since handles are increasing
     // - caller should have called Lock before this method is done
@@ -881,8 +891,9 @@ type
       read fMaxPending write fMaxPending;
   end;
 
-  /// implements thread-pooled high-performance TCP multiple clients
-  // - e.g. to run some load stress tests with optimized resource use
+  /// thread-pooled high-performance multiple TCP clients to a single server
+  // - e.g. to run some load stress tests with optimized resource use, or to
+  // connect to a FastCgi server on localhost (as TFastCgiAsyncConnections)
   // - will use a TAsyncConnection inherited class to maintain connection state
   // of each connected client
   TAsyncClient = class(TAsyncConnections)
@@ -890,11 +901,9 @@ type
     procedure DoExecute; override;
   public
     /// start the TCP client connections, connecting to the supplied IP server
-    constructor Create(const aServer, aPort: RawUtf8;
-      aClientsCount, aClientsTimeoutSecs: integer;
-      const OnStart, OnStop: TOnNotifyThread;
-      aConnectionClass: TAsyncConnectionClass; const ProcessName: RawUtf8;
-      aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
+    constructor Create(const aServer, aPort: RawUtf8; aClientsCount: integer;
+      const OnStart, OnStop: TOnNotifyThread; aConnectionClass: TAsyncConnectionClass;
+      const ProcessName: RawUtf8; aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
       aThreadPoolCount: integer = 1); reintroduce; virtual;
   published
     /// server IP address
@@ -1006,6 +1015,13 @@ type
   end;
   PHttpAsyncClientConnection = ^THttpAsyncClientConnection;
 
+  /// result of trying to append a chunk to an asynchronous HTTP response
+  THttpAsyncChunkResult = (
+    acrClosed,       // no matching open response
+    acrAccepted,     // sent or queued: caller may release its data
+    acrBackpressure, // not queued: retry later (busy or output queue full)
+    acrInvalid);     // invalid pointer or length
+
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
   protected
@@ -1034,14 +1050,15 @@ type
     // handle ifProcessing flag
     procedure OnClose; override;
     // quickly reject incorrect requests (payload/timeout/OnBeforeBody)
-    function DoReject(status: integer;
-      const ExtraHeader: RawUtf8 = ''): TPollAsyncSocketOnReadWrite;
+    function DoReject(status: integer; const ExtraHeader: RawUtf8 = '';
+      E: Exception = nil): TPollAsyncSocketOnReadWrite;
     // implement fServer.OnBodyDownload event - may reject as 415
     function DoBodyDownload: TPollAsyncSocketOnReadWrite; virtual;
     function DecodeHeaders: integer; virtual; // e.g. hfConnectionUpgrade override
     function DoHeaders: TPollAsyncSocketOnReadWrite;
     function DoRequest: TPollAsyncSocketOnReadWrite;
     function DoResponse(res: TPollAsyncSocketOnReadWrite): TPollAsyncSocketOnReadWrite;
+    function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
   public
     /// reuse this instance for a new incoming connection
@@ -1058,13 +1075,23 @@ type
     fAsyncServer: THttpAsyncServer;
     procedure IdleEverySecond; override;
     procedure SetExecuteState(State: THttpServerExecuteState); override;
-    procedure WakeupServerMainThread;
   public
     /// run the HTTP server, listening on a supplied IP port
     constructor Create(const aPort: RawUtf8; const OnStart, OnStop: TOnNotifyThread;
       aConnectionClass: TAsyncConnectionClass; const ProcessName: RawUtf8;
       aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
       aThreadPoolCount: integer); override;
+    /// let an outbound connection be processed by the threads of this server
+    // - aConnection is a new instance of a client class, e.g. for FastCGI
+    // - aSocket should be connected, and in non-blocking mode
+    // - aRequest is sent, then OnRead will receive the response
+    // - returns false on error: aSocket is released, and aConnection is freed
+    // or closed with its OnClose method
+    function StartClient(aConnection: TAsyncConnection; aSocket: TNetSocket;
+      aRequest: pointer; aRequestLen: PtrInt): boolean;
+    /// release the THttpAsyncServer main thread, e.g. for pending writes
+    // - as called by TAsyncConnection.OnAfterWriteSubscribe overriden methods
+    procedure WakeupServerMainThread;
   published
     /// used for hsoBan40xIP has been defined or via Banned.BlackList
     // - indicates e.g. how many accept() have been rejected from their IP
@@ -1126,7 +1153,8 @@ type
     function GetConnectionsActive: cardinal; override;
     function GetExecuteState: THttpServerExecuteState; override;
     function GetBanned: THttpAcceptBan; override;
-    procedure IdleEverySecond; virtual;
+    function LockChunkConnection(Handle: TConnectionAsyncHandle;
+      State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
     // the main thread will Send output packets in the background
     procedure DoExecute; override;
@@ -1143,10 +1171,40 @@ type
     destructor Destroy; override;
     /// send an asynchronous response to the client, e.g. after slow DB process
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
-      const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS); override;
+      const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
+      const CustomHeaders: RawUtf8 = ''); override;
+    /// start a streamed response after Request() returned HTTP_ASYNCRESPONSE
+    // - call from a producer outside Request(), using the request's AsyncHandle
+    // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
+    // - the connection is always closed at the end; no automatic compression
+    // - acrBackpressure if busy or interim output is pending: retry later
+    // - acrClosed if not waiting for a response or sending failed
+    // - acrInvalid for an incompatible status, content type or CONNECT request
+    function AsyncResponseStart(Handle: TConnectionAsyncHandle;
+      Status: cardinal; const ContentType: RawUtf8;
+      const CustomHeaders: RawUtf8 = ''): THttpAsyncChunkResult;
+    /// send or queue one chunk without waiting for the client
+    // - acrBackpressure means nothing was queued: retry later with the same data
+    // - at most one frame may be pending, also safe with IOCP overlapped writes
+    // - chunks must be no larger than ASYNC_CHUNK_MAXPENDING - 16 bytes
+    // - use a single logical producer per response, or serialize its events
+    function AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+      Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+    /// finish an open stream, or close immediately without the terminating chunk
+    // - acrAccepted if end/abort was accepted; acrBackpressure if busy
+    // - acrClosed if not streaming or sending failed
+    function AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+      Aborted: boolean = false): THttpAsyncChunkResult;
+    /// number of bytes in the user-space output queue of an open stream
+    // - returns -1 if not streaming/closed, -2 if the connection lock is busy
+    function AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
     /// access async connections to any remote HTTP server
     // - will reuse the threads pool and sockets polling of this instance
     function Clients: THttpAsyncClientConnections;
+    /// refresh the background process of this server
+    // - is called once per second from the main thread of this server
+    // - for internal use e.g. in mormot.net.proxy
+    procedure IdleEverySecond; virtual;
     /// the class used for each THttpServerRequest instances
     property RequestClass: THttpServerRequestClass
       read fRequestClass write fRequestClass;
@@ -1167,457 +1225,9 @@ type
   end;
 
 
-{ ******************** THttpProxyServer HTTP Server With Proxy and Cache }
-
-type
-  /// the result of THttpProxyMem.FromUri
-  THttpProxyCacheKind = set of (
-    pckIgnore,
-    pckForce);
-
-  /// define the caching settings of content for THttpProxyServer
-  // - set the memory cache settings if used as exact THttpProxyMem class
-  THttpProxyMem = class(TSynPersistent)
-  protected
-    fMaxSizeKB: integer;
-    fTimeoutSec: integer;
-    fIgnoreCsv, fForceCsv: RawUtf8;
-    fIgnore, fForce: TUriMatch; // parsed fIgnoreCsv, fForceCsv
-  public
-    /// setup the default values of this cache
-    constructor Create; override;
-    /// check the IgnoreCsv and ForceCSv properties against a given URI
-    function FromUri(const uri: TUriMatchName): THttpProxyCacheKind;
-  published
-    /// size (in kilobytes) below which the file should be included in this cache
-    // - default -1 will use the main THttpProxyServerSettings value
-    property MaxSizeKB: integer
-      read fMaxSizeKB write fMaxSizeKB default -1;
-    /// how many seconds this file should remain in this cache
-    // - default -1 will use the main THttpProxyServerSettings value
-    property TimeoutSec: integer
-      read fTimeoutSec write fTimeoutSec default -1;
-    /// CSV list of GLOB file names to be excluded to this cache
-    // - e.g. '*.changelog,*.tmp'
-    property IgnoreCsv: RawUtf8
-      read fIgnoreCsv write fIgnoreCsv;
-    /// CSV list of GLOB file names to be included in this cache even if
-    // its size does not match MaxSize
-    // - e.g. '*.xml'
-    property ForceCsv: RawUtf8
-      read fForceCsv write fForceCsv;
-  end;
-
-  /// define disk cache settings of content for THttpProxyServer
-  THttpProxyDisk = class(THttpProxyMem)
-  protected
-    fPath: TFileName;
-  published
-    /// default '' will use the main THttpProxyServerSettings value
-    property Path: TFileName
-      read fPath write fPath;
-  end;
-
-  THttpProxyUrl = class;
-
-  /// THttpProxyUrl.OnRemoteClient callback signature
-  // - could be used e.g. for interaction, or to customize TLS or proxy options
-  TOnHttpProxyUrlClient = procedure(Sender: THttpProxyUrl; const Uri: TUri;
-    var Options: THttpRequestExtendedOptions) of object;
-
-  /// set of THttpProxyUrl.Settings.Options items, to customize a specific URI
-  // - hpoNoSubFolder disable access to any sub-folder within this URI
-  // - hpoNoFolderHtmlIndex disable the HTML index generation at folder level
-  // - hpoPublishMd5/psoPublishSha1/psoPublishSha256 enable hash content
-  // generation on server side with .md5/.sha1/.sha256 extension on a resource
-  // - hpoDisable304 disable "if-none-match:" / "if-modified-since:" headers
-  // default support as efficient 304 HTTP_NOTMODIFIED response
-  // - hpoClientCacheSubFolder could be used with a lot of cached files, to
-  // generate sub-folders following the first hash nibble (0..9/a..z)
-  // - hpoClientHeadNoRefresh won't refresh the HEAD timeout when a resource
-  // is accessed, so that the cache is always flushed after HttpHeadCacheSec
-  // - hpoClientIgnoreTlsError will ignore any HTTPS issue
-  // - hpoClientAlllowWinApi will be used for THttpProxyUrl.RemoteClientHead()
-  // - hpoClientAllowRedirect enable 30x HTTP redirections (disabled by default)
-  // - hpoClientNoCacheDirect disable caching of dynamic pages < HttpDirectGetKB
-  // - hpoClientLowerCaseUri will force remote http://... to be in lowercase
-  // - hpoClientNormalizeCaseHash to compute the local hash from uppercase URI
-  // - hpoNoXProxyName will disable our custom 'X-Proxy-Name: xxxx' header
-  // - hpNoXCache will purge any X-Cache: X-Served-By: Via: Age: headers
-  THttpProxyUrlOption = (
-    hpoNoSubFolder,
-    hpoNoFolderHtmlIndex,
-    hpoDisableFolderHtmlIndexCache,
-    hpoPublishMd5,
-    hpoPublishSha1,
-    hpoPublishSha256,
-    hpoDisable304,
-    hpoClientCacheSubFolder,
-    hpoClientHeadNoRefresh,
-    hpoClientIgnoreTlsError,
-    hpoClientAlllowWinApi,
-    hpoClientAllowRedirect,
-    hpoClientNoCacheDirect,
-    hpoClientLowerCaseUri,
-    hpoClientNormalizeCaseHash,
-    hpoNoXProxyName,
-    hpNoXCache);
-  /// store THttpProxyUrl.Settings options for a given URI
-  THttpProxyUrlOptions = set of THttpProxyUrlOption;
-
-  THttpProxyUrlSettings = class;
-
-  /// callback function prototype for THttpProxyServerSettings.AddEvent()
-  TOnHttpProxyServerRequest = function(Ctxt: THttpServerRequestAbstract;
-    const Uri: TUriMatchName; Met: TUriRouterMethod;
-    ProxyUrl: THttpProxyUrl): cardinal of object;
-
-  /// define one URL content / THttpProxyUrl setting for THttpProxyServer
-  THttpProxyUrlSettings = class(TSynAutoCreateFields)
-  protected
-    fUrl, fSource: RawUtf8;
-    fDisabled: boolean;
-    fOptions: THttpProxyUrlOptions;
-    fMethods: TUriRouterMethods;
-    fCacheControlMaxAgeSec: integer;
-    fHttpKeepAlive, fHttpHeadCacheSec, fHttpDirectGetKB, fHttpLimitPerSecond: integer;
-    fMemCache: THttpProxyMem; // owned as TSynAutoCreateFields
-    fDiskCache: THttpProxyDisk;
-    fRejectCsv: RawUtf8;
-    fLocalFolder: TFileName;
-    fOnRemoteClient: TOnHttpProxyUrlClient;
-    fOnRequest: TOnHttpProxyServerRequest;
-  public
-    /// setup the default values of this URL
-    constructor Create; override;
-    /// allow to customize the processing options in a fluent calling interface
-    function SetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
-    /// optional event handler when a remote URI connection is instantiated
-    property OnRemoteClient: TOnHttpProxyUrlClient
-      read fOnRemoteClient write fOnRemoteClient;
-    /// optional event handler when a callback is to be called
-    property OnRequest: TOnHttpProxyServerRequest
-      read fOnRequest write fOnRequest;
-  published
-    /// this source won't be processed if this property is set to true
-    property Disabled: boolean
-      read fDisabled write fDisabled;
-    /// which methods are applied to the local Source folder or relayed to
-    // the Remote server
-    // - equals by default [urmGet, urmHead]
-    property Methods: TUriRouterMethods
-      read fMethods write fMethods;
-    /// refined the process of this URI definition
-    property Options: THttpProxyUrlOptions
-      read fOptions write fOptions;
-    /// the local URI prefix to route the main HTTP(S) server of this instance
-    // - a typical value is e.g. 'debian' for 'http://ftp.debian.org/debian'
-    property Url: RawUtf8
-      read fUrl write fUrl;
-    /// a local folder name or remote origin URL to ask
-    // - if Source is a local folder (e.g. 'd:/mysite' or '/var/www/mysite'),
-    // the Url prefix chars will be removed from the client request, then used
-    // to locate the file to be served within this local folder
-    // - if Source is a remote URI (like http://....), the Url prefix chars will
-    // be removed from the client request, then appended to this remote URI for
-    // remote proxy with caching, which is e.g. 'http://ftp.debian.org/debian'
-    // 'or http://security.debian.org/debian-security' matching Local 'debian' or
-    // 'debian-security' prefixes, to compute a source remote URI
-    property Source: RawUtf8
-      read fSource write fSource;
-    /// optional bandwidth limitation of Source http:// remote URIs download
-    // - would trigger a TStreamRedirect.LimitPerSecond additional process
-    property HttpLimitPerSecond: integer
-      read fHttpLimitPerSecond write fHttpLimitPerSecond;
-    /// how many seconds HEAD requests could be cached in memory
-    // - 0 would disable head caching
-    // - default is 60, i.e. cache HEAD response for 1 minute
-    property HttpHeadCacheSec: integer
-      read fHttpHeadCacheSec write fHttpHeadCacheSec;
-    /// seconds of HTTP keep alive source - default to 30
-    property HttpKeepAlive: integer
-      read fHttpKeepAlive write fHttpKeepAlive;
-    /// below this KB size, will make a blocking GET and no background proxy
-    // - default is 16 KB
-    property HttpDirectGetKB: integer
-      read fHttpDirectGetKB write fHttpDirectGetKB;
-    /// CSV list of GLOB file or directly names to be rejected as not found
-    // - e.g. '*.secret'
-    property RejectCsv: RawUtf8
-      read fRejectCsv write fRejectCsv;
-    /// support optional "Cache-Control: max-age=..." header timeout value
-    // - default 0 value will disable this header transmission
-    // - to be used in conjunction with the hpoIfModifiedSince option
-    property CacheControlMaxAgeSec: integer
-      read fCacheControlMaxAgeSec write fCacheControlMaxAgeSec;
-    /// overwrite the main MemCache setting to tune in-memory caching
-    // - can be used for both local file or remote URI lookups
-    property MemCache: THttpProxyMem
-      read fMemCache write fMemCache;
-    /// overwrite the main DiskCache setting to tune on-disk caching
-    // - disk cache is available only for remote URI lookups, i.e. if Source
-    // is defined as 'http://...' and not as a local file
-    property DiskCache: THttpProxyDisk
-      read fDiskCache write fDiskCache;
-  end;
-  /// store a dynamic array of THttpProxyUrlSettings instances
-  THttpProxyUrlSettingsObjArray = array of THttpProxyUrlSettings;
-
-  /// the available high-level options for THttpProxyServerMainSettings
-  // - psoLogVerbose could be used to debug a server in production
-  // - psoExcludeDateHeader won't include the default "Date: ..." HTTP header
-  // - psoHttpsSelfSigned will enable HTTPS with a self-signed certificate
-  // - psoReusePort will set SO_REUSEPORT on POSIX, to bind several servers
-  // - psoEnableLogging enable an associated THttpServerGeneric.Logger instance
-  // - psoRejectBotUserAgent identifies and rejects Bots via IsHttpUserAgentBot()
-  // - psoBan40xIP will reject any IP for a few seconds after a 4xx error code
-  // - psoDisableMemCache will globally disable all MemCache settings
-  // - psoDisableGzip won't use runtime gzip content compression
-  THttpProxyServerOption = (
-    psoLogVerbose,
-    psoExcludeDateHeader,
-    psoHttpsSelfSigned,
-    psoReusePort,
-    psoEnableLogging,
-    psoRejectBotUserAgent,
-    psoBan40xIP,
-    psoDisableMemCache,
-    psoDisableGzip);
-
-  /// a set of available options for THttpProxyServerMainSettings
-  THttpProxyServerOptions = set of THttpProxyServerOption;
-
-  /// define the THttpProxyServer HTTP(S) server settings
-  THttpProxyServerMainSettings = class(TSynAutoCreateFields)
-  protected
-    fPort: RawUtf8;
-    fOptions: THttpProxyServerOptions;
-    fThreadCount: integer;
-    fCertificateFile: TFileName;
-    fCACertificatesFile: TFileName;
-    fPrivateKeyFile: TFileName;
-    fPrivateKeyPassword: SpiUtf8;
-    fServerName: RawUtf8;
-    fLog: THttpLoggerSettings;
-    fFaviconFile: TFileName;
-  public
-    /// initialize the default settings
-    constructor Create; override;
-    /// assign the HTTPS/TLS settings to a context
-    function SetupTls(var tls: TNetTlsContext): boolean;
-  published
-    /// the local port used for HTTP/HTTPS content delivery
-    // - is '8098' by default (THttpPeerCache uses 8099), unassigned by IANA
-    // - you can bind to a specific 'IP:port' if needed
-    property Port: RawUtf8
-      read fPort write fPort;
-    /// customize this proxy cache HTTP/HTTPS process
-    property Options: THttpProxyServerOptions
-      read fOptions write fOptions;
-    /// the number of threads of the HTTP/HTTPS content delivery
-    // - default value is 4 sub-threads which is enough to scale well if no
-    // content is to be generated
-    property ThreadCount: integer
-      read fThreadCount write fThreadCount;
-    /// custom log settings for the psoEnableLogging option
-    // - e.g. to override default LOGFORMAT_COMBINED output, or rotation settings
-    property Log: THttpLoggerSettings
-      read fLog write fLog;
-    /// optional HTTPS certificate file name
-    // - should also set PrivateKeyFile and PrivateKeyPassword
-    property CertificateFile: TFileName
-      read fCertificateFile write fCertificateFile;
-    /// optional HTTPS private key file name
-    property PrivateKeyFile: TFileName
-      read fPrivateKeyFile write fPrivateKeyFile;
-    /// optional HTTPS private key file password
-    property PrivateKeyPassword: SpiUtf8
-      read fPrivateKeyPassword write fPrivateKeyPassword;
-    /// optional HTTPS certificates authorities file
-    property CACertificatesFile: TFileName
-      read fCACertificatesFile write fCACertificatesFile;
-    /// optional alternate favicon.ico file name
-    property FaviconFile: TFileName
-      read fFaviconFile write fFaviconFile;
-    /// optional Server name for HTTP/HTTPS
-    // - to overwrite the default value set by the framework e.g. 'mORMot2 (Linux)'
-    property ServerName: RawUtf8
-      read fServerName write fServerName;
-  end;
-
-  /// hold one or several remote content source(s) process for THttpProxyServer
-  THttpProxyUrlObjArray = array of THttpProxyUrl;
-
-  THttpProxyServer = class;
-
-  /// define the THttpProxyServer forward proxy process
-  THttpProxyServerSettings = class(TSynAutoCreateFields)
-  protected
-    fServer: THttpProxyServerMainSettings;
-    fMemCache: THttpProxyMem;
-    fDiskCache: THttpProxyDisk;
-    fUrl: THttpProxyUrlSettingsObjArray;
-  public
-    /// initialize the default settings
-    constructor Create; override;
-    /// append and own a given THttpProxyUrlSettings definition at runtime
-    // - this instance will be stored and owned in Url[].Settings array
-    function AddUrl(one: THttpProxyUrlSettings): THttpProxyUrlSettings;
-    /// create a THttpProxyUrlSettings definition to serve a local static folder
-    // - if optional ExceptionClass is supplied, the local folder should exist
-    // - this instance will be stored and owned in Url[].Settings array
-    function AddFolder(const folder: TFileName; const uri: RawUtf8 = '';
-      RaiseExceptionOnNonExistingFolder: ESynExceptionClass = nil): THttpProxyUrlSettings;
-    /// create a THttpProxyUrlSettings definition as remote URI proxy
-    function AddProxy(const remoteuri: RawUtf8; const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
-    /// create a THttpProxyUrlSettings definition for using a callback
-    function AddEvent(const request: TOnHttpProxyServerRequest;
-      const uri: RawUtf8 = ''): THttpProxyUrlSettings;
-    /// load URI definitions from local *.json files (also supports JSON5 or HJson)
-    // - returns the number of added THttpProxyUrl instances into Url[]
-    function AddFromFiles(const settingsfolder: TFileName;
-      const mask: TFileName = '*.json'): integer;
-  published
-    /// define the HTTP/HTTPS server configuration
-    property Server: THttpProxyServerMainSettings
-      read fServer write fServer;
-    /// default in-memory cache settings
-    // - is set to MaxSize = 4KB and TimeoutSec = 5 minutes
-    // - can be overriden by Url[].MemCache property
-    property MemCache: THttpProxyMem
-      read fMemCache write fMemCache;
-    /// default on-disk local cache settings
-    // - can be overriden by Url[].DiskCache property
-    property DiskCache: THttpProxyDisk
-      read fDiskCache write fDiskCache;
-    /// access the remote content sources settings
-    // - owned as a TSynAutoCreateFields dynarray
-    property Url: THttpProxyUrlSettingsObjArray
-      read fUrl;
-  end;
-
-  /// define how a THttpProxyUrl definition is implemented
-  THttpProxySource = (
-    hpsUndefined,
-    hpsLocalFolder,
-    hpsRemoteUri,
-    hpsEvent);
-  THttpProxySources = set of THttpProxySource;
-
-  /// internal HEAD request cache entry for a given resource (80-bytes on CPU64)
-  THeadCache = packed record
-    /// origin headers ready to be sent back to the client with the file content
-    PurgedHeaders: RawUtf8;
-    /// resource full size, e.g. from headers Content-Length
-    Size: Int64;
-    /// resource remote timestamp, e.g. from headers Last-Modified
-    TimeMS: TUnixMSTime;
-    /// HTTP code number from remote server, e.g. 200, 206, 301 or 404
-    Status: word;
-    /// Base-32 encoded URI + etag/lastmod from Headers
-    HashB32: TShort32;
-    /// THashDigest-compatible 20-bytes truncated SHA-256(Uri+etag/lastmod)
-    HashDigest: THashAlgo;
-    Hash160: THash160;
-  end;
-  THeadCaches = array of THeadCache;
-
-  /// process one remote content source for THttpProxyServer
-  THttpProxyUrl = class(TSynPersistent)
-  protected
-    fSettings: THttpProxyUrlSettings;
-    fOwner: THttpProxyServer;
-    fSource: THttpProxySource;
-    fAlgos: THashAlgos; // may be in [hfMD5, hfSha1, hfSha256] range
-    fRemoteUri: TUri;
-    fHeadCache: TSynDictionary; // THash160 / THeadCache
-    fMemCache: TSynDictionary;  // THash160 / Content:RawByteString
-    fHashCache: TSynDictionary; // name:RawUtf8 / hash[fAlgos]:TRawUtf8DynArray
-    fReject: TUriMatch;
-    fRemoteClient: IHttpClient;
-    fOsSafe: TOSLightLock; // non-reentrant lock for fRemoteClient + file access
-    procedure SetRemoteClient;
-    procedure BackgroundGet(Sender: TObject);
-  public
-    /// initialize this instance
-    constructor Create(aSettings: THttpProxyUrlSettings;
-      aOwner: THttpProxyServer); reintroduce;
-    /// finalize this instance and its associated Settings
-    destructor Destroy; override;
-    /// return a local file content with proper fMemCache support
-    function ReturnFile(ctxt: THttpServerRequestAbstract; const hash: THash160;
-      const filename: TFileName; const uri: TUriMatchName; var size: Int64;
-      lastmod: TUnixMSTime; var loginfo: PUtf8Char; canbecached: boolean = true): cardinal;
-    /// compute the (probably cached) hash of a given URI resource
-    function ReturnHash(ctxt: THttpServerRequestAbstract;
-      const name: RawUtf8; var fn: TFileName): integer;
-    /// perform a HTTP HEAD on the remote proxy URI using a shared connection
-    procedure RemoteClientHead(const uri: TUri; const hash: THash160;
-      var cache: THeadCache);
-    /// perform a HTTP GET on the remote proxy URI using a shared connection
-    function RemoteClientGet(const uri: TUri): RawByteString;
-  published
-    /// how this URI is implemented
-    property Source: THttpProxySource
-      read fSource;
-    /// access to the associated (and owned) settings for this URI
-    property Settings: THttpProxyUrlSettings
-      read fSettings;
-  end;
-
-  /// Exception class raised by THttpProxyServer
-  EHttpProxyServer = class(ESynException);
-
-  /// implements a HTTP server with forward proxy and caching
-  THttpProxyServer = class(TSynPersistent)
-  protected
-    fSettings: THttpProxyServerSettings;
-    fUrl: THttpProxyUrlObjArray;
-    fLog: TSynLogClass;
-    fFlags: set of (fUrlSet, fSettingsOwned, fHasLog, fHasCacheClean);
-    fSources: THttpProxySources;
-    fUrlOptions: THttpProxyUrlOptions; // consolidated from all fUrl[].Options
-    fTempFilesTix: cardinal;
-    fServer: THttpAsyncServer;
-    fGC: TObjectDynArray;
-    fPartials: THttpPartials;
-    function SetupTls(var tls: TNetTlsContext): boolean; virtual;
-    procedure AfterServerStarted; virtual;
-    procedure OnIdle(Sender: TObject; NowTix: Int64);
-    function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
-    function OnGetHeadLocalFolder(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
-    function OnGetHeadRemoteUri(Ctxt: THttpServerRequest; var Uri: TUriMatchName): cardinal;
-    procedure OnBackgroundDeleteDeprecated(Sender: TObject);
-  public
-    /// initialize this forward proxy instance
-    // - the supplied aSettings should be owned by the caller (e.g from a main
-    // settings class instance) - if nil is supplied, this instance will setup
-    // and own its own instance
-    constructor Create(aSettings: THttpProxyServerSettings); reintroduce; virtual;
-    /// finalize this class instance
-    destructor Destroy; override;
-    /// actually start the HTTP/HTTPS server
-    // - you can specify a private key password if not already in Settings
-    // - may raise some exceptions if the HTTP server cannot be started
-    procedure Start(const aPrivateKeyPassword: SpiUtf8 = '');
-    /// finalize the HTTP/HTTPS server
-    procedure Stop;
-    /// the local HTTP(S) asynchronous server
-    property Server: THttpAsyncServer
-      read fServer;
-    /// the kind of definitions stored in Settings.Uri[]
-    property Sources: THttpProxySources
-      read fSources;
-    /// access to the used settings
-    property Settings: THttpProxyServerSettings
-      read fSettings;
-    /// access to the defined source URIs process, set between Start/Stop calls
-    property Url: THttpProxyUrlObjArray
-      read fUrl;
-  end;
-
-function ToText(hps: THttpProxySource): PShortString; overload;
-
+const
+  /// maximum pending frame size of an asynchronous chunked HTTP response (bytes)
+  ASYNC_CHUNK_MAXPENDING = 256 shl 10;
 
 implementation
 
@@ -2143,6 +1753,13 @@ end;
 
 function TPollAsyncSockets.Write(connection: TPollAsyncConnection;
   data: pointer; datalen: integer; timeout: integer): boolean;
+begin
+  result := WriteCore(connection, data, datalen, timeout, {closeOnFailure=}true);
+end;
+
+function TPollAsyncSockets.WriteCore(connection: TPollAsyncConnection;
+  data: pointer; datalen: integer; timeout: integer;
+  closeOnFailure: boolean): boolean;
 var // warning: datalen parameter should be defined as integer, not PtrInt
   P: PByte;
   previous: integer;
@@ -2192,10 +1809,11 @@ begin
     end;
   finally
     //DoLog('Write: finally fProcessingWrite=%', [fProcessingWrite]);
-    if result then
+    if result or
+       not closeOnFailure then
       connection.UnLock({writer=}true)
     else
-      // sending or subscription error -> abort
+      // ordinary Write() still closes, nested HTTP response writes do not
       CloseConnection(connection, 'Write() failure');
     LockedDec32(@fProcessingWrite);
   end
@@ -2339,7 +1957,8 @@ begin
   LockedInc32(@fProcessingRead);
   try
     pse := ResToEvents(notif);
-    if pseClosed in pse then
+    if (pseClosed in pse) and
+       not (pseRead in pse) then
     begin
       // - properly triggered from EPOLLRDHUP on Linux in ET mode
       // - on Windows, select() doesn't return any "close" flag
@@ -2413,11 +2032,15 @@ begin
           if res = nrRetry then
             break; // may block, try later
           if res <> nrOk then
-          begin
-            // socket closed gracefully or unrecoverable error -> abort
-            CloseConnection(connection, _NR[res]);
-            exit;
-          end;
+            if (res = nrClosed) and
+               (added <> 0) then
+              break // first return received bytes before closing the peer
+            else
+            begin
+              // socket closed gracefully or unrecoverable error -> abort
+              CloseConnection(connection, _NR[res]);
+              exit;
+            end;
           if (recved < 1024) and
              (connection.fRd.Len = 0) then
             connection.fRd.Reserve(1024); // minimal reusable fRd.Buffer
@@ -2440,6 +2063,10 @@ begin
         end
         else
           result := false; // retry later
+        if (res = nrClosed) and
+           (connection <> nil) then
+          // the peer closed the socket once its data was processed above
+          CloseConnection(connection, _NR[res]);
         // ensure this connection will be tracked for next recv()
         if connection <> nil then // CloseConnection() set connection := nil
         begin
@@ -2494,8 +2121,9 @@ begin
   connection := TPollAsyncConnection(ResToTag(notif));
   if (self = nil) or
      fTerminated or
-     (ResToEvents(notif) <> [pseWrite]) or
-     connection.IsClosed then
+     connection.IsClosed or
+     ((ResToEvents(notif) <> [pseWrite]) and // e.g. pseError or pseClosed
+      not (ifWriteWait in connection.fInternalFlags)) then // failed connect()
     exit;
   // we are now sure that the socket is writable and safe
   //DoLog('ProcessWrite: fProcessingWrite=%', [fProcessingWrite]);
@@ -2515,7 +2143,18 @@ begin
       repeat
         buflen := connection.fWr.Len;
         if buflen = 0 then
-          exit;
+          if ifWriteWait in connection.fInternalFlags then
+          begin
+            // connect() of an outbound connection did complete: let its
+            // AfterWrite() send the request, e.g. THttpAsyncClientConnection
+            res := DoAfterWrite('ProcessWrite', connection);
+            if (res <> soContinue) or
+               (connection.fWr.Len = 0) then
+              break;
+            continue; // send what AfterWrite() did append to fWr
+          end
+          else
+            exit;
         buf := connection.fWr.Buffer;
         if sent > 0 then // e.g. after IOCP wieSend
         begin
@@ -2741,6 +2380,15 @@ begin
   result := inherited Write(connection, data, datalen, timeout);
 end;
 
+function TAsyncConnectionsSockets.WriteNoClose(connection: TPollAsyncConnection;
+  data: pointer; datalen: integer; timeout: integer): boolean;
+begin
+  if (acoVerboseLog in fOwner.Options) and
+     not (acoNoLogWrite in fOwner.Options) then
+    fOwner.fLogClass.Add.LogEscape(sllTrace, 'Write', [], data, datalen, connection);
+  result := WriteCore(connection, data, datalen, timeout, false);
+end;
+
 function TAsyncConnectionsSockets.GetTotal: integer;
 begin
   result := fOwner.fLastHandle; // handles are a plain integer sequence
@@ -2857,31 +2505,35 @@ begin
       sub := fOwner.fSockets.fIocpRecvSend.GetNext(INFINITE, e, bytes);
       if sub = nil then
         break; // Terminated
-      case e of
-        wieRecv:
-          begin
-            if sub^.Tag <> 0 then // not needed outside IOCP
-              TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
-            SetRes(notif, sub^.Tag, [pseRead]);
-            fOwner.fSockets.ProcessRead(self, notif);
-          end;
-        wieSend:
-          if acoIocpWriteDirect in fOwner.fOptions then
-          begin
-            // use this thread of the poll to try to lock and send with no delay
-            SetRes(notif, sub^.Tag, [pseWrite]);
-            fOwner.fSockets.ProcessWrite(notif, bytes, {waitms=}0);
-          end
-          else
-            // writes are done in the single (and main) fOwner.Execute thread
-            // -> just relay this event to the IOCP queue handling acceptex()
-            // process, i.e. TAsyncServer.DoExecute
-            fOwner.fIocpAccept.Enqueue(sub, e, bytes);
-        wieConnect: // from THttpAsyncClientConnections.StartRequest
-          begin
-            SetRes(notif, sub^.Tag, [pseWrite]);
-            fOwner.fSockets.ProcessWrite(notif, {sent=}0, {waitms=}0);
-          end;
+      try
+        case e of
+          wieRecv:
+            begin
+              if sub^.Tag <> 0 then // not needed outside IOCP
+                TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
+              SetRes(notif, sub^.Tag, [pseRead]);
+              fOwner.fSockets.ProcessRead(self, notif);
+            end;
+          wieSend:
+            if acoIocpWriteDirect in fOwner.fOptions then
+            begin
+              // use this thread of the poll to try to lock and send with no delay
+              SetRes(notif, sub^.Tag, [pseWrite]);
+              fOwner.fSockets.ProcessWrite(notif, bytes, {waitms=}0);
+            end
+            else
+              // writes are done in the single (and main) fOwner.Execute thread
+              // -> just relay this event to the IOCP queue handling acceptex()
+              // process, i.e. TAsyncServer.DoExecute
+              fOwner.fIocpAccept.Enqueue(sub, e, bytes);
+          wieConnect: // from THttpAsyncClientConnections.StartRequest
+            begin
+              SetRes(notif, sub^.Tag, [pseWrite]);
+              fOwner.fSockets.ProcessWrite(notif, {sent=}0, {waitms=}0);
+            end;
+        end;
+      finally
+        fOwner.fSockets.fIocpRecvSend.FinishNext(sub);
       end;
     end;
     {$else}
@@ -2923,6 +2575,7 @@ begin
             if Terminated then
               break;
             if (read.fPending.Count = 0) and
+               (read.SubscribeCount = 0) and
                (read.Count = 0) then
               // there is no connection any more: wait for next accept
               fEvent.WaitForEver
@@ -3106,9 +2759,11 @@ begin
   ObjArrayAdd(fGC1.Items, aConnection, fGC1.Safe, @fGC1.Count); // to 1st gen
 end;
 
-function OneGC(var gen, dst: TPollAsyncConnections; lastms, delayms: cardinal): PtrInt;
+function OneGC(var gen, dst: TPollAsyncConnections; lastms, delayms: cardinal;
+  recycled: TClass = nil; tofree: PPollAsyncConnections = nil): PtrInt;
 var
   c: PAsyncConnection;
+  p: PPollAsyncConnections;
   ms, n: cardinal;
   d: PtrInt;
 begin
@@ -3116,7 +2771,6 @@ begin
   n := gen.Count;
   if n = 0 then
     exit;
-  d := dst.Count;
   if delayms < 50 then
     delayms := 50; // bare minimum for GC#1
   c := pointer(gen.Items);
@@ -3131,10 +2785,15 @@ begin
     if lastms - ms >= delayms then
     begin
       // move to next generation list after timeout
-      if d = length(dst.Items) then
-        SetLength(dst.Items, NextGrow(d));
-      dst.Items[d] := c^;
-      inc(d);
+      p := @dst;
+      if (tofree <> nil) and
+         (PClass(c^)^ <> recycled) then
+        p := tofree; // never recycled by ConnectionCreate(): no need to keep it
+      d := p^.Count;
+      if d = length(p^.Items) then
+        SetLength(p^.Items, NextGrow(d));
+      p^.Items[d] := c^;
+      p^.Count := d + 1;
     end
     else
     begin
@@ -3145,7 +2804,6 @@ begin
     dec(n);
   until n = 0;
   gen.Count := result; // don't resize gen.Items[] to avoid realloc
-  dst.Count := d;
 end;
 
 procedure TAsyncConnections.DoGC;
@@ -3158,6 +2816,8 @@ begin
   tix1 := fLastOperationMS shr 5; // ProcessIdleTix() to call every 32 ms
   tix2 := tix1 shr 5;             // check GC#2 only every second
   lastms := fLastOperationMS;     // to force 32-bit unsigned value
+  tofree.Count := 0;
+  n2 := -1; // GC#2 not checked
   // retrieve the connection instances to be released
   if fGC2.Safe.TryLock then
   try
@@ -3167,36 +2827,41 @@ begin
         // if we reached here, both GC#1 and GC#2 have been acquired
         try
           // keep just-closed-connections in GC#1 list for 100 ms by default
-          n1 := OneGC(fGC1, fGC2, lastms, fKeepConnectionInstanceMS);
+          // - other classes (e.g. from THttpAsyncConnections.StartClient)
+          // are never recycled by ConnectionCreate(): release them now
+          n1 := OneGC(fGC1, fGC2, lastms, fKeepConnectionInstanceMS,
+            fConnectionClass, @tofree);
         finally
           fGC1.Safe.UnLock;
         end
       else
         exit; // won't block and retry if another thread is accessing GC#1
     fGCTix1 := tix1;
-    if (fGCTix2 = tix2) or
-       (fGC2.Count = 0) then
-      exit;
-    fGCTix2 := tix2;
-    // keep instances 10 seconds in GC#2 until no pending accept() needs them
-    tofree.Count := 0;
-    SetLength(tofree.Items, NextGrow(fGC2.Count shr 1));
-    n2 := OneGC(fGC2, tofree, lastms, 10000);
+    if (fGCTix2 <> tix2) and
+       (fGC2.Count <> 0) then
+    begin
+      fGCTix2 := tix2;
+      // keep instances 10 seconds in GC#2 until no pending accept() needs them
+      n2 := OneGC(fGC2, tofree, lastms, 10000);
+    end;
   finally
     fGC2.Safe.UnLock;
   end
   else
     exit; // won't block if another thread is accessing GC#2
   // notify the result of GC#1 and GC#2 collection
-  h := n1 xor (n2 shl 16); // compute the current state of both GC
-  if (h = fGCLast) and
-     (tofree.Count = 0) then
-    exit; // nothing new to report
-  fGCLast := h;
-  if Assigned(fLogClass) then
-    fLogClass.Add.Log(sllTrace, 'DoGC #1=% #2=% free=% client=%',
-      [n1, n2, tofree.Count, fSockets.Count], self);
-//writeln('DoGC n1=', n1, ' n2=',n2, ' tofree=',tofree.Count);
+  if n2 >= 0 then
+  begin
+    h := n1 xor (n2 shl 16); // compute the current state of both GC
+    if (h <> fGCLast) or
+       (tofree.Count <> 0) then
+    begin
+      fGCLast := h;
+      if Assigned(fLogClass) then
+        fLogClass.Add.Log(sllTrace, 'DoGC #1=% #2=% free=% client=%',
+          [n1, n2, tofree.Count, fSockets.Count], self);
+    end;
+  end;
   // actually release the deprecated connection instances
   if tofree.Count <> 0 then
     FreeGC(tofree);
@@ -3242,12 +2907,12 @@ begin
   if fFlag1 <> 0 then // fFlag2 used by TAsyncServer.Shutdown
     exit;             // use this counter to avoid duplicated calls
   inc(fFlag1);
+  Terminate; // mark the accept thread as terminating BEFORE waking its IOCP
   {$ifdef USE_WINIOCP}
   fIocpAccept.Terminate;  // notify the IOCP queue - no Unsubscribe(fIocpAcceptSub)
   {$endif USE_WINIOCP}
   if fSockets <> nil then
     fSockets.fTerminated := true; // shutdown ASAP
-  Terminate;
   // terminate the main clients asynchronous logic
   if fSockets <> nil then
   begin
@@ -3287,13 +2952,19 @@ begin
           end;
     until (n = 0) or
           (mormot.core.os.GetTickCount64 > endtix);
-    ObjArrayClear(fThreads, {continueonexception=}true); // joins the workers
+    for i := 0 to high(fThreads) do
+      fThreads[i].WaitFor; // require explicit WaitFor for each thread
+    ObjArrayClear(fThreads, {continueonexception=}true); // release instances
   end;
   // the accept/client-connect thread can still be rolling back ConnectionNew
   if (GetCurrentThreadId <> ThreadID) and
      not Suspended then
     WaitFor;                   // eventual end of main accept/connect loop
-  {$ifndef USE_WINIOCP}
+  {$ifdef USE_WINIOCP}
+  // fIocpAccept may still contain Enqueue() events owning references into
+  // fSockets.fIocpRecvSend: drain it while their original owner is alive
+  FreeAndNil(fIocpAccept);
+  {$else}
   if fSockets <> nil then
     fSockets.ClosePendingRead; // purge fRead.fPending[]
   {$endif USE_WINIOCP}
@@ -3309,9 +2980,8 @@ destructor TAsyncConnections.Destroy;
 begin
   Shutdown;
   inherited Destroy;
-  {$ifdef USE_WINIOCP}
-  FreeAndNil(fIocpAccept);
-  {$endif USE_WINIOCP}
+  // fIocpAccept was already drained and freed during Shutdown,
+  // before the forwarded-event owner fSockets.fIocpRecvSend
   if (acoNoConnectionTrack in fOptions) or
      (fConnectionCount = 0) then
     exit;
@@ -3349,7 +3019,8 @@ begin
   if Terminated then
     exit;
   with fThreadClients do
-    res := NewTcpClientSocket(Address, Port, Timeout, client, @addr);
+    // connect to the server with no timeout specified
+    res := NewTcpClientSocket(Address, Port, {timeout=}0, client, @addr);
   if res = nrOk then
     res := client.MakeAsync;
   if res <> nrOK then
@@ -3390,7 +3061,7 @@ begin
       dec(pool^.Count);
       aConnection := TAsyncConnection(pool^.Items[pool^.Count]);
     end;
-    pool^.Safe.UnLock;
+    pool^.Safe.UnLock; // GC#2 only contains fConnectionClass - see DoGC
   end;
   if aConnection = nil then
     // need to allocate and initialize a new instance
@@ -3704,6 +3375,8 @@ begin
     end;
     // impossible to lock this connection: retry ASAP (same algo than WaitLock)
     result := nil;
+    if WaitTimeoutMS = 0 then
+      exit;
     tix := mormot.core.os.GetTickCount64;
     if endtix = 0 then
       endtix := tix + WaitTimeoutMS // never wait forever
@@ -4183,9 +3856,10 @@ begin
   if fFlag2 <> 0 then
     exit; // use this counter to avoid duplicated calls
   inc(fFlag2);
-  inherited Shutdown;
+  Terminate; // prevent rearming AcceptEx
   if fServer <> nil then
     fServer.Close; // shutdown the socket to unlock Accept() in Execute
+  inherited Shutdown; // eventually release all associated threads and sockets
 end;
 {$else}
 procedure TAsyncServer.Shutdown;
@@ -4234,9 +3908,9 @@ begin
       end;
       touchandgo.ShutdownAndClose(false);  // release the AW thread
     end;
-    fServer.Close; // shutdown the socket to unlock Accept() in Execute
+    fServer.Close;    // shutdown the socket to unlock Accept() in Execute
   end;
-  inherited Shutdown;
+  inherited Shutdown; // eventually release all associated threads and sockets
 end;
 {$endif USE_WINIOCP}
 
@@ -4363,6 +4037,7 @@ begin
       sub := fIocpAccept.GetNext(INFINITE, e, bytes);
       if sub = nil then
         break; // terminated
+      try
       res := nrFatalError;
       case e of
         wieAccept:
@@ -4371,9 +4046,16 @@ begin
             // retrieve the completed accept
             if fIocpAccept.GetNextAccept(sub, client, sin) then
               res := nrOk;
-            // always re-arm AcceptEx after consuming its completion
+            // do not re-arm if shutdown started after GetNext() returned
             if not Terminated then
             begin
+              if fIocpAccept.Terminated then
+              begin
+                if client <> nil then
+                  client.Close;
+                break; // outer finally releases sub via FinishNext()
+              end;
+              // always re-arm AcceptEx after consuming its completion
               s := nil; // allocate in PrepareNext()
               {$ifdef IOCP_ACCEPT_PREALLOCATE_SOCKETS}
               if socketsalloc <= high(sockets) then
@@ -4385,8 +4067,17 @@ begin
               try
                 if not fIocpAccept.PrepareNext(
                          'next', sub, wieAccept, nil, 0, s) then
-                  raise EWinIocp.Create(
-                    'TAsyncServer.Execute: rearming AcceptEx failed');
+                  if Terminated or
+                     fIocpAccept.Terminated then
+                  begin
+                    // a rejected re-arm during shutdown is not an I/O error
+                    if client <> nil then
+                      client.Close;
+                    break; // outer finally releases sub via FinishNext()
+                  end
+                  else
+                    raise EWinIocp.Create(
+                      'TAsyncServer.Execute: rearming AcceptEx failed');
               except
                 // cannot continue accepting: release any client socket
                 if client <> nil then
@@ -4397,8 +4088,8 @@ begin
                 raise;
               end;
             end;
-            // Prepare the accepted client only if initialization succeeded.
-            // TLS connections remain blocking until TLS setup is finished.
+            // prepare the accepted client only if initialization succeeded
+            // (TLS connections remain blocking until TLS setup is finished)
             if (res = nrOk) and
                not (acoEnableTls in fOptions) then
             begin
@@ -4461,8 +4152,9 @@ begin
           else if fSockets.fIocpRecvSend.Count > fMaxConnections then
           {$else}
           else if (fSockets.fRead.Count > fMaxConnections) or
-                  (fSockets.fRead.PendingCount > fMaxPending) then
+                  (fSockets.fRead.Pending > fMaxPending) then
              // map THttpAsyncServer.HttpQueueLength property value
+             // (compare Pending, not PendingCount which includes consumed events)
           {$endif USE_WINIOCP}
           begin
             client.ShutdownAndClose({rdwr=}false); // e.g. for load balancing
@@ -4510,6 +4202,11 @@ begin
         // here connection = TObject(notif.tag)
         // - never executed if fExecuteAcceptOnly=true (POSIX THttpAsyncServer)
         fSockets.ProcessWrite(notif, bytes);
+      {$ifdef USE_WINIOCP}
+      finally
+        fIocpAccept.FinishNext(sub);
+      end;
+      {$endif USE_WINIOCP}
     end;
   except
     on E: Exception do
@@ -4526,17 +4223,14 @@ begin
 end;
 
 
-
 { TAsyncClient }
 
-constructor TAsyncClient.Create(const aServer, aPort: RawUtf8;
-  aClientsCount, aClientsTimeoutSecs: integer;
+constructor TAsyncClient.Create(const aServer, aPort: RawUtf8; aClientsCount: integer;
   const OnStart, OnStop: TOnNotifyThread; aConnectionClass: TAsyncConnectionClass;
   const ProcessName: RawUtf8; aLog: TSynLogClass;
   aOptions: TAsyncConnectionsOptions; aThreadPoolCount: integer);
 begin
   fThreadClients.Count := aClientsCount;
-  fThreadClients.Timeout := aClientsTimeoutSecs * 1000;
   fThreadClients.Address := aServer;
   fThreadClients.Port := aPort;
   fProcessName := Join(['=W:', ProcessName]); // for DoExecute main thread
@@ -4564,14 +4258,20 @@ begin
       sub := fIocpAccept.GetNext(INFINITE, e, bytes);
       if sub = nil then
         break; // terminated
-      if e <> wieSend then
-        continue;
-      SetRes(notif, sub^.Tag, [pseWrite]);
+      try
+        if e <> wieSend then
+          continue;
+        SetRes(notif, sub^.Tag, [pseWrite]);
+        fSockets.ProcessWrite(notif, bytes);
+      finally
+        fIocpAccept.FinishNext(sub);
+      end;
       {$else}
       bytes := 0;
-      if fSockets.fWrite.GetOne(1000, 'W', notif) then
-      {$endif USE_WINIOCP}
+      if fSockets.fWrite.GetOne(1000, 'W', notif) and
+         not Terminated then
         fSockets.ProcessWrite(notif, bytes);
+      {$endif USE_WINIOCP}
     end;
     DoLog(sllInfo, 'Execute: done % C', [fProcessName], self);
   except
@@ -4615,7 +4315,7 @@ begin
   if (fServer <> nil) and
      (fServer.fCompressList.Algo <> nil) then
     fHttp.CompressList := @fServer.fCompressList;
-  fHttp.ProcessInit; // ready to process this HTTP request
+  fHttp.ResetZero; // ready to process this HTTP request
   fHttp.State := hrsConnect;
   // inherited AfterCreate; // void parent method
 end;
@@ -4741,7 +4441,14 @@ begin
             result := NotifyStateChange(hcsAfterSendHeaders);
             if (result = soContinue) and
                fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
+            begin
+              {$ifndef USE_WINIOCP}
+              // outgoing connections may subscribe while the read poll is idle
+              if fOwner.fThreadReadPoll <> nil then
+                fOwner.fThreadReadPoll.fEvent.SetEvent;
+              {$endif USE_WINIOCP}
               result := soDone; // register read + caller will unregister write
+            end;
           end;
         end;
     end;
@@ -4752,6 +4459,7 @@ begin
   fOwner.DoLog(sllWarning, 'AfterWrite=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
+  result := soClose; // mandatory: let ProcessWrite close the connection
 end;
 
 function THttpAsyncClientConnection.NotifyStateChange(
@@ -4800,7 +4508,7 @@ var
         [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
     finally
       {$ifdef USE_WINIOCP}
-      // ConnectEx was prepared on the accept queue, not the recv/send queue.
+      // ConnectEx was prepared on the accept queue, not the recv/send queue
       if c.fIocpSub <> nil then
       begin
         fOwner.fIocpAccept.Unsubscribe(c.fIocpSub);
@@ -4891,8 +4599,8 @@ begin
       c.fSecureHost := aUrl.Server; // no port involved in SNI
     end;
     // start async events subscription and connection
+    include(c.fInternalFlags, ifWriteWait); // until AfterWrite is connected
     {$ifdef USE_WINIOCP}
-    include(c.fInternalFlags, ifWriteWait);
     if c.fIocpSub = nil then
       c.fIocpSub := fOwner.fIocpAccept.Subscribe(c.fSocket, tag);
     if fOwner.fIocpAccept.PrepareNext('client', c.fIocpSub, wieConnect) then
@@ -4922,7 +4630,8 @@ end;
 
 procedure THttpAsyncServerConnection.HttpInit;
 begin
-  fHttp.ProcessInit; // ready to process a new HTTP request
+  fHttp.ResetZero; // ready to process a new HTTP request
+  fHttp.State := hrsGetCommand; // just like fHttp.Reset: not hrsNoStateMachine
   // fHttp.Reset did clear the options of the previous request on this
   // kept-alive connection, e.g. hroHeadersUnfiltered from hsoHeadersUnfiltered
   fHttp.Options := fServer.fDefaultRequestOptions;
@@ -5079,18 +4788,18 @@ begin
         begin
           fOwner.DoLog(sllWarning, 'OnRead: close connection after % (before=%)',
             [HTTP_STATE[fHttp.State], HTTP_STATE[previous]], self);
-          case fHttp.State of
-            hrsErrorPayloadTooLarge:
-              begin
-                fServer.IncStat(grOversizedPayload); // e.g. over ContentMaxSize
-                DoReject(HTTP_PAYLOADTOOLARGE);
-              end;
-            hrsErrorContentStreamWrite:
-              DoReject(HTTP_INSUFFICIENTSTORAGE); // e.g. ENOSPC on spool file
+          if (rfAsynchronous in fHttp.ResponseFlags) and
+             (previous in [hrsSendChunked, hrsSendChunkedEnd, hrsResponseDone]) then
+            result := soClose // don't send another HTTP response within the stream
           else
-            DoReject(HTTP_BADREQUEST);
-          end;
-          result := soClose;
+            case fHttp.State of
+              hrsErrorPayloadTooLarge:
+                result := DoReject(HTTP_PAYLOADTOOLARGE);
+              hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
+                result := DoReject(HTTP_INSUFFICIENTSTORAGE);
+            else
+              result := DoReject(HTTP_BADREQUEST);
+            end;
         end;
       end;
       if pWrite in fPipelineState then
@@ -5123,16 +4832,14 @@ begin
       begin
         // 408 HTTP error after Server.HeaderRetrieveAbortDelay ms
         fOwner.DoLog(sllWarning, 'OnRead: Header TimeOut', [], self);
-        DoReject(HTTP_TIMEOUT);
         fServer.IncStat(grTimeout);
-        result := soClose;
+        result := DoReject(HTTP_TIMEOUT);
       end
       else if fHttp.Head.Len > fServer.HeadersMaximumSize then
       begin
         // 413 HTTP error when headers > Server.HeadersMaximumSize
         fOwner.DoLog(sllWarning, 'OnRead: Head.Len=%', [fHttp.Head.Len], self);
-        DoReject(HTTP_PAYLOADTOOLARGE);
-        result := soClose;
+        result := DoReject(HTTP_PAYLOADTOOLARGE);
       end;
     {fOwner.DoLog(sllCustom2, 'OnRead % result=%', [HTTP_STATE[fHttp.State], ord(result)], self);}
     // finalize the memory buffers
@@ -5151,14 +4858,21 @@ begin
   result := soClose; // on error, shutdown and clear the connection
   if fOwner.fSockets = nil then
     fHttp.State := hrsErrorMisuse;
-  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsWaitAsyncProcessing] then
+  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsSendChunkedEnd] then
   begin
-    // the request is still being received or processed, so this write can
-    // only be the end of the "100 Continue" interim response, when DoHeaders
-    // could not send it at once: nothing to release yet - the final response
-    // will trigger its own AfterWrite()
+    // interim "100 Continue", delayed response or an open chunked response
     result := soContinue;
-    exit;
+    if fHttp.State <> hrsSendChunkedEnd then
+      exit; // more data may be supplied by the producer
+    // end was requested while a frame was pending: the output is now drained
+    fHttp.State := hrsResponseDone;
+    if not (rfHttp10 in fHttp.ResponseFlags) and
+       (PCardinal(fHttp.CommandMethod)^ <> HEAD_32) then
+    begin
+      fWr.Append(@LAST_CHUNK, SizeOf(LAST_CHUNK));
+      exit; // send the terminator, then AfterWrite will finalize the response
+    end;
+    result := soClose; // HTTP/1.0 or HEAD: no terminating chunk
   end;
   // compute next step
   if fHttp.State = hrsSendBody then
@@ -5240,19 +4954,13 @@ begin
   result := HTTP_SUCCESS;
   if (fServer.MaximumAllowedContentLength > 0) and
      (fHttp.ContentLength > fServer.MaximumAllowedContentLength) then
-  begin
     // 413 HTTP error if requested payload is too big (default is 0 = no limit)
-    result := HTTP_PAYLOADTOOLARGE;
-    fServer.IncStat(grOversizedPayload);
-  end
+    result := HTTP_PAYLOADTOOLARGE
   else if (hsoRejectBotUserAgent in fServer.Options) and
           (fHttp.UserAgent <> '') and
           IsHttpUserAgentBot(fHttp.UserAgent) then
-  begin
     // implement early hsoRejectBotUserAgent detection as 418 I'm a teapot
-    result := HTTP_TEAPOT;
-    fServer.IncStat(grRejected);
-  end
+    result := HTTP_TEAPOT
   else if Assigned(fServer.OnBeforeBody) then
     // custom validation (e.g. missing/invalid URL or BearerToken)
     result := fServer.OnBeforeBody(
@@ -5261,7 +4969,7 @@ begin
 end;
 
 function THttpAsyncServerConnection.DoReject(status: integer;
-  const ExtraHeader: RawUtf8): TPollAsyncSocketOnReadWrite;
+  const ExtraHeader: RawUtf8; E: Exception): TPollAsyncSocketOnReadWrite;
 var
   len: integer; // should not be PtrInt
 begin
@@ -5274,7 +4982,7 @@ begin
   else
   begin
     if fServer.ComputeRejectBody(
-         fHttp.Content, fConnectionID, status, ExtraHeader) then
+         fHttp.Content, fConnectionID, status, ExtraHeader, E) then
       result := soContinue; // for grWwwAuthenticate
     len := length(fHttp.Content);
     Send(pointer(fHttp.Content), len); // no polling nor ProcessWrite
@@ -5382,9 +5090,9 @@ begin
       exit;
     end;
     if (len <> 0) and // OS buffer was full (paranoid): finish in ProcessWrite
-       not fServer.fAsync.fSockets.Write(self, p, len, {timeout=}1000) then
+       not fServer.fAsync.fSockets.WriteNoClose(self, p, len, {timeout=}1000) then
     begin
-      result := soClose; // the connection was already closed on write error
+      result := soClose; // let outer OnRead() close the connection
       exit;
     end;
   end;
@@ -5399,6 +5107,8 @@ begin
 end;
 
 function THttpAsyncServerConnection.DoRequest: TPollAsyncSocketOnReadWrite;
+var
+  op: PHttpServerConnectionOpaque;
 begin
   // check the status
   if nfHeadersParsed in fHttp.HeaderFlags then
@@ -5418,22 +5128,30 @@ begin
     fHttp.ContentInputDone;
   // optionaly uncompress content
   if fHttp.ContentEncoding <> nil then
-    fHttp.UncompressData;
+    try
+      fHttp.UncompressData;
+    except
+      on E: Exception do // decompression error
+      begin
+        result := DoReject(HTTP_BADREQUEST, '', E);
+        exit;
+      end;
+    end;
   // prepare the HTTP/REST process reusing the THttpServerRequest instance
   if Assigned(fServer.OnAfterResponse) then
     QueryPerformanceMicroSeconds(fAfterResponseStart);
-  result := soClose;
+  op := GetConnectionOpaque;
   if fRequest = nil then
     // created once, if not rejected by OnBeforeBody
     fRequest := fServer.fRequestClass.Create(fServer,
-      fConnectionID, fReadThread, fHandle, fRequestFlags, GetConnectionOpaque)
+      fConnectionID, fReadThread, fHandle, fRequestFlags, op)
   else
-    fRequest.Recycle(
-      fConnectionID, fReadThread, fHandle, fRequestFlags, GetConnectionOpaque);
+    fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
   include(fInternalFlags, ifProcessing);
   LockedInc32(@fServer.fCurrentProcess);
   fRequest.Prepare(fHttp, fRemoteIP, fServer.fAuthorize);
   // let the associated THttpAsyncServer execute the request
+  result := soClose;
   if fServer.DoRequest(fRequest) then
   begin
     result := soContinue;
@@ -5489,7 +5207,11 @@ begin
       fOwner.DoLog(sllWarning, 'DoRequest: pipelining with % streaming',
         [fHttp.CommandUri], self);
       if FlushPipelinedWrite = soContinue then // back to regular process
-        fServer.fAsync.fSockets.Write(self, output.Buffer, output.Len, 1000)
+      begin
+        if not fServer.fAsync.fSockets.WriteNoClose(
+            self, output.Buffer, output.Len, 1000) then
+          result := soClose;
+      end
       else
         result := soClose;
     end
@@ -5510,7 +5232,9 @@ begin
       else if sent <> 0 then // OS buffer was not big enough (paranoid)
       begin
         output.Remove(output.Len - sent);
-        fServer.fAsync.fSockets.Write(self, output.Buffer, output.Len, 1000);
+        if not fServer.fAsync.fSockets.WriteNoClose(
+            self, output.Buffer, output.Len, 1000) then
+          result := soClose;
       end
       else
         result := AfterWrite; // be ready for the next request
@@ -5518,8 +5242,32 @@ begin
     else
       // let TPollAsyncSockets.ProcessWrite/subscribe process hrsSendBody
       // in the background, then call AfterWrite once finished
-      fServer.fAsync.fSockets.Write(self, output.Buffer, output.Len, {timeout=}1000);
+      if not fServer.fAsync.fSockets.WriteNoClose(
+          self, output.Buffer, output.Len, {timeout=}1000) then
+        result := soClose;
       // see THttpServer.Process() for the blocking equivalency of this async code
+end;
+
+function THttpAsyncServerConnection.WriteChunk(Data: pointer; Len: integer): boolean;
+var
+  tmp: PRawByteStringBuffer;
+  hex: TShort15;
+begin // caller acquired the lock and checked Data, Len, HEAD and fWr.Len
+  if not (rfHttp10 in fHttp.ResponseFlags) then
+  begin
+    // same reusable buffer and framing as THttpServerRequest.SendChunk()
+    tmp := @fHttp.Process;
+    tmp^.Reserve(Len + 64);
+    hex[0] := #0;
+    AppendShortIntHex(Len, hex);
+    tmp^.AppendShort(hex);
+    tmp^.AppendCRLF;
+    tmp^.Append(Data, Len);
+    tmp^.AppendCRLF;
+    Data := tmp^.Buffer;
+    Len := tmp^.Len;
+  end;
+  result := fOwner.fSockets.WriteNoClose(self, Data, Len, 0);
 end;
 
 procedure THttpAsyncServerConnection.DoAfterResponse;
@@ -5574,6 +5322,22 @@ procedure THttpAsyncConnections.WakeupServerMainThread;
 begin // e.g. from TWebSocketAsyncConnections.NotifyOutgoing with SendDelay = 0
   if fAsyncServer <> nil then
     fAsyncServer.fExecuteEvent.SetEvent;
+end;
+
+function THttpAsyncConnections.StartClient(aConnection: TAsyncConnection;
+  aSocket: TNetSocket; aRequest: pointer; aRequestLen: PtrInt): boolean;
+begin
+  result := false;
+  if not ConnectionNew(aSocket, aConnection) then // with ConnectionAdd()
+  begin
+    aSocket.ShutdownAndClose({rdwr=}false);
+    aConnection.Free; // was not registered
+    exit;
+  end;
+  if fSockets.SubscribeConnection('client', aConnection, pseRead) then
+    result := fSockets.Write(aConnection, aRequest, aRequestLen); // closes on error
+  if not result then
+    ConnectionAbortAndNil(aConnection); // calls OnClose, unless already closed
 end;
 
 procedure THttpAsyncConnections.IdleEverySecond;
@@ -5698,13 +5462,31 @@ begin
 end;
 
 procedure THttpAsyncServer.AsyncResponse(Handle: TConnectionAsyncHandle;
-  const Content, ContentType: RawUtf8; Status: cardinal);
+  const Content, ContentType: RawUtf8; Status: cardinal;
+  const CustomHeaders: RawUtf8);
 var
   c: THttpAsyncServerConnection;
+  tix, endtix: cardinal;
 begin
   // thread-safe locate the connection using O(log(n)) Handle binary search
-  c := fAsync.ConnectionFindAndWaitLock(Handle, {LockWrite=}false, {ms=}40);
-  if c <> nil then
+  endtix := 0;
+  repeat
+    c := fAsync.ConnectionFindAndWaitLock(Handle, {LockWrite=}false, {ms=}40);
+    if c <> nil then
+      break;
+    if acoVerboseLog in fAsync.fOptions then
+      fAsync.DoLog(sllTrace, 'AsyncResponse on locked #%', [Handle], self);
+    if fAsync.ConnectionFind(Handle) = nil then
+    begin
+      fAsync.DoLog(sllWarning, 'AsyncResponse on closed #%', [Handle], self);
+      exit;
+    end;
+    tix := GetTickSec;
+    if endtix = 0 then
+      endtix := tix + 5 // never retry forever
+    else if tix > endtix then
+      EHttpAsyncConnections.RaiseUtf8('%.AsyncResponse lock timeout', [self]);
+  until false;
   // process within the read lock, since may respond before state is set
   try
     // verify expected connection state
@@ -5720,6 +5502,8 @@ begin
     c.fRequest.OutContentStreamDiscard; // delayed Content replace any OutStream
     c.fRequest.OutContent := Content;
     c.fRequest.OutContentType := ContentType;
+    if CustomHeaders <> '' then
+      c.fRequest.OutCustomHeaders := CustomHeaders;
     if c.DoResponse(soContinue) = soClose then // don't involve hfConnectionClose
     begin
       if acoVerboseLog in fAsync.fOptions then
@@ -5728,9 +5512,196 @@ begin
     end;
   finally
     c.UnLock({LockWrite=}false); // unless CloseConnection set c := nil
-  end
-  else if acoVerboseLog in fAsync.fOptions then
-    fAsync.DoLog(sllTrace, 'late AsyncResponse on closed #%', [Handle], self);
+  end;
+end;
+
+function THttpAsyncServer.LockChunkConnection(Handle: TConnectionAsyncHandle;
+  State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
+begin
+  result := acrClosed;
+  Conn := nil;
+  if (fAsync = nil) or
+     fShutdownInProgress then
+    exit;
+  // same read lock as AsyncResponse(): serializes HTTP processing and writes
+  Conn := fAsync.ConnectionFindAndWaitLock(Handle);
+  if Conn = nil then
+  begin
+    if fAsync.ConnectionFind(Handle) <> nil then
+      result := acrBackpressure; // busy, not necessarily closed
+    exit;
+  end;
+  // outbound HTTP connections may also be tracked by fAsync
+  if not Conn.InheritsFrom(THttpAsyncServerConnection) or
+     Conn.IsClosed or
+     (ifSeparateWLock in Conn.fInternalFlags) or
+     (Conn.fHttp.State <> State) or
+     not (rfAsynchronous in Conn.fHttp.ResponseFlags) then
+  begin
+    Conn.UnLock(false);
+    Conn := nil;
+    exit;
+  end;
+  result := acrAccepted;
+end;
+
+function THttpAsyncServer.AsyncResponseStart(Handle: TConnectionAsyncHandle;
+  Status: cardinal; const ContentType, CustomHeaders: RawUtf8): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+  output: PRawByteStringBuffer;
+begin
+  result := acrInvalid;
+  if (Status < HTTP_SUCCESS) or
+     (Status > 599) or
+     (Status = HTTP_NOCONTENT) or
+     (Status = HTTP_RESETCONTENT) or
+     (Status = HTTP_PARTIALCONTENT) or
+     (Status = HTTP_NOTMODIFIED) or
+     ((ContentType <> '') and (ContentType[1] = '!')) then
+    exit;
+  result := LockChunkConnection(Handle, hrsWaitAsyncProcessing, c);
+  if result = acrAccepted then
+  try
+    result := acrInvalid;
+    if c.fHttp.CommandMethod = 'CONNECT' then
+      exit;
+    result := acrBackpressure;
+    if c.fWr.Len <> 0 then
+      exit; // interim output may still be owned by IOCP
+    try
+      c.fRequest.RespStatus := Status;
+      c.fRequest.OutContentStreamDiscard;
+      c.fRequest.OutContent := '';
+      c.fRequest.ErrorMessage := '';
+      c.fRequest.OutContentType := ContentType;
+      if CustomHeaders <> '' then
+        c.fRequest.OutCustomHeaders := CustomHeaders;
+      c.fHttp.ResponseFlags := c.fHttp.ResponseFlags -
+        [rfAcceptRange, rfWantRange, rfRange];
+      // one stream per TCP connection: no stale producer can address a new stream
+      include(c.fHttp.HeaderFlags, hfConnectionClose);
+      c.fRd.Reset; // discard any already received pipelined input
+      output := c.fRequest.SetupResponse(c.fHttp, {compressgz=}-1,
+        fAsync.fSockets.fSendBufferSize, {chunked=}true);
+      c.fRespStatus := Status;
+      // WriteNoClose may call AfterWrite immediately: don't finalize yet
+      c.fHttp.State := hrsSendChunked;
+      result := acrAccepted;
+      if (output^.Len > ASYNC_CHUNK_MAXPENDING) or
+         not fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0) then
+        result := acrClosed;
+    except
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
+      raise;
+    end;
+    if result = acrClosed then
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart failed');
+  finally
+    c.UnLock(false); // CloseConnection may have set c := nil
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+  Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := acrInvalid;
+  if (Len < 0) or
+     (Len > ASYNC_CHUNK_MAXPENDING - 16) or
+     ((Len <> 0) and (Data = nil)) then
+    exit;
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result <> acrAccepted then
+    exit;
+  try
+    if (Len = 0) or
+       (PCardinal(c.fHttp.CommandMethod)^ = HEAD_32) then
+      exit;
+    // IOCP may still own fWr.Buffer: don't append/reallocate pending output
+    if c.fWr.Len <> 0 then
+      result := acrBackpressure
+    else
+      try
+        if not c.WriteChunk(Data, Len) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk failed');
+        end;
+      except
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk raised');
+        raise;
+      end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+  Aborted: boolean): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result = acrAccepted then
+  try
+    try
+      if Aborted then
+      begin
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd aborted');
+        exit;
+      end;
+      if c.fWr.Len <> 0 then
+      begin
+        // AfterWrite will send the terminator once the current frame drains
+        c.fHttp.State := hrsSendChunkedEnd;
+        exit;
+      end;
+      // send the last chunk while AfterWrite still sees an open stream
+      if not (rfHttp10 in c.fHttp.ResponseFlags) and
+         (PCardinal(c.fHttp.CommandMethod)^ <> HEAD_32) then
+        if not fAsync.fSockets.WriteNoClose(c, @LAST_CHUNK, SizeOf(LAST_CHUNK), 0) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd failed');
+          exit;
+        end;
+      c.fHttp.State := hrsResponseDone;
+      if c.fWr.Len = 0 then
+      begin
+        // direct send already drained: perform the usual completion once
+        fAsync.fSockets.DoAfterWrite('AsyncResponseEnd', c);
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd ended');
+      end; // otherwise ProcessWrite will finalize and close after draining fWr
+    except
+      if c <> nil then
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd raised');
+      raise;
+    end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
+var
+  c: THttpAsyncServerConnection;
+begin
+  result := -1;
+  case LockChunkConnection(Handle, hrsSendChunked, c) of
+    acrBackpressure:
+      result := -2;
+    acrAccepted:
+      try
+        result := c.fWr.Len;
+      finally
+        c.UnLock(false);
+      end;
+  end;
 end;
 
 function THttpAsyncServer.Clients: THttpAsyncClientConnections;
@@ -5913,1131 +5884,4 @@ begin
 end;
 
 
-{ ******************** THttpProxyServer HTTP Proxy with Cache }
-
-{ THttpProxyMem }
-
-constructor THttpProxyMem.Create;
-begin
-  inherited Create;
-  fMaxSizeKB := -1; // use main THttpProxyServerSettings value
-  fTimeoutSec := -1;
-end;
-
-function THttpProxyMem.FromUri(const uri: TUriMatchName): THttpProxyCacheKind;
-begin
-  result := [];
-  if (fForceCsv <> '') and
-     fForce.Check(fForceCsv, uri, PathCaseInsensitive) then
-    include(result, pckForce);
-  if (fIgnoreCsv <> '') and
-     fIgnore.Check(fIgnoreCsv, uri, PathCaseInsensitive) then
-    include(result, pckIgnore);
-end;
-
-
-{ THttpProxyUrlSettings }
-
-constructor THttpProxyUrlSettings.Create;
-begin
-  inherited Create;
-  fMethods := [urmGet, urmHead];
-  fOptions := [];
-  fHttpKeepAlive := 30;      // 30 seconds
-  fHttpHeadCacheSec := 60;   // 1 minute
-  fHttpDirectGetKB := 16;    // 16 KB
-end;
-
-function THttpProxyUrlSettings.SetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
-begin
-  result := self;
-  if result <> nil then
-    fOptions := fOptions + aOptions;
-end;
-
-
-{ THttpProxyUrl }
-
-constructor THttpProxyUrl.Create(aSettings: THttpProxyUrlSettings;
-  aOwner: THttpProxyServer);
-begin
-  inherited Create;
-  fOsSafe.Init;
-  fSettings := aSettings;
-  fOwner := aOwner;
-end;
-
-destructor THttpProxyUrl.Destroy;
-begin
-  inherited Destroy;
-  FreeAndNil(fMemCache);
-  FreeAndNil(fHashCache);
-  FreeAndNil(fHeadCache);
-  // fSettings are owned by THttpProxyServerSettings.Url[]
-  fOsSafe.Done; // mandatory for TOSLightLock
-end;
-
-function THttpProxyUrl.ReturnHash(ctxt: THttpServerRequestAbstract;
-  const name: RawUtf8; var fn: TFileName): integer;
-var
-  i: PtrInt;
-  a, hf: THashAlgo;
-  hashes: TRawUtf8DynArray;
-  ext: PUtf8Char;
-begin
-  result := HTTP_NOTFOUND;
-  ext := ExtractExtP(name, {withoutdot:}true);
-  if ext = nil then
-    exit;
-  case PCardinal(ext)^ of
-    MD5_LO:
-      hf := hfMd5;
-    SHA_LO + ord('1') shl 24:
-      hf := hfSHA1;
-    SHA_LO + ord('2') shl 24:
-      hf := hfSHA256;
-  else
-    exit;
-  end;
-  if not (hf in fAlgos) then
-    exit;
-  if not fHashCache.FindAndCopy(name, hashes) then
-  begin
-    // first time this hash is requested: try to load and compute now
-    i := length(fn);
-    while i > 0 do
-      if fn[i] = '.' then
-        break // remove the .md5/.sha1/.sha256 file extension
-      else
-        dec(i);
-    if i = 0 then
-      exit;
-    SetLength(fn, i - 1); // xxx.ext.md5 -> xxx.ext
-    hashes := HashFileRaw(fn, fAlgos);
-    if hashes = nil then
-      exit; // no such file
-    fHashCache.Add(name, hashes); // first insertion wins on contention
-  end;
-  // return the pre-computed hash of this file
-  i := 0;
-  for a := low(a) to high(a) do
-    if a in fAlgos then
-      if a = hf then
-      begin
-        ctxt.OutContent := hashes[i];
-        ctxt.OutContentType := TEXT_CONTENT_TYPE;
-        result := HTTP_SUCCESS;
-        exit;
-      end
-      else
-        inc(i);
-end;
-
-procedure THttpProxyUrl.SetRemoteClient;
-var
-  client: TSimpleHttpClient;
-begin
-  fOwner.fLog.Add.Log(sllTrace, 'RemoteClientHead: connect to %:%',
-    [fRemoteUri.Server, fRemoteUri.Port], self);
-  client := TSimpleHttpClient.Create(
-    not (hpoClientAlllowWinApi in fSettings.Options));
-  fRemoteClient := client;
-  if not (hpoClientAllowRedirect in fSettings.Options) then
-    client.Options^.RedirectMax := 0; // no automatic redirection by default
-  if hpoClientIgnoreTlsError in fSettings.Options then
-    client.Options^.TLS.IgnoreCertificateErrors := true;
-  if Assigned(fSettings.OnRemoteClient) then
-    fSettings.OnRemoteClient(self, fRemoteUri, client.Options^);
-  if psoLogVerbose in fOwner.fSettings.Server.Options then
-    client.OnLog := TSynLog.DoLog;
-  // TODO: on scaling issue, maintain a pool of client connections
-end;
-
-const
-  PURGED_PROXY =
-    'CONTENT-LENGTH:|CONTENT-RANGE:|CONTENT-ENCODING:|CONNECTION:|' +
-    'KEEP-ALIVE:|DATE:|TE:|TRAILER:|X-TIMER:|';
-  PURGED: array[{=hpNoXCache}boolean] of PUtf8Char = (
-    PURGED_PROXY,
-    PURGED_PROXY + 'VIA:|X-CACHE|X-SERVED-BY:|X-CLACKS-|AGE:|');
-
-procedure THttpProxyUrl.RemoteClientHead(const uri: TUri; const hash: THash160;
-  var cache: THeadCache);
-var
-  keepalive, status: integer;
-  d: TUnixTime; // converted to cache.TimeMS: TUnixMSTime
-begin // this method is protected by fOsSafe.Lock
-  // initialize the shared connection for HEAD and smallest GET
-  if fRemoteClient = nil then
-    SetRemoteClient;
-  // always first try with a clean HEAD request
-  keepalive := fSettings.HttpKeepAlive * MilliSecsPerSec;
-  status := fRemoteClient.Request(uri, 'HEAD', '', '', '', keepalive);
-  if StatusCodeIsSuccess(status) then // 2xx..3xx range
-    if HttpRequestLength(pointer(fRemoteClient.Headers)) = nil then
-      // server has no length: try range GET trick for a 200 response
-      if status = HTTP_SUCCESS then // but return 204 NoContent or 3xx Redirect
-      begin
-        // Apache+Varnish may return 'Content-Range: bytes 0-0/*' for text/html
-        status := fRemoteClient.Request(uri, 'GET',
-          'Range: bytes=0-0', '', '', keepalive);
-        if status = HTTP_PARTIALCONTENT then // 'Range:' triggers 206
-          status := HTTP_SUCCESS;            // but we emulate a regular 200
-      end;
-  // set Headers and extract Size + TimeMS fields and base-32 encoded filename
-  cache.Status := status;
-  cache.Size := 0;
-  d := 0;
-  if StatusCodeIsSuccess(status) then // 2xx..3xx range
-    GetHeaderInfo(fRemoteClient.Headers, cache.Size, d);
-  cache.TimeMS := d * MilliSecsPerSec;
-  cache.HashDigest := hfSHA256_160; // SHA-256 truncated to 160-bit
-  HttpRequestHashBase32(Uri, @cache.HashB32, pointer(fRemoteClient.Headers),
-    @cache.Hash160, hpoClientNormalizeCaseHash in fSettings.Options);
-  cache.PurgedHeaders := PurgeHeaders(fRemoteClient.Headers, false,
-    PURGED[hpNoXCache in fSettings.Options]);
-  // optionnaly cache the headers and its decoded fields
-  if Assigned(fHeadCache) and
-     (status < HTTP_SERVERERROR) and  // retry on pure 5xx or 666 (client)
-     (cache.Size >= 0) then           // only store if the size was known
-    fHeadCache.Add(hash, cache);
-  fOwner.fLog.Add.Log(sllTrace, 'RemoteClientHead(%)=% size=% lastmod=% as % %',
-    [uri.Address, status, cache.Size, d, cache.HashB32,
-     fRemoteClient.LastError], self);
-end;
-
-function THttpProxyUrl.RemoteClientGet(const uri: TUri): RawByteString;
-var
-  status: integer;
-begin // this method is protected by fOsSafe.Lock
-  FastAssignNew(result);
-  status := fRemoteClient.Request(uri, 'GET', '', '', '',
-       fSettings.HttpKeepAlive * MilliSecsPerSec);
-  if status in HTTP_GET_OK then // 200/204/206
-    result := fRemoteClient.Body;
-  fOwner.fLog.Add.Log(sllTrace, 'RemoteClientGet(%)=% size=%',
-    [uri.Address, status, length(result)], self);
-end;
-
-type
-  // state machine for HEAD + GET request methods to the remote server
-  {$ifdef USERECORDWITHMETHODS}
-  TStartProxyRequest = record
-  {$else}
-  TStartProxyRequest = object
-  {$endif USERECORDWITHMETHODS}
-    ctxt: THttpServerRequestAbstract;
-    proxy: THttpProxyUrl;       // server proxy definition
-    filename: TFileName;        // full file name, including path
-    localsize: Int64;           // local file size
-    loginfo: PUtf8Char;         // optional error message / log context
-    head: THeadCache;           // remote headers retrieved via HEAD
-    remote: TUri;               // URI members of the remote resource
-    remotehash: THash160;       // remote TUri hash without etag/lastmod
-    function MakeHeadAndComputeFilename: cardinal;
-    function MakeGet(const path: TUriMatchName): cardinal;
-  end;
-  TStartProxyRequestClient = class(THttpClientSocket)
-  public
-    // some additional internal parameters and methods for proper threading
-    uri: RawUtf8;
-    filestream: TFileStreamEx;
-    writestream: TStream;
-    partialid: THttpPartialID;
-    expectedsize: Int64;
-  end;
-
-function TStartProxyRequest.MakeHeadAndComputeFilename: cardinal;
-begin // this method is protected by proxy.fOsSafe.Lock
-  // always perform a HEAD request to the original server
-  if not Assigned(proxy.fHeadCache) or // see HttpHeadCacheSec for this URI
-     not proxy.fHeadCache.FindAndCopy(remotehash, head,
-       {updatetimeout=}not (hpoClientHeadNoRefresh in proxy.fSettings.Options)) then
-    proxy.RemoteClientHead(remote, remotehash, head);
-  result := head.Status;
-  localsize := head.Size; // for proper logging
-  if not StatusCodeIsSuccess(result) then // 4xx.. range
-    exit;
-  if (head.Size < 0) and
-     (result in [HTTP_SUCCESS, HTTP_PARTIALCONTENT]) then // not 204 or 3xx
-    // note: progressive download needs an eventual size (by now), but Apache
-    // may not provide Content-Length/Range on dynamic content (text/html)
-    if FindNameValue(pointer(head.PurgedHeaders), 'CONTENT-TYPE: TEXT/HTM') = nil then
-    begin
-      result := HTTP_BADGATEWAY; // 502
-      loginfo := 'nosize';
-      exit;
-    end;
-  // compute the local file name from the base-32 hash of these headers
-  if head.HashB32[0] <> #0 then // '' if no etag/lastmod
-    if hpoClientCacheSubFolder in proxy.Settings.Options then
-      MakePath([ // hash partitioning into subfolders
-        proxy.Settings.DiskCache.Path, head.HashB32[1], head.HashB32], filename)
-    else
-      MakePath([proxy.Settings.DiskCache.Path, head.HashB32], filename);
-end;
-
-function TStartProxyRequest.MakeGet(const path: TUriMatchName): cardinal;
-var
-  direct: RawByteString;
-  background: TStartProxyRequestClient;
-  log: TSynLogClass;
-  id: THttpPartialID;
-  stream: TFileStreamEx;
-  opt: THttpRequestExtendedOptions; // local copy since is modified by Open()
-begin // this method is protected by proxy.fOsSafe.Lock
-  result := HTTP_BADREQUEST;
-  log := proxy.fOwner.fLog;
-  // no matching local file: need to download to return the GET body
-  localsize := head.Size; // reset to the expected final size from HEAD
-  if (filename = '') or
-     (localsize <= 0) or
-     (localsize < proxy.fSettings.HttpDirectGetKB shl 10) then
-  begin
-    // use the blocking connection for smallest files < 16KB (or without size)
-    if localsize <> 0 then
-      if (filename = '') and // e.g. dynamic HTML folder index from Apache
-         not (hpoClientNoCacheDirect in proxy.fSettings.Options) then
-      begin
-        if proxy.fMemCache.FindAndCopy(remotehash, direct) then
-          loginfo := 'smallmem'
-        else
-        begin
-          direct := proxy.RemoteClientGet(remote);
-          proxy.fMemCache.Add(remotehash, direct);
-        end;
-      end else
-        direct := proxy.RemoteClientGet(remote); // eventually written as file
-    if (localsize = 0) or
-       (direct <> '') then
-      if ((localsize < 0) or // no length/range = retrieve full dynamic content
-          (length(direct) = localsize)) and
-         ((filename = '') or
-          FileFromString(direct, filename)) then
-      begin
-        if localsize < 0 then
-          localsize := length(direct);
-        if loginfo = nil then
-          loginfo := 'small';
-        result := ctxt.SetOutContent(direct,
-                    not (hpoDisable304 in proxy.fSettings.Options));
-      end
-      else
-      begin
-        loginfo := 'geterror';
-        result := HTTP_BADGATEWAY; // 502
-      end;
-    exit;
-  end;
-  // big files need an asynchronous GET to the uri server
-  stream := TFileStreamEx.Create(filename, fmCreate or fmShareRead);
-  id := proxy.fOwner.fPartials.Add(filename, {expected=}localsize,
-    PHashDigest(@head.HashDigest), Ctxt.ConnectionHttp, {eventualtime=}0);
-  if id = 0 then
-  begin
-    stream.Free;
-    loginfo := 'part'; // paranoid
-    result := HTTP_SERVERERROR; // 500
-    exit;
-  end;
-  // connect and start background downloading (unlocked)
-  opt := proxy.fRemoteClient.Options^; // local copy for this instance
-  ctxt.SetOutProgressiveFile(filename, localsize);
-  try
-    background := TStartProxyRequestClient.OpenOptions(remote, opt);
-    background.filestream := stream;
-    background.partialid := id;
-    background.expectedsize := localsize;
-    if proxy.fSettings.HttpLimitPerSecond > 0 then
-    begin
-      background.writestream := TStreamRedirect.Create(stream);
-      (background.writestream as TStreamRedirect).LimitPerSecond :=
-        proxy.fSettings.HttpLimitPerSecond;
-    end
-    else
-      background.writestream := stream;
-    background.uri := remote.Address;
-    Make(['get-', id], head.PurgedHeaders); // already set to OutCustomHeaders
-    TLoggedWorkThread.Create(log, head.PurgedHeaders,
-      background, proxy.BackgroundGet);
-    loginfo := pointer(head.PurgedHeaders);
-    result := HTTP_SUCCESS;
-  except
-    // handle main exception from TStartProxyRequestClient.OpenOptions
-    stream.Free;
-    // abort all progressive clients associated with this failed download
-    proxy.fOwner.fPartials.Abort(id);
-    if FileExists(filename) and
-       not DeleteFile(filename) then
-      log.Add.Log(sllLastError, 'MakeGet: delete failed %', [filename], proxy);
-    loginfo := 'connect';
-    result := HTTP_BADGATEWAY;
-  end;
-end;
-
-procedure THttpProxyUrl.BackgroundGet(Sender: TObject);
-var
-  back: TStartProxyRequestClient absolute Sender;
-  status: integer;
-  msg: RawUtf8;
-  fn: TFileName; // local copy
-  id: THttpPartialID;
-  expected, actual: Int64;
-  ok: boolean;
-begin
-  status := 0;
-  actual := -1;
-  msg := 'exception';
-  ok := false;
-  fn := back.filestream.FileName;
-  id := back.partialid;
-  expected := back.expectedsize;
-  try
-    // make the actual HTTP/HTTPS blocking huge GET in this thread
-    status := back.Request(back.uri, 'GET',
-      fSettings.HttpKeepAlive * MilliSecsPerSec, '', '', '',
-      {AsRetry=}false, nil, back.writestream);
-    actual := back.filestream.Size;
-    if status in HTTP_GET_OK then
-      if actual = expected then
-      begin
-        msg := 'ok';
-        ok := true;
-      end
-      else
-        msg := 'size mismatch'
-    else
-      msg := 'unexpected status';
-  finally
-    // stop writing before notifying progressive readers of a failure
-    if back.writestream <> back.filestream then
-      FreeAndNil(back.writestream);
-    FreeAndNil(back.filestream);
-    back.Free;
-    fOwner.fLog.Add.Log(sllInfo, 'BackgroundGet=%: % [%] size=% expected=%',
-      [status, fn, msg, actual, expected], self);
-    if not ok then
-    begin
-      // abort all progressive clients associated with this download
-      fOwner.fPartials.Abort(id);
-      fOsSafe.Lock; // as in OnGetHeadRemoteUri / MakeGet (non-rentrant lock)
-      try
-        if FileExists(fn) and
-           not DeleteFile(fn) then
-          fOwner.fLog.Add.Log(sllLastError,
-            'BackgroundGet: delete failed %', [fn], self);
-      finally
-        fOsSafe.UnLock;
-      end;
-    end;
-  end;
-end;
-
-function THttpProxyUrl.ReturnFile(ctxt: THttpServerRequestAbstract;
-  const hash: THash160; const filename: TFileName;
-  const uri: TUriMatchName; var size: Int64; lastmod: TUnixMSTime;
-  var loginfo: PUtf8Char; canbecached: boolean): cardinal;
-
-  procedure FromCache;
-  var
-    cached: RawByteString;
-  begin
-    if fMemCache.FindAndCopy(hash, cached) then
-      loginfo := 'memcache'
-    else
-    begin
-      cached := StringFromFile(filename);
-      if canbecached then
-        fMemCache.Add(hash, cached);
-    end;
-    ctxt.ExtractOutContentType; // reverse ctxt.SetOutFile(fn)
-    ctxt.OutContent := cached;
-  end;
-
-var
-  pck: THttpProxyCacheKind;
-  with304: boolean;
-begin
-  // prepare file streaming as response
-  with304 := not (hpoDisable304 in fSettings.Options);
-  if lastmod = 0 then
-    // from hpsLocalFolder: check local file size+date attributes
-    result := ctxt.SetOutFile(filename, with304, '',
-      fSettings.CacheControlMaxAgeSec, @size)
-  else
-  begin
-    // from hpsRemoteUri: we have the resource size+date attributes
-    result := ctxt.SetOutFile(filename, with304,
-      size, lastmod, fSettings.CacheControlMaxAgeSec);
-    if (result = HTTP_SUCCESS) or
-       (result = HTTP_NOTMODIFIED) then
-      FileSetDateFromUnixUtc(filename, UnixTimeUtc); // touch file timestamp
-  end;
-  loginfo := 'direct';
-  // try to use the memory cache content (for GET, not HEAD)
-  if (result <> HTTP_SUCCESS) or
-     IsHead(ctxt.Method) or
-     not Assigned(fMemCache) then
-    exit;
-  pck := fSettings.MemCache.FromUri(uri);
-  if not (pckIgnore in pck) then
-    if (pckForce in pck) or
-       (size <= Int64(fSettings.MemCache.MaxSizeKB) shl 10) then
-      FromCache;
-end;
-
-
-{ THttpProxyServerMainSettings }
-
-constructor THttpProxyServerMainSettings.Create;
-begin
-  inherited Create;
-  fThreadCount := SystemInfo.dwNumberOfProcessors + 1;
-  fPort := '8098';
-end;
-
-function THttpProxyServerMainSettings.SetupTls(var tls: TNetTlsContext): boolean;
-begin
-  result := (self <> nil) and
-            ((fCertificateFile <> '') or
-             (fCACertificatesFile <> ''));
-  if not result then
-    exit;
-  if tls.PrivatePassword = '' then
-    tls.PrivatePassword := fPrivateKeyPassword;
-  InitNetTlsContext(tls, {server=}true, fCertificateFile,
-    fPrivateKeyFile, tls.PrivatePassword, fCACertificatesFile);
-end;
-
-
-{ THttpProxyServerSettings }
-
-constructor THttpProxyServerSettings.Create;
-begin
-  // redirect to AutoCreateFields(self);
-  inherited Create;
-  // set default values in this main instance
-  fDiskCache.Path := Executable.ProgramFilePath + 'proxycache';
-  fDiskCache.TimeoutSec := 4 * SecsPerHour; // TTL on disk = 4 hours
-  fMemCache.MaxSizeKB := 4;
-  fMemCache.TimeoutSec := 15 * SecsPerMin;  // TTL in memory = 15 minutes
-end;
-
-function THttpProxyServerSettings.AddUrl(
-  one: THttpProxyUrlSettings): THttpProxyUrlSettings;
-begin
-  result := one;
-  if result <> nil then
-    if (result.Source = '') and
-       not Assigned(result.OnRequest) then
-      FreeAndNil(result)
-    else
-      // will be owned as a new TSynAutoCreateFields fUri[] instance
-      PtrArrayAdd(fUrl, result);
-end;
-
-function THttpProxyServerSettings.AddFolder(const folder: TFileName;
-  const uri: RawUtf8; RaiseExceptionOnNonExistingFolder: ESynExceptionClass): THttpProxyUrlSettings;
-begin
-  if RaiseExceptionOnNonExistingFolder <> nil then
-    if not DirectoryExists(folder) then
-      RaiseExceptionOnNonExistingFolder.RaiseUtf8(
-        '%.AddFolder: % does not exist', [self, folder]);
-  result := THttpProxyUrlSettings.Create;
-  result.Url := uri;
-  if RaiseExceptionOnNonExistingFolder = nil then
-    RaiseExceptionOnNonExistingFolder := EHttpProxyServer;
-  result.Source := StringToUtf8(EnsureDirectoryExists(
-    folder, RaiseExceptionOnNonExistingFolder));
-  result := AddUrl(result);
-end;
-
-function THttpProxyServerSettings.AddProxy(
-  const remoteuri, localuri: RawUtf8): THttpProxyUrlSettings;
-begin
-  if not IsHttp(remoteuri) then
-    EHttpProxyServer.RaiseUtf8('%.AddRemote(%)', [self, remoteuri]);
-  result := THttpProxyUrlSettings.Create;
-  result.Url := localuri;
-  result.Source := remoteuri;
-  result := AddUrl(result);
-end;
-
-function THttpProxyServerSettings.AddEvent(
-  const request: TOnHttpProxyServerRequest; const uri: RawUtf8): THttpProxyUrlSettings;
-begin
-  if not Assigned(request) then
-    EHttpProxyServer.RaiseUtf8('%.AddEvent(nil)', [self]);
-  result := THttpProxyUrlSettings.Create;
-  result.Url := uri;
-  result.OnRequest := request;
-  result := AddUrl(result);
-end;
-
-function THttpProxyServerSettings.AddFromFiles(
-  const settingsfolder, mask: TFileName): integer;
-var
-  F: TSearchRec;
-  fn: TFileName;
-  one: THttpProxyUrlSettings;
-begin
-  result := 0;
-  if (settingsfolder = '') or
-     (FindFirst(MakePath([settingsfolder, mask]), faAnyFile - faDirectory, F) <> 0) then
-    exit;
-  repeat
-    if SearchRecValidFile(F) then
-    begin
-      MakePath([settingsfolder, F.Name], fn);
-      one := THttpProxyUrlSettings.Create;
-      if not JsonFileToObject(fn, one, nil, JSONPARSER_TOLERANTOPTIONS) then
-        one.Free
-      else if AddUrl(one) <> nil then
-        inc(result); // successfully added this file
-    end;
-  until FindNext(F) <> 0;
-  FindClose(F);
-end;
-
-
-
-{ THttpProxyServer }
-
-constructor THttpProxyServer.Create(aSettings: THttpProxyServerSettings);
-begin
-  inherited Create; // call TSynAutoCreateFields
-  fLog := TSynLog;
-  if aSettings = nil then
-  begin
-    fSettings := THttpProxyServerSettings.Create;
-    include(fFlags, fSettingsOwned);
-  end
-  else
-    fSettings := aSettings;
-end;
-
-destructor THttpProxyServer.Destroy;
-begin
-  if fServer <> nil then
-    fServer.Shutdown; // set flag ASAP
-  inherited Destroy;
-  Stop;
-  FreeAndNil(fPartials);
-  if fSettingsOwned in fFlags then
-    fSettings.Free;
-  fSettings := nil; // notify background threads and event callbacks
-  ObjArrayClear(fGC);
-end;
-
-procedure THttpProxyServer.Start(const aPrivateKeyPassword: SpiUtf8);
-var
-  {%H-}log: ISynLog;
-  hso: THttpServerOptions;
-  tls: TNetTlsContext;
-  fav: RawByteString;
-begin
-  fLog.EnterLocal(log, 'Start %', [fSettings], self);
-  if Assigned(log) then
-    include(fFlags, fHasLog);
-  if fServer <> nil then
-    EHttpProxyServer.RaiseUtf8('Duplicated %.Start', [self]);
-  // compute THttpAsyncServer options from settings
-  hso := [hsoNoXPoweredHeader,  // we better hide ourself
-          hsoIncludeDateHeader, // as most proxies do
-          hsoThreadSmooting,    // won't hurt and seems the smoothest
-          hsoIocpWriteDirect];  // better IOCP scaling when serving files
-  if Assigned(log) and
-     (psoLogVerbose in fSettings.Server.Options) then
-    include(hso, hsoLogVerbose);
-  if psoExcludeDateHeader in fSettings.Server.Options then
-    exclude(hso, hsoIncludeDateHeader);
-  if psoReusePort in fSettings.Server.Options then
-    include(hso, hsoReusePort);
-  if psoEnableLogging in fSettings.Server.Options then
-    include(hso, hsoEnableLogging);
-  if psoRejectBotUserAgent in fSettings.Server.Options then
-    include(hso, hsoRejectBotUserAgent);
-  if psoBan40xIP in fSettings.Server.Options then
-    include(hso, hsoBan40xIP);
-  tls.PrivatePassword := aPrivateKeyPassword; // if not in fSettings
-  if (psoHttpsSelfSigned in fSettings.Server.Options) or
-     SetupTls(tls) then
-    include(hso, hsoEnableTls);
-  // launch the HTTP(S) server
-  fServer := THttpAsyncServer.Create(fSettings.Server.Port, nil, nil, '',
-    fSettings.Server.ThreadCount, 30000, hso, fLog);
-  if fSettings.Server.ServerName <> '' then
-    fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
-  if fServer.Logger <> nil then
-    fServer.Logger.Settings := fSettings.Server.Log;   // override default
-  fav := StringFromFile(fSettings.Server.FaviconFile);
-  if fav = '' then
-    fav := 'default';
-  fServer.SetFavIcon(fav); // do once
-  fServer.IdleEverySecond; // initial setup of background processing
-  fServer.OnIdle := OnIdle;
-  if not (psoDisableGzip in fSettings.Server.Options) then
-    fServer.RegisterCompress(CompressGZip);
-  // setup the URI routes
-  AfterServerStarted;
-  if hpsRemoteUri in fSources then
-  begin
-    fPartials := THttpPartials.Create;
-    if hsoLogVerbose in hso then
-      fPartials.OnLog := fLog.DoLog;
-    fServer.fProgressiveRequests := fPartials;
-  end;
-  // wait for actual server availability
-  if hsoEnableTls in hso then
-    if psoHttpsSelfSigned in fSettings.Server.Options then
-      fServer.WaitStartedHttps
-    else
-      fServer.WaitStarted(30, @tls)
-  else
-    fServer.WaitStarted;
-  if Assigned(log) then
-    log.Log(sllDebug, 'Start: %', [fServer], self);
-  include(fFlags, fUrlSet); // now fUrl[] should remain stable
-end;
-
-procedure THttpProxyServer.Stop;
-begin
-  if fServer <> nil then
-    with fLog.Enter('Stop %', [fServer], self) do
-    begin
-      fServer.Shutdown;
-      FreeAndNil(fServer);
-    end;
-  exclude(fFlags, fUrlSet);
-  ObjArrayClear(fUrl);
-end;
-
-function THttpProxyServer.SetupTls(var tls: TNetTlsContext): boolean;
-begin
-  result := fSettings.Server.SetupTls(tls); // can be overriden if needed
-end;
-
-procedure THttpProxyServer.AfterServerStarted;
-var
-  uri, nfo: RawUtf8;
-  new, old: TUriRouter;
-  one: THttpProxyUrl;
-  s: THttpProxyUrlSettings;
-  hps: THttpProxySource;
-  i: PtrInt;
-begin
-  fSources := [];
-  fUrlOptions := [];
-  fFlags := fFlags - [fHasCacheClean, fUrlSet];
-  ObjArrayClear(fUrl);
-  new := TUriRouter.Create(TUriTreeNode);
-  try
-    // 1. compute all routes from Settings[]
-    for i := 0 to high(fSettings.Url) do
-    begin
-      s := fSettings.Url[i];
-      if s.Disabled then
-        continue;
-      one := THttpProxyUrl.Create(s, self);
-      PtrArrayAdd(fUrl, one);
-      // validate source as local file folder or remote http(s) server
-      hps := hpsUndefined;
-      if Assigned(s.OnRequest) then
-        // execute a callback event
-        hps := hpsEvent
-      else if s.Source <> '' then
-        if IsHttp(s.Source) then
-        begin
-          // detects also 'http://unix:/path/to/socket.sock:/url/path'
-          if one.fRemoteUri.From(s.Source) then
-            hps := hpsRemoteUri;
-        end
-        else
-        begin
-          // should be a local existing folder name
-          Utf8ToFileName(s.Source, s.fLocalFolder);
-          if DirectoryExists(s.fLocalFolder) then
-          begin
-            s.fLocalFolder := IncludeTrailingPathDelimiter(s.fLocalFolder);
-            hps := hpsLocalFolder;
-          end;
-        end;
-      one.fSource := hps;
-      if hps = hpsUndefined then
-      begin
-        fLog.Add.Log(sllWarning, 'AfterServerStarted: unexpected %', [one], self);
-        continue;
-      end;
-      include(fSources, hps);
-      fUrlOptions := fUrlOptions + s.fOptions;
-      // normalize cache settings
-      nfo := '';
-      if hps <> hpsEvent then
-      begin
-        if not (psoDisableMemCache in fSettings.Server.Options) then
-        begin
-          if s.MemCache.MaxSizeKB < 0 then
-            s.MemCache.MaxSizeKB := fSettings.MemCache.MaxSizeKB;
-          if s.MemCache.TimeoutSec < 0 then
-            s.MemCache.TimeoutSec := fSettings.MemCache.TimeoutSec;
-          if (s.MemCache.MaxSizeKB > 0) and
-             (s.MemCache.TimeoutSec > 0) then
-            one.fMemCache := TSynDictionary.Create(TypeInfo(THash160DynArray),
-              TypeInfo(TRawByteStringDynArray), PathCaseInsensitive,
-              s.MemCache.TimeoutSec);
-        end;
-        if hps = hpsRemoteUri then
-        begin
-          if s.DiskCache.MaxSizeKB < 0 then
-            s.DiskCache.MaxSizeKB := fSettings.DiskCache.MaxSizeKB;
-          if s.DiskCache.Path = '' then
-            s.DiskCache.Path := fSettings.DiskCache.Path;
-          s.DiskCache.Path := EnsureDirectoryExists(s.DiskCache.Path);
-          if s.DiskCache.TimeoutSec <= 0 then
-            s.DiskCache.TimeoutSec := fSettings.DiskCache.TimeoutSec;
-          if s.HttpHeadCacheSec > 0 then
-            one.fHeadCache := TSynDictionary.Create(TypeInfo(THash160DynArray),
-              TypeInfo(THeadCaches), {caseins=}false, s.HttpHeadCacheSec);
-          if (s.DiskCache.Path <> '') and
-             (s.DiskCache.TimeoutSec > 0) then
-            include(fFlags, fHasCacheClean);
-          Make([' in ', s.DiskCache.Path], nfo);
-        end;
-      end;
-      // prepare optional hash cache
-      one.fAlgos := [];
-      if hps = hpsLocalFolder then
-      begin
-        if hpoPublishMd5 in s.Options then
-          include(one.fAlgos, hfMd5);
-        if hpoPublishSha1 in s.Options then
-          include(one.fAlgos, hfSha1);
-        if hpoPublishSha256 in s.Options then
-          include(one.fAlgos, hfSha256);
-        if one.fAlgos <> [] then
-          one.fHashCache := TSynDictionary.Create(TypeInfo(TRawUtf8DynArray),
-            TypeInfo(TRawUtf8DynArrayDynArray), PathCaseInsensitive, SecsPerHour);
-      end;
-      // compute and register this URI
-      uri := s.fUrl;
-      while (uri <> '') and
-            (uri[length(uri)] = '/') do
-         SetLength(uri, length(uri) - 1);
-      if (uri <> '') and
-         (uri[1] <> '/') then
-        insert('/', uri, 1);
-      if uri <> '' then
-        new.Run(s.Methods, uri, OnExecute, one);
-      new.Run(s.Methods, uri + '/', OnExecute, one);
-      new.Run(s.Methods, uri + '/*', OnExecute, one);
-      fLog.Add.Log(sllDebug, 'AfterServerStarted: register % URI as % from %%%',
-        [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
-    end;
-    // 2. replace existing routes at once
-    old := fServer.ReplaceRoute(new); // thread-safe
-    new := nil; // is owned by fServer from now on
-    if old <> nil then
-      PtrArrayAdd(fGC, old); // delayed release at shutdown
-  finally
-    new.Free;
-  end;
-end;
-
-procedure THttpProxyServer.OnIdle(Sender: TObject; NowTix: Int64);
-var
-  i, mem, hash, head: integer;
-  tixmin: cardinal;
-  one: ^THttpProxyUrl;
-  tmp: TSynLogClass; // for Delphi 7 compilation
-begin
-  // delete any deprecated in-memory cached content - called every second
-  if not (fUrlSet in fFlags) then
-    exit; // called too early to access fUrl[] safely
-  mem := 0;
-  hash := 0;
-  head := 0;
-  one := pointer(fUrl);
-  for i := 1 to length(fUrl) do
-  begin
-    inc(mem,  one^.fMemCache.DeleteDeprecated(NowTix));
-    inc(hash, one^.fHashCache.DeleteDeprecated(NowTix));
-    inc(head, one^.fHeadCache.DeleteDeprecated(NowTix));
-    inc(one);
-  end;
-  if mem + hash + head <> 0 then
-    fLog.Add.Log(sllTrace, 'OnIdle: gc mem=% hash=% head=%',
-      [mem, hash, head], self);
-  // delete deprecated file content in background thread - every 17 minutes
-  if not (fHasCacheClean in fFlags) then
-    exit;
-  tixmin := (NowTix shr 20) + 1; // check folder every 1048 seconds
-  if fTempFilesTix = tixmin then
-    exit;
-  fTempFilesTix := tixmin;
-  tmp := nil;
-  TLoggedWorkThread.Create(tmp, 'cacheclean', nil, OnBackgroundDeleteDeprecated);
-end;
-
-procedure THttpProxyServer.OnBackgroundDeleteDeprecated(Sender: TObject);
-var
-  size: Int64;
-  one: ^THttpProxyUrl;
-  cache: THttpProxyDisk;
-  i, n: integer;
-  ok: boolean;
-begin // folder timestamp check is called every 17 minutes, and may be slow
-  if not (fUrlSet in fFlags) then
-    exit; // called too early to access fUrl[] safely
-  one := pointer(fUrl);
-  for i := 1 to length(fUrl) do
-  begin
-    cache := one^.fSettings.DiskCache;
-    if (one^.fSource = hpsRemoteUri) and
-       (cache.Path <> '') and
-       (cache.TimeoutSec > 0) then
-    begin
-      n := 0;
-      size := 0;
-      ok := DirectoryDeleteOlderFiles(cache.Path,
-        cache.TimeoutSec * SecsPerDate, FILES_ALL,
-        {recursive=}hpoClientCacheSubFolder in one^.fSettings.Options, @size);
-      if not (fUrlSet in fFlags) then
-        exit; // paranoid abort at Shutdown
-      if (n <> 0) or
-         not ok then // something changed on disk
-        fLog.Add.Log(sllTrace, 'OnIdle: remote=% delete=% old=%=%',
-          [one^.fRemoteUri.Server, BOOL_STR[ok], n, KBNoSpace(size)], self);
-    end;
-    inc(one);
-  end;
-end;
-
-function THttpProxyServer.OnGetHeadLocalFolder(Ctxt: THttpServerRequest;
-  const Uri: TUriMatchName): cardinal;
-var
-  fn: TFileName;
-  name, html: RawUtf8;
-  siz: Int64;
-  one: THttpProxyUrl;
-  opt: THttpProxyUrlOptions;
-  loginfo: PUtf8Char;
-  dig: THash256Rec; // 160-bit truncated SHA-256 hash of resource name
-  sha: TSha256;
-begin
-  // supplied URI should be a safe resource reference
-  result := HTTP_FORBIDDEN; // 403
-  one := Ctxt.RouteOpaque;
-  opt := one.Settings.Options;
-  // try to assign a local file to the output Ctxt
-  UrlDecodeVar(Uri.Path.Text, Uri.Path.Len, name, {space=}'+');
-  NormalizeFileNameU(name);
-  if not SafePathNameU(name) then
-    exit;
-  if hpoNoSubFolder in opt then
-    if PosExChar(PathDelim, name) <> 0 then
-      exit;
-  MakePath([one.Settings.fLocalFolder, name], fn);
-  sha.Full(pointer(name), length(name), dig.b);
-  // stream the content from local file
-  result := one.ReturnFile(Ctxt, dig.sha1, fn, Uri, siz, {lastmod=}0, loginfo);
-  // additional response types
-  case result of
-    HTTP_NOTFOUND:
-      // this URI is no file, but may be a folder
-      if (siz < 0) and // siz=-1 for folder
-         not (hpoNoFolderHtmlIndex in opt) then
-      begin
-        // return the folder files info as cached HTML
-        if (hpoDisableFolderHtmlIndexCache in opt) or
-           not one.fMemCache.FindAndCopy(dig.sha1, html) then
-        begin
-          FolderHtmlIndex(fn, Ctxt.Url, StringReplaceChars(name, PathDelim, '/'),
-            html, hpoNoSubFolder in opt);
-          if Assigned(one.fMemCache) and
-             not (hpoDisableFolderHtmlIndexCache in opt) then
-            one.fMemCache.Add(dig.sha1, html); // first inserted wins
-        end;
-        loginfo := 'html';
-        result := Ctxt.SetOutContent(
-                    html, not (hpoDisable304 in opt), HTML_CONTENT_TYPE);
-      end
-      else if siz = 0 then
-        // check URI for any .md5/.sha1/.sha256 hash extension
-        if Assigned(one.fHashCache) then
-          result := one.ReturnHash(Ctxt, name, fn);
-  end; // may be e.g. HTTP_SUCCESS (200) or HTTP_NOTMODIFIED (304)
-  if not StatusCodeIsSuccess(result) then // in 4xx.. range
-    Ctxt.SetErrorMessage('serving %', [name]);
-  if fHasLog in fFlags then
-    fLog.Add.Log(sllDebug, 'OnExecute: % % fn=% status=% size=% %',
-      [Ctxt.Method, Ctxt.Url, fn, result, siz, loginfo], self);
-end;
-
-function THttpProxyServer.OnGetHeadRemoteUri(Ctxt: THttpServerRequest;
-  var Uri: TUriMatchName): cardinal;
-var
-  req: TStartProxyRequest;
-  start: Int64;
-  pid: THttpPartialID;
-  localdate: TUnixMSTime;
-  instance: TObject;
-begin
-  if fHasLog in fFlags then
-    QueryPerformanceMicroSeconds(start);
-  // supplied URI should be a safe resource reference
-  result := HTTP_FORBIDDEN; // 403
-  req.ctxt := Ctxt;
-  req.proxy := Ctxt.RouteOpaque;
-  req.loginfo := nil;
-  // compute the remote URI and its hash corresponding to the original server
-  if hpoNoSubFolder in req.proxy.Settings.Options then
-    if ByteScanIndex(pointer(Uri.Path.Text), Uri.Path.Len, ord('/')) <> 0 then
-      exit;
-  req.remote := req.proxy.fRemoteUri;
-  if hpoClientLowerCaseUri in req.proxy.Settings.Options then
-    CaseBuffer(Uri.Path.Text, Uri.Path.Len, @NormToLowerAnsi7); // normalize
-  Append(req.remote.Address, Uri.Path.Text, Uri.Path.Len);
-  if not HttpRequestHashBase32(req.remote, nil, nil, @req.remotehash,
-           hpoClientNormalizeCaseHash in req.proxy.Settings.Options) then
-    exit; // paranoid
-  // blocking to ensure file consistency and remote connection sharing
-  req.proxy.fOsSafe.Lock;
-  try
-    // retrieve the headers, from cache or HEAD, and compute the local file name
-    // from hashed URI + header etag/lastmod
-    result := req.MakeHeadAndComputeFilename;
-    Ctxt.OutCustomHeaders := req.head.PurgedHeaders;
-    if IsHead(Ctxt.Method) then
-    begin
-      // no actual file is needed to implement a HEAD request
-      if req.loginfo = nil then
-        req.loginfo := 'head';
-      if result in [HTTP_SUCCESS, HTTP_PARTIALCONTENT] then // regular response
-        Ctxt.SetOutProgressiveFile(req.filename, req.head.Size)
-      else if (result <> HTTP_NOCONTENT) and
-              (req.head.Size >= 0) then
-        Ctxt.AddOutHeader(['Content-Length: ', req.head.Size]);
-    end
-    else if result in HTTP_GET_OK then // 2xx
-    begin
-      result := HTTP_NOTFOUND; // default to trigger req.MakeGet(Uri)
-      // check any local file
-      if (req.filename <> '') and
-         FileInfoByName(req.filename, req.localsize, localdate) and
-         (req.localsize >= 0) then
-        // we have a local cached file
-        if (req.head.Size >= 0) and
-           (req.localsize = req.head.Size) then
-          // it is safe to assume a complete local file is correct (as 200/304)
-          result := req.proxy.ReturnFile(Ctxt, req.head.Hash160, req.filename,
-            Uri, req.localsize, req.head.TimeMS, req.loginfo)
-        else if fPartials.Find(PHashDigest(@req.head.HashDigest)^,
-                  req.localsize, @pid, Ctxt.ConnectionHttp) = req.filename then
-        begin
-          // there is progressive/partial match
-          Ctxt.SetOutProgressiveFile(req.filename, req.localsize);
-          Make(['part-', pid], req.head.PurgedHeaders); // temp
-          req.loginfo := pointer(req.head.PurgedHeaders);
-          result := HTTP_SUCCESS;
-        end
-        else
-        begin
-          // delete aborted/invalid file on disk and retry from scratch
-          fLog.Add.Log(sllWarning, 'OnExecute: delete=% disk=% expected=%',
-            [req.head.HashB32, req.localsize, req.head.Size], self);
-          if not DeleteFile(req.filename) then
-            fLog.Add.Log(sllLastError, 'OnExecute: delete=%', [req.filename], self);
-          result := HTTP_NOTFOUND;
-        end;
-      // check if no matching local file
-      if not StatusCodeIsSuccess(result) then // in 4xx.. range
-        result := req.MakeGet(Uri); // initiate a GET proxy request
-    end;
-  finally
-    req.proxy.fOsSafe.UnLock;
-  end;
-  if (req.loginfo <> nil) and
-     not StatusCodeIsSuccess(result) then // in 4xx.. range
-    Ctxt.SetErrorMessage('proxy %', [req.loginfo])
-  else if (req.head.HashB32[0] <> #0) and
-          not (hpoNoXProxyName in req.proxy.Settings.Options) then
-    Ctxt.AddOutHeader(['X-Proxy-Name: ', req.head.HashB32]);
-  if not (fHasLog in fFlags) then
-    exit;
-  instance := nil;
-  if fLog.HasLevel([sllTrace, sllDebug]) then
-    instance := self; // include THttpProxyServer context in verbose logs
-  fLog.Add.Log(sllInfo, 'OnExecute: % % ip=% fn=% status=% size=% info=% in %',
-    [Ctxt.Method, Ctxt.Url, Ctxt.RemoteIP, req.head.HashB32, result,
-     req.localsize, req.loginfo, MicroSecFrom(start)], instance);
-end;
-
-function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
-var
-  one: THttpProxyUrl;
-  uri: TUriMatchName;
-  met: TUriRouterMethod;
-begin
-  // retrieve O(1) execution context
-  result := HTTP_NOTFOUND; // 404 by default
-  one := Ctxt.RouteOpaque;
-  if (one = nil) or
-     one.Settings.Disabled or
-     (one.Source = hpsUndefined) then
-    exit;
-  // validate the request method
-  result := HTTP_NOTALLOWED; // 405 Method Not Allowed
-  if not (UriMethod(Ctxt.Method, met) and
-          (met in one.Settings.Methods)) then
-    exit;
-  // retrieve path and resource/file name from URI
-  Ctxt.RouteAt(0, uri.Path);
-  if uri.Path.Len > 512 then // obviously invalid
-    exit;
-  uri.ParsePath; // compute uri.Name for file-level TUriMatch
-  // ensure was not marked as rejected
-  result := HTTP_FORBIDDEN; // 403
-  if (one.Settings.RejectCsv <> '') and
-     one.fReject.Check(one.Settings.RejectCsv, uri, PathCaseInsensitive) then
-    exit;
-  // actual request processing
-  result := HTTP_NOTALLOWED; // 405 Method Not Allowed
-  case one.Source of
-    hpsEvent:
-      result := one.Settings.OnRequest(Ctxt, uri, met, one);
-      // no cache nor method filtering for callback (by design)
-  else
-    case met of
-      urmGet,
-      urmHead:
-        case one.Source of
-          hpsLocalFolder:
-            result := OnGetHeadLocalFolder(THttpServerRequest(Ctxt), uri);
-          hpsRemoteUri:
-            result := OnGetHeadRemoteUri(THttpServerRequest(Ctxt), uri);
-        end;
-      urmPost,
-      urmPut,
-      urmDelete:
-          ; { TODO: implement proxy with POST/PUT/DELETE }
-    end;
-  end;
-end;
-
-function ToText(hps: THttpProxySource): PShortString;
-begin
-  result := GetEnumName(TypeInfo(THttpProxySource), ord(hps));
-end;
-
-
-
-initialization
-  {$ifndef HASDYNARRAYTYPE}
-  Rtti.RegisterObjArray(
-    TypeInfo(THttpProxyUrlObjArray), THttpProxyUrl);
-  Rtti.RegisterObjArray(
-    TypeInfo(THttpProxyUrlSettingsObjArray), THttpProxyUrlSettings);
-  {$endif HASDYNARRAYTYPE}
-
 end.
-
