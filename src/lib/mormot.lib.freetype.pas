@@ -459,13 +459,22 @@ end;
 
 // scale design units to "GDI units" (design units * 1000 / UPM)
 
+// rounded half away from zero: div truncates toward zero, so adding half the
+// divisor to a negative product came out one unit short
 function MulDiv(nNumber, nNumerator, nDenominator: integer): integer;
-  {$ifdef HASINLINE} inline; {$endif}
+var
+  p: int64;
 begin
   if nDenominator = 0 then
     result := -1
   else
-    result := (int64(nNumber) * nNumerator + nDenominator div 2) div nDenominator;
+  begin
+    p := int64(nNumber) * nNumerator;
+    if (p < 0) <> (nDenominator < 0) then
+      result := -((abs(p) + abs(nDenominator) div 2) div abs(nDenominator))
+    else
+      result := (abs(p) + abs(nDenominator) div 2) div abs(nDenominator);
+  end;
 end;
 
 function ScaleDesignUnit(AValue, AUnitsPerEM: integer): integer;
