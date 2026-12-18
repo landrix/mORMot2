@@ -290,10 +290,10 @@ type
   // - returns false for a text which is not RightToLeft and has no character
   // of a script that needs shaping (NeedsShaping)
   // - otherwise one run per script run, each shaped with the whole text as
-  // context, its direction from its script; in visual order by two levels
-  // only: the base direction is RTL if RightToLeft is set, LTR otherwise, as
-  // Uniscribe's ScriptItemize sees it - no full bidi (no FriBidi), so digits
-  // inside an Arabic run come out reversed, as they did before
+  // context, its direction from its script, and a number in right to left
+  // text a left to right run of its own; in visual order by bidi levels: the
+  // base direction is RTL if RightToLeft is set, LTR otherwise, as
+  // Uniscribe's ScriptItemize sees it - no full bidi (no FriBidi)
   // - a run with glyph 0 is fskShaped + fsoMissingGlyphs; Analysis holds its
   // hb_script_t, for ShapeRun
   THarfBuzzShaper = class(TInterfacedObject, IFontShaper, IFontRunShaper)
@@ -388,18 +388,114 @@ begin
   end;
 end;
 
+const
+  // the scripts of bidi class AL, after which a European digit is an Arabic
+  // number (UAX #9 W2)
+  HB_SCRIPT_ARABIC = $41726162;          // 'Arab'
+  HB_SCRIPT_SYRIAC = $53797263;          // 'Syrc'
+  HB_SCRIPT_THAANA = $54686161;          // 'Thaa'
+  HB_SCRIPT_HANIFI_ROHINGYA = $526F6867; // 'Rohg'
+  // the bidi class of a code unit of a number
+  NUM_EN = 1;
+  NUM_AN = 2;
+
+// a European number terminator: percent, currency and degree signs (bidi
+// class ET)
+function HbIsTerminator(c: cardinal): boolean;
+begin
+  case c of
+    ord('#'), ord('$'), ord('%'), $00A2..$00A5, $00B0, $00B1, $0609, $060A,
+    $066A, $2030..$2034, $20A0..$20CF:
+      result := true;
+  else
+    result := false;
+  end;
+end;
+
+// the code units of numbers (UAX #9 W2, W4, W5): NUM_EN, NUM_AN or 0
+procedure HbNumbers(Text: PWideChar; Len: integer;
+  const Scripts: TCardinalDynArray; out Kind: TByteDynArray);
+var
+  i: integer;
+  c, sc: cardinal;
+  al: boolean;
+begin
+  SetLength(Kind, Len);
+  al := false;
+  for i := 0 to Len - 1 do
+  begin
+    c := ord(Text[i]);
+    sc := Scripts[i];
+    if ((c >= $0660) and (c <= $0669)) or
+       (c = $066B) or
+       (c = $066C) then
+      Kind[i] := NUM_AN // Arabic-Indic digits, decimal and thousands separator
+    else if ((c >= ord('0')) and (c <= ord('9'))) or
+            ((c >= $06F0) and (c <= $06F9)) then
+    begin
+      if al then
+        Kind[i] := NUM_AN
+      else
+        Kind[i] := NUM_EN;
+    end
+    else if (sc <> HB_SCRIPT_COMMON) and
+            (sc <> HB_SCRIPT_INHERITED) and
+            (sc <> HB_SCRIPT_UNKNOWN) then
+      // the last strong character decides
+      al := (sc = HB_SCRIPT_ARABIC) or
+            (sc = HB_SCRIPT_SYRIAC) or
+            (sc = HB_SCRIPT_THAANA) or
+            (sc = HB_SCRIPT_HANIFI_ROHINGYA);
+  end;
+  // a single separator between two numbers of one class joins them: + and -
+  // between European ones only
+  for i := 1 to Len - 2 do
+    if (Kind[i] = 0) and
+       (Kind[i - 1] <> 0) and
+       (Kind[i - 1] = Kind[i + 1]) then
+      case ord(Text[i]) of
+        ord('+'), ord('-'):
+          if Kind[i - 1] = NUM_EN then
+            Kind[i] := NUM_EN;
+        ord('.'), ord(','), ord(':'), ord('/'), $00A0:
+          Kind[i] := Kind[i - 1];
+      end;
+  // terminators next to a European number join it, on either side
+  for i := 1 to Len - 1 do
+    if (Kind[i] = 0) and
+       (Kind[i - 1] = NUM_EN) and
+       HbIsTerminator(ord(Text[i])) then
+      Kind[i] := NUM_EN;
+  for i := Len - 2 downto 0 do
+    if (Kind[i] = 0) and
+       (Kind[i + 1] = NUM_EN) and
+       HbIsTerminator(ord(Text[i])) then
+      Kind[i] := NUM_EN;
+  // a mark after a number stays with it: a keycap, a variation selector
+  for i := 1 to Len - 1 do
+    if (Kind[i] = 0) and
+       (Kind[i - 1] <> 0) and
+       (Scripts[i] = HB_SCRIPT_INHERITED) then
+      Kind[i] := Kind[i - 1];
+end;
+
 // the script runs of a text: Common, Inherited and Unknown take the script
-// before them, at the start the first one after them (as ICU's ScriptRun)
+// before them, at the start the first one after them (as ICU's ScriptRun);
+// Levels: the bidi level of each run - a number in right to left text
+// (HbNumbers) is a left to right run of its own, one level up (UAX #9 I2)
 procedure HbScriptRuns(Text: PWideChar; Len: integer; BaseRtl: boolean;
-  out Runs: TFontShapedRuns);
+  out Runs: TFontShapedRuns; out Levels: TByteDynArray);
 var
   ufuncs: pointer;
   scripts: TCardinalDynArray;
+  num: TByteDynArray;
   i, n, first: integer;
   c, sc, last: cardinal;
   d: hb_direction_t;
+  rtl, isnum: boolean;
 begin
   Runs := nil;
+  Levels := nil;
   ufuncs := HarfBuzz.unicode_funcs_get_default;
   SetLength(scripts, Len);
   i := 0;
@@ -422,6 +518,7 @@ begin
       scripts[i + 1] := sc;
     inc(i, n);
   end;
+  HbNumbers(Text, Len, scripts, num);
   // neutral code units take the script before them
   last := 0;
   first := -1;
@@ -443,72 +540,93 @@ begin
   if first > 0 then
     for i := 0 to first - 1 do
       scripts[i] := scripts[first];
-  // one run per script
+  // one run per script, and per number within right to left text
   n := 0;
   i := 0;
   while i < Len do
   begin
     SetLength(Runs, n + 1);
+    SetLength(Levels, n + 1);
     Runs[n].TextStart := i;
     sc := scripts[i];
-    while (i < Len) and
-          (scripts[i] = sc) do
-      inc(i);
-    Runs[n].TextLen := i - Runs[n].TextStart;
-    Runs[n].Analysis := sc;
     if first < 0 then
-      Runs[n].Rtl := BaseRtl // no script at all: the base direction
+      rtl := BaseRtl // no script at all: the base direction
     else
     begin
       d := HarfBuzz.script_get_horizontal_direction(sc);
-      Runs[n].Rtl := d = HB_DIRECTION_RTL; // INVALID or LTR: left to right
+      rtl := d = HB_DIRECTION_RTL; // INVALID or LTR: left to right
     end;
+    isnum := rtl and (num[i] <> 0);
+    while (i < Len) and
+          (scripts[i] = sc) and
+          (not rtl or ((num[i] <> 0) = isnum)) do
+      inc(i);
+    Runs[n].TextLen := i - Runs[n].TextStart;
+    Runs[n].Analysis := sc;
+    Runs[n].Rtl := rtl and not isnum;
+    if isnum then
+      Levels[n] := 2
+    else if rtl then
+      Levels[n] := 1
+    else if BaseRtl then
+      Levels[n] := 2
+    else
+      Levels[n] := 0;
     inc(n);
   end;
 end;
 
-// the visual order of the runs, two levels: on an LTR base a sequence of RTL
-// runs is reversed; on an RTL base the whole list, then each LTR sequence back
-procedure HbVisualOrder(var Runs: TFontShapedRuns; BaseRtl: boolean);
+// the visual order of the runs (UAX #9 L2): from the highest level down to
+// 1, each sequence of runs at that level or above is reversed
+procedure HbVisualOrder(var Runs: TFontShapedRuns; var Levels: TByteDynArray);
 var
-  i, j, k: integer;
+  i, j, lvl, top: integer;
   tmp: TFontShapedRun;
+  b: byte;
 
-  procedure Reverse(a, b: integer);
+  procedure Reverse(a, z: integer);
   begin
-    while a < b do
+    while a < z do
     begin
       tmp := Runs[a];
-      Runs[a] := Runs[b];
-      Runs[b] := tmp;
+      Runs[a] := Runs[z];
+      Runs[z] := tmp;
+      b := Levels[a];
+      Levels[a] := Levels[z];
+      Levels[z] := b;
       inc(a);
-      dec(b);
+      dec(z);
     end;
   end;
 
 begin
-  if BaseRtl then
-    Reverse(0, high(Runs));
-  i := 0;
-  while i <= high(Runs) do
-    if Runs[i].Rtl <> BaseRtl then
-    begin
-      j := i;
-      while (j < high(Runs)) and
-            (Runs[j + 1].Rtl <> BaseRtl) do
-        inc(j);
-      k := i;
-      Reverse(k, j);
-      i := j + 1;
-    end
-    else
-      inc(i);
+  top := 0;
+  for i := 0 to high(Levels) do
+    if Levels[i] > top then
+      top := Levels[i];
+  for lvl := top downto 1 do
+  begin
+    i := 0;
+    while i <= high(Runs) do
+      if Levels[i] >= lvl then
+      begin
+        j := i;
+        while (j < high(Runs)) and
+              (Levels[j + 1] >= lvl) do
+          inc(j);
+        Reverse(i, j);
+        i := j + 1;
+      end
+      else
+        inc(i);
+  end;
 end;
 
 function THarfBuzzShaper.Shape(Text: PWideChar; Len: integer;
   Font: TFontHandle; RightToLeft: boolean; out Runs: TFontShapedRuns): boolean;
 var
   font_: hb_font_t;
+  levels: TByteDynArray;
   i: integer;
 begin
   result := false;
@@ -523,14 +641,14 @@ begin
   if font_ = nil then
     exit;
   try
-    HbScriptRuns(Text, Len, RightToLeft, Runs);
+    HbScriptRuns(Text, Len, RightToLeft, Runs, levels);
     for i := 0 to high(Runs) do
       if not HbShapeRun(font_, Text, Len, Runs[i]) then
       begin
         Runs[i].Kind := fskPlain; // HarfBuzz gave nothing: drawn unshaped
         Runs[i].Outcome := fsoFailed;
       end;
-    HbVisualOrder(Runs, RightToLeft);
+    HbVisualOrder(Runs, levels);
     result := Runs <> nil;
   finally
     HarfBuzz.font_destroy(font_);
