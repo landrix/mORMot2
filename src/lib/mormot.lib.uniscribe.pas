@@ -695,6 +695,22 @@ begin
       // one result per byte, or GDI's values
       hmtx := GetGlyphIndicesA(DC, pointer(chars), n, pointer(glyphs),
         GGI_MARK_NONEXISTING_GLYPHS) = cardinal(n);
+      // a (3,0) cmap at U+0020-00FF: the bytes as code points, as a viewer
+      // and the subset keep list reach them - only where the WinAnsi
+      // character is the byte: the other codes of 128..159 are looked up as
+      // WinAnsi (U+20AC for 128)
+      if hmtx then
+        for i := 0 to n - 1 do
+          if (glyphs[i] = $ffff) and
+             (WinAnsiConvert.AnsiToWide[FirstChar + cardinal(i)] =
+               FirstChar + cardinal(i)) then
+          begin
+            SetLength(wide, 1);
+            PWordArray(wide)[0] := FirstChar + cardinal(i);
+            if GetGlyphIndicesW(DC, pointer(wide), 1, @glyphs[i],
+                 GGI_MARK_NONEXISTING_GLYPHS) <> 1 then
+              glyphs[i] := $ffff;
+          end;
     end
     else
     begin
