@@ -707,6 +707,9 @@ function TFreeTypeFontFace.GetOutlineMetrics(
 var
   ctx: PFreeTypeFont;
   fr: PFT_FaceRec;
+  angle: array[0..3] of byte;
+  fixed: integer;
+  len: cardinal;
 begin
   result := false;
   ctx := fFont;
@@ -718,7 +721,17 @@ begin
   Metrics.otmAscent := ctx^.Ascent;
   Metrics.otmDescent := ctx^.Descent; // negative
   Metrics.otmLineGap := Metrics.otmAscent - Metrics.otmDescent;
-  Metrics.otmItalicAngle := 0;
+  // post.italicAngle, 16.16 degrees, in tenths as GDI states it - only
+  // when the table holds the field
+  len := GetFontData($74736f70, 0, nil, 0); // 'post'
+  if (len <> FONT_DATA_ERROR) and
+     (len >= 8) and
+     (GetFontData($74736f70, 4, @angle, 4) = 4) then
+  begin
+    fixed := integer((cardinal(angle[0]) shl 24) or (cardinal(angle[1]) shl 16) or
+                     (cardinal(angle[2]) shl 8) or angle[3]);
+    Metrics.otmItalicAngle := MulDiv(fixed, 10, 65536);
+  end;
   Metrics.otmrcFontBox.Left := ScaleDesignUnit(fr^.bbox.xMin, ctx^.UnitsPerEM);
   Metrics.otmrcFontBox.Bottom := ScaleDesignUnit(fr^.bbox.yMin, ctx^.UnitsPerEM);
   Metrics.otmrcFontBox.Right := ScaleDesignUnit(fr^.bbox.xMax, ctx^.UnitsPerEM);
