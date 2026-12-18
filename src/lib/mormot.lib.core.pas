@@ -78,6 +78,7 @@ type
     otmAscent: integer;
     otmDescent: integer;
     otmLineGap: integer;
+    /// in tenths of a degree, as OUTLINETEXTMETRIC states it (0 where unknown)
     otmItalicAngle: integer;
     otmrcFontBox: record
       Left: integer;
