@@ -774,7 +774,11 @@ begin
       Widths[i].abcA := a;
       Widths[i].abcB := cardinal(total - a - c);
       Widths[i].abcC := c;
-    end;
+    end
+    else if HasHmtx and
+            (glyph < cardinal(fHmtx.GlyphCount)) then
+      // an outline FreeType refuses: the advance the program states stays
+      Widths[i].abcB := FontHmtxAdvance(fHmtx, glyph, 1000);
   end;
   result := true;
 end;
@@ -785,11 +789,17 @@ begin
   // the hmtx advance (or the design units) scaled once, as GetCharAbcWidths
   result := false;
   Advance := 0;
-  if (fFont = nil) or
-     (FreeType.LoadGlyph(fFont^.Face, Glyph, FT_LOAD_NO_SCALE) <> 0) then
+  if fFont = nil then
     exit;
   if HasHmtx then
-    Advance := FontHmtxAdvance(fHmtx, Glyph, 1000) // as GetCharAbcWidths
+  begin
+    // an outline FreeType refuses keeps the advance the program states
+    if Glyph >= cardinal(fHmtx.GlyphCount) then
+      exit;
+    Advance := FontHmtxAdvance(fHmtx, Glyph, 1000); // as GetCharAbcWidths
+  end
+  else if FreeType.LoadGlyph(fFont^.Face, Glyph, FT_LOAD_NO_SCALE) <> 0 then
+    exit
   else
     Advance := ScaleDesignUnit(
       PFT_GlyphSlotRec(PFT_FaceRec(fFont^.Face)^.glyph)^.metrics.horiAdvance,
