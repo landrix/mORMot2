@@ -98,6 +98,15 @@ type
     charmap: pointer;
   end;
 
+  // FT_CharMapRec - one entry of FT_FaceRec.charmaps
+  PFT_CharMapRec = ^FT_CharMapRec;
+  FT_CharMapRec = record
+    face: FT_Face;
+    encoding: cardinal; // FT_Encoding, a C enum
+    platform_id: word;
+    encoding_id: word;
+  end;
+
   // FT_GlyphSlotRec - we only need metrics
   PFT_GlyphMetrics = ^FT_GlyphMetrics;
   FT_GlyphMetrics = record
@@ -143,6 +152,8 @@ type
                             load_flags: FT_Int): FT_Error; cdecl;
   TFT_Select_Charmap    = function(face: FT_Face; encoding: cardinal): FT_Error; cdecl;
   TFT_Get_Char_Index    = function(face: FT_Face; charcode: FT_ULong): FT_UInt; cdecl;
+  TFT_Set_Charmap       = function(face: FT_Face; charmap: PFT_CharMapRec): FT_Error; cdecl;
+  TFT_Get_CMap_Format   = function(charmap: PFT_CharMapRec): FT_Long; cdecl;
 
 const
   FT_LOAD_DEFAULT         = 0;
@@ -168,6 +179,8 @@ type
     NewMemoryFace: TFT_New_Memory_Face;
     SelectCharmap: TFT_Select_Charmap;
     GetCharIndex: TFT_Get_Char_Index;
+    SetCharmap: TFT_Set_Charmap;
+    GetCMapFormat: TFT_Get_CMap_Format;
     /// the FT_Library instance of FT_Init_FreeType
     FTLibrary: FT_Library;
     /// true once the library is loaded and initialized - false on nil
@@ -217,7 +230,8 @@ type
     Descent: integer;    // scaled descender (negative)
     Height: integer;
     IsFixedWidth: boolean;
-    IsSymbol: boolean;    // only a (3,0) cmap, selected by CreateFace
+    IsSymbol: boolean;    // the bytes are looked up in the (3,0) cmap
+    SymbolMap: PFT_CharMapRec; // that cmap if FreeType selected another one
     FaceIndex: integer;   // index of the face opened within a .ttc
     Data: RawByteString;  // a registered font: FreeType reads these bytes
     Sfnt: RawByteString;  // cached standalone sfnt built from a .ttc
@@ -306,7 +320,7 @@ const
     {$endif OSDARWIN}
 
   /// the entries of TFreeTypeLib, in the order of its fields
-  FREETYPE_ENTRIES: array[0 .. 11] of PAnsiChar = (
+  FREETYPE_ENTRIES: array[0 .. 13] of PAnsiChar = (
     'Init_FreeType',
     'Done_FreeType',
     'New_Face',
@@ -318,6 +332,8 @@ const
     'New_Memory_Face',
     'Select_Charmap',
     'Get_Char_Index',
+    'Set_Charmap',
+    'Get_CMap_Format',
     nil);
 
 function TFreeTypeLib.Loaded: boolean;
@@ -494,6 +510,37 @@ begin
   end;
 end;
 
+// the (3,0) cmap the engine's reader takes its glyphs from (TPdfTtf.LoadCmap):
+// the last one, of format 4, and no (3,1) beside it
+function FaceSymbolCmap(Face: PFT_FaceRec): PFT_CharMapRec;
+var
+  maps: PPointerArray;
+  map: PFT_CharMapRec;
+  i: PtrInt;
+begin
+  result := nil;
+  maps := Face^.charmaps;
+  if maps = nil then
+    exit;
+  for i := 0 to Face^.num_charmaps - 1 do
+  begin
+    map := maps^[i];
+    if (map = nil) or
+       (map^.platform_id <> 3) then
+      continue;
+    if map^.encoding_id = 1 then
+    begin
+      result := nil;
+      exit;
+    end;
+    if map^.encoding_id = 0 then
+      if FreeType.GetCMapFormat(map) = 4 then
+        result := map
+      else
+        result := nil;
+  end;
+end;
+
 function TFreeTypeFontProvider.CreateFace(
   const Request: TFontRequest): IFontFace;
 var
@@ -552,9 +599,17 @@ begin
   ctx^.Height := ScaleDesignUnit(faceRec^.height, ctx^.UnitsPerEM);
   ctx^.IsFixedWidth := (faceRec^.face_flags and FT_FACE_FLAG_FIXED_WIDTH) <> 0;
   // FreeType selects no charmap for a face whose only cmap is the symbol one
-  // (Wingdings), and FT_Load_Char would then take a code for a glyph index
-  ctx^.IsSymbol := (faceRec^.charmap = nil) and
-                   (FreeType.SelectCharmap(face, FT_ENCODING_MS_SYMBOL) = 0);
+  // (Wingdings), and FT_Load_Char would then take a code for a glyph index;
+  // where it selected another, the widths still read the (3,0) cmap as the
+  // engine does, and the shaper keeps FreeType's choice
+  ctx^.SymbolMap := nil;
+  if faceRec^.charmap = nil then
+    ctx^.IsSymbol := FreeType.SelectCharmap(face, FT_ENCODING_MS_SYMBOL) = 0
+  else
+  begin
+    ctx^.SymbolMap := FaceSymbolCmap(faceRec);
+    ctx^.IsSymbol := ctx^.SymbolMap <> nil;
+  end;
   ctx^.FaceIndex := index;
   ctx^.Data := data;
   ctx^.SfntChecked := false; // New() initializes managed fields only
@@ -691,6 +746,7 @@ var
   code: cardinal;
   glyph: FT_UInt;
   range: cardinal;
+  selected: PFT_CharMapRec;
   a, c: integer;
   total: integer;
   loaded: boolean;
@@ -720,6 +776,9 @@ begin
     begin
       // a symbol cmap holds the bytes at U+00xx, F0xx, F1xx or F2xx, the
       // ranges a PDF viewer looks them up in (ISO 32000-1 9.6.6.4)
+      selected := PFT_FaceRec(ctx^.Face)^.charmap;
+      if ctx^.SymbolMap <> nil then
+        FreeType.SetCharmap(ctx^.Face, ctx^.SymbolMap);
       glyph := FreeType.GetCharIndex(ctx^.Face, code);
       range := $F000;
       while (glyph = 0) and
@@ -729,6 +788,8 @@ begin
         glyph := FreeType.GetCharIndex(ctx^.Face, code + range);
         inc(range, $100);
       end;
+      if ctx^.SymbolMap <> nil then
+        FreeType.SetCharmap(ctx^.Face, selected);
       loaded := FreeType.LoadGlyph(ctx^.Face, glyph, FT_LOAD_NO_SCALE) = 0;
     end
     else
