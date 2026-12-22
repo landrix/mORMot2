@@ -366,6 +366,14 @@ end;
 
 { ****************** Font Files Discovery }
 
+var
+  // all faces share one FT_Library: creating and releasing a face are
+  // serialized (ScanFontsDir runs before any face, from the constructors
+  // of the provider and the enumerator); a TLightLock, not a TOSLightLock:
+  // zeroed it is unlocked and needs no Done, so a face released after the
+  // finalization of this unit can still take it
+  FaceLock: TLightLock;
+
 procedure ScanFontsDir(const ADir: string; var AMap: TFontFileMapDynArray);
 var
   sr: TSearchRec;
@@ -573,8 +581,15 @@ begin
   if FindRegisteredFont(Request, data, index) then
   begin
     // FreeType reads the bytes while the face lives: ctx^.Data keeps them
-    if FreeType.NewMemoryFace(FreeType.FTLibrary, pointer(data), length(data),
-       index, face) <> 0 then
+    FaceLock.Lock;
+    try
+      if FreeType.NewMemoryFace(FreeType.FTLibrary, pointer(data),
+         length(data), index, face) <> 0 then
+        face := nil;
+    finally
+      FaceLock.UnLock;
+    end;
+    if face = nil then
       exit;
     filePath := '';
   end
@@ -595,8 +610,15 @@ begin
       if filePath = '' then
         exit; // no font found at all
     end;
-    if FreeType.NewFace(FreeType.FTLibrary, PAnsiChar(AnsiString(filePath)),
-       0, face) <> 0 then
+    FaceLock.Lock;
+    try
+      if FreeType.NewFace(FreeType.FTLibrary, PAnsiChar(AnsiString(filePath)),
+         0, face) <> 0 then
+        face := nil;
+    finally
+      FaceLock.UnLock;
+    end;
+    if face = nil then
       exit;
     index := 0; // FT_New_Face() above always opens the first face
   end;
@@ -658,7 +680,14 @@ begin
   if fFont <> nil then
   begin
     if fFont^.Face <> nil then
-      FreeType.DoneFace(fFont^.Face);
+    begin
+      FaceLock.Lock;
+      try
+        FreeType.DoneFace(fFont^.Face);
+      finally
+        FaceLock.UnLock;
+      end;
+    end;
     Dispose(fFont);
   end;
   if (InterlockedDecrement(FaceCount) = 0) and
