@@ -549,12 +549,12 @@ const
   // - without it they resolve to glyph 0, which would keep .notdef for them
   GGI_MARK_NONEXISTING_GLYPHS = 1;
 
-// not declared by the FPC windows unit nor by Delphi 7
+// declared here with a PWideChar text: Delphi 7's Windows unit has PAnsiChar
 function GetGlyphIndicesW(DC: HDC; Str: PWideChar; Count: integer;
   Glyphs: PWord; Flags: cardinal): cardinal; stdcall;
   external 'gdi32.dll' name 'GetGlyphIndicesW';
 
-// not declared by the FPC windows unit, nor as such by Delphi 7
+// declared here, the same on every compiler, as GetGlyphIndicesW
 function GetGlyphIndicesA(DC: HDC; Str: PAnsiChar; Count: integer;
   Glyphs: PWord; Flags: cardinal): cardinal; stdcall;
   external 'gdi32.dll' name 'GetGlyphIndicesA';
@@ -877,14 +877,14 @@ function EnumFontsProcW(var LogFont: ENUMLOGFONTEXW;
 var
   u: RawUtf8;
 begin
-  with LogFont.elfLogFont do
-    if ((FontType = DEVICE_FONTTYPE) or
-        (FontType = TRUETYPE_FONTTYPE)) and
-       (lfFaceName[0] <> '@') then
-    begin
-      RawUnicodeToUtf8(@lfFaceName[0], StrLenW(@lfFaceName[0]), u);
-      AddRawUtf8(PRawUtf8DynArray(PtrUInt(lParam))^, u, true, true);
-    end;
+  if ((FontType = DEVICE_FONTTYPE) or
+      (FontType = TRUETYPE_FONTTYPE)) and
+     (LogFont.elfLogFont.lfFaceName[0] <> '@') then
+  begin
+    RawUnicodeToUtf8(@LogFont.elfLogFont.lfFaceName[0],
+      StrLenW(@LogFont.elfLogFont.lfFaceName[0]), u);
+    AddRawUtf8(PRawUtf8DynArray(PtrUInt(lParam))^, u, true, true);
+  end;
   result := 1; // continue enumeration
 end;
 
@@ -1374,7 +1374,8 @@ var
   InstalledFonts: array of THandle;
   InstalledFontsLock: TLightLock;
 
-// gdi32 since Windows 2000; Delphi 7's Windows unit does not declare them
+// gdi32 since Windows 2000; declared here with the types this unit passes,
+// the same on every compiler
 function AddFontMemResourceEx(pbFont: pointer; cbFont: cardinal; pdv: pointer;
   pcFonts: PCardinal): THandle; stdcall;
   external 'gdi32.dll' name 'AddFontMemResourceEx';
