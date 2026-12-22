@@ -405,7 +405,11 @@ begin
             if PFT_FaceRec(face)^.style_name <> nil then
             begin
               entry.Bold := Pos('Bold', string(PFT_FaceRec(face)^.style_name)) > 0;
-              entry.Italic := Pos('Italic', string(PFT_FaceRec(face)^.style_name)) > 0;
+              // the slanted face of a family is named Italic or Oblique
+              // (DejaVu Sans Mono Oblique)
+              entry.Italic :=
+                (Pos('Italic', string(PFT_FaceRec(face)^.style_name)) > 0) or
+                (Pos('Oblique', string(PFT_FaceRec(face)^.style_name)) > 0);
             end
             else
             begin
