@@ -10,6 +10,7 @@ unit mormot.crypt.win;
     - AES cypher/uncypher using PROV_RSA_AES CryptoApi
     - High-Level Windows Certificate Store Integration
     - Middle-Level Windows CNG Private Key Integration
+    - Windows CNG Post-Quantum ML-DSA and ML-KEM Keys
 
   *****************************************************************************
 
@@ -149,17 +150,27 @@ type
   // smart card/hardware KSP, or a transient PKCS#12/PFX identity
   // - the certificate is represented internally by TX509 whereas all private
   // key operations remain inside the Windows CNG Key Storage Provider
+  // - ML-DSA/ML-KEM are expected on Windows 11 24H2/25H2 and Server 2025
+  // with the November 2025 cumulative update KB5068861 or later, and newer
+  // releases: CNG primitives and certificate support are available since then
+  // - the actual KSP must support the key, and ML-KEM needs the optional
+  // NCryptDecapsulate() export (still documented as a Windows Insider API)
+  // - don't infer KSP support from OSVersion, nor assume that the TPM or a
+  // smart card supports either algorithm
   // - instances could be returned from a Windows store via TCryptCertAlgoCng,
   // or from a PKCS#12/PFX identity from TCryptCertCng.LoadPkcs12()
   ICryptCertCng = interface(ICryptCert)
     /// change the asymmetric signing algorithm used with this certificate
     // - regular RSA keys may use RSxxx or PSxxx
     // - RSA-PSS restricted keys only accept PSxxx
-    // - ECC keys only accept their matching curve
+    // - ECC and ML-DSA keys only accept their matching algorithm
+    // - ML-KEM keys have no signature algorithm
     procedure SetAsymAlgo(caa: TCryptAsymAlgo);
     /// allow or forbid user interface from the underlying CNG provider
     // - false allows e.g. a smart-card PIN dialog when signing
     // - true is typically required for services and other unattended processes
+    // - for ML-KEM this applies to key acquisition only: NCryptDecapsulate()
+    // has no silent flag, so unattended use requires a non-interactive KSP
     procedure SetSilent(Value: boolean);
     /// return true if KSP user interface has been disabled
     function Silent: boolean;
@@ -333,7 +344,13 @@ type
     function ToDer: RawByteString; override;
     /// return the public key stored in the associated X.509 certificate
     function ToSubjectPublicKey: RawByteString; override;
-    /// private key decryption is not implemented yet
+    /// sign a message using pure ML-DSA, or the inherited RSA/ECC signing
+    function Sign(Algorithm: TCryptAsymAlgo;
+      Data: pointer; DataLen: integer): RawByteString; overload; override;
+    /// decapsulate ML-KEM using a KSP key without exporting the private key
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; override;
+    /// decrypt an RSA-sealed message using the CNG private key
     function Open(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; override;
   end;
@@ -341,6 +358,67 @@ type
 /// small internal conversion function between algorithms types enumerates
 function CngSignParams(Algo: TCryptAsymAlgo;
   out Hash: TNcryptHashAlgo; out Mode: TNcryptSignMode): boolean;
+
+
+{ ***************** Windows CNG Post-Quantum ML-DSA and ML-KEM Keys }
+
+type
+  /// ML-DSA or ML-KEM public key using the CNG API of Windows 11 24H2+
+  // - set to CryptPublicKey[ckaMlDsa44 .. ckaMlKem1024] at startup if Windows
+  // knows the algorithm - RegisterOpenSsl overrides it with OpenSSL 3.5+
+  TCryptPublicKeyCngMl = class(TCryptPublicKey)
+  protected
+    fKey: BCRYPT_KEY_HANDLE;
+  public
+    destructor Destroy; override;
+    /// load a raw FIPS 204 / FIPS 203 public key, or its PEM or DER encoding
+    function Load(Algorithm: TCryptKeyAlgo;
+      const PublicKeySaved: RawByteString): boolean; override;
+    /// verify a pure ML-DSA signature of the message itself
+    function Verify(Algorithm: TCryptAsymAlgo;
+      Data, Sig: pointer; DataLen, SigLen: integer): boolean; overload; override;
+    /// returns false because these keys have no x,y parameters
+    function GetParams(out x, y: RawByteString): boolean; override;
+    /// returns '' because ML-KEM gives a shared secret, not an encryption
+    function Seal(const Message: RawByteString;
+      const Cipher: RawUtf8): RawByteString; override;
+    /// generate a ML-KEM shared secret and its encapsulation
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean; override;
+  end;
+
+  /// ML-DSA or ML-KEM private key using the CNG API of Windows 11 24H2+
+  // - set to CryptPrivateKey[ckaMlDsa44 .. ckaMlKem1024] at startup if Windows
+  // knows the algorithm - RegisterOpenSsl overrides it with OpenSSL 3.5+
+  // - the key is not persisted in any Windows key storage provider
+  // - is saved as a PKCS#8 with only its seed, as accepted by OpenSSL 3.5, or
+  // with its expanded key if it was loaded with no seed
+  TCryptPrivateKeyCngMl = class(TCryptPrivateKey)
+  protected
+    fKey: BCRYPT_KEY_HANDLE;
+    function FromDer(algo: TCryptKeyAlgo; const der: RawByteString;
+      pub: TCryptPublicKey): boolean; override;
+  public
+    destructor Destroy; override;
+    /// generate a new ML-DSA key pair
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+      overload; override;
+    /// generate a new ML-DSA or ML-KEM key pair
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+      overload; override;
+    /// return the PKCS#8 PrivateKeyInfo with the seed or the expanded key
+    function ToDer: RawByteString; override;
+    /// return the raw FIPS 204 / FIPS 203 public key
+    function ToSubjectPublicKey: RawByteString; override;
+    /// create a pure ML-DSA signature of the message itself
+    function Sign(Algorithm: TCryptAsymAlgo;
+      Data: pointer; DataLen: integer): RawByteString; overload; override;
+    /// returns '' because ML-KEM gives a shared secret, not an encryption
+    function Open(const Message: RawByteString;
+      const Cipher: RawUtf8): RawByteString; override;
+    /// retrieve a ML-KEM shared secret from its encapsulation
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; override;
+  end;
 
 
 
@@ -605,6 +683,94 @@ begin
   end;
 end;
 
+function TCryptPrivateKeyCng.Sign(Algorithm: TCryptAsymAlgo;
+  Data: pointer; DataLen: integer): RawByteString;
+var
+  key: TWinCertCngKey;
+  log: ISynLog;
+  len, flags: cardinal;
+  err: integer;
+  empty: byte;
+begin
+  FastAssignNew(result);
+  if not (Algorithm in CAA_MLDSA) then
+  begin
+    if not (fKeyAlgo in CKA_MLKEM + CKA_MLDSA) then
+      result := inherited Sign(Algorithm, Data, DataLen);
+    exit;
+  end;
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     (Algorithm <> fCert.fCaa) or
+     (CAA_CKA[Algorithm] <> fKeyAlgo) or
+     (DataLen < 0) or
+     ((DataLen <> 0) and (Data = nil)) or
+     not Assigned(NCrypt.SignHash) or
+     not KeyInit(key, log, 'Sign') then
+    exit;
+  try
+    // pure ML-DSA signs the message itself with an empty context, not a hash
+    // - no size query or private key export, as for the classical KSP path
+    flags := 0;
+    if wckSilent in fCert.fKeyOptions then
+      flags := NCRYPT_SILENT_FLAG;
+    len := MLDSA_SIGSIZE[Algorithm];
+    if Data = nil then
+    begin
+      empty := 0;
+      Data := @empty; // non-nil buffer for a zero-length message
+    end;
+    err := NCrypt.SignHash(key.Handle, nil, Data, DataLen,
+      FastNewRawByteString(result, len), len, len, flags);
+    if (err <> NO_ERROR) or
+       (len <> MLDSA_SIGSIZE[Algorithm]) then
+    begin
+      FastAssignNew(result);
+      if Assigned(log) then
+        log.Log(sllTrace, 'Sign: NCryptSignHash failed as % len=%',
+          [OsErrorShort(err), len], self);
+    end;
+  finally
+    key.Done;
+  end;
+end;
+
+function TCryptPrivateKeyCng.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  key: TWinCertCngKey;
+  log: ISynLog;
+  slen: cardinal;
+  err: integer;
+begin
+  result := false;
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     not (fKeyAlgo in CKA_MLKEM) or
+     (length(Cipher) <> MLKEM_CIPHERSIZE[fKeyAlgo]) or
+     not Assigned(NCrypt.Decapsulate) or
+     not KeyInit(key, log, 'Decapsulate') then
+    exit;
+  try
+    slen := MLKEM_SECRETSIZE;
+    // implicit rejection may return success with an unrelated secret as FIPS 203
+    // - NCryptDecapsulate reserves dwFlags (no NCRYPT_SILENT_FLAG), whereas
+    // KeyInit above honors wckSilent at acquisition time
+    err := NCrypt.Decapsulate(key.Handle, pointer(Cipher), length(Cipher),
+      FastNewRawByteString(Secret, slen), slen, slen, 0);
+    result := (err = NO_ERROR) and
+              (slen = MLKEM_SECRETSIZE);
+    if not result then
+      if Assigned(log) then
+        log.Log(sllTrace, 'Decapsulate: NCryptDecapsulate failed as % len=%',
+          [OsErrorShort(err), slen], self);
+  finally
+    if not result then
+      FillZero(Secret);
+    key.Done;
+  end;
+end;
+
 function TCryptPrivateKeyCng.DecryptPkcs1(Input: pointer): RawByteString;
 var
   key: TWinCertCngKey;
@@ -670,6 +836,540 @@ begin
   modlen := RsaModulus; // also ensure fCert has a valid RSA public key
   if modlen <> 0 then
     result := RsaOpen(TAesFast[mode], bits, modlen, Message, DecryptPkcs1);
+end;
+
+
+{ ***************** Windows CNG Post-Quantum ML-DSA and ML-KEM Keys }
+
+type
+  // the key material stored in a ML-DSA or ML-KEM CNG key blob
+  TCngMlBlob = (
+    cmbPublic,   // FIPS 204 public key or FIPS 203 encapsulation key
+    cmbPrivate,  // FIPS 204 private key or FIPS 203 decapsulation key
+    cmbSeed);    // 32-byte ML-DSA or 64-byte ML-KEM (d || z) private seed
+
+  // header of BCRYPT_PQDSA_KEY_BLOB and BCRYPT_MLKEM_KEY_BLOB, followed by the
+  // parameter set as UTF-16 text with its ending #0, then by the key material
+  TCngMlKeyBlob = record
+    dwMagic: cardinal;
+    cbParameterSet: cardinal;
+    cbKey: cardinal;
+  end;
+  PCngMlKeyBlob = ^TCngMlKeyBlob;
+
+const
+  CKA_CNGML = CKA_MLDSA + CKA_MLKEM;
+  // CNG algorithm identifiers, blob types and magic numbers, by "is ML-KEM"
+  CNGML_ALGORITHM: array[boolean] of PWideChar = (
+    'ML-DSA', 'ML-KEM');
+  CNGML_BLOB: array[boolean, TCngMlBlob] of PWideChar = (
+    ('PQDSAPUBLICBLOB', 'PQDSAPRIVATEBLOB', 'PQDSAPRIVATESEEDBLOB'),
+    ('MLKEMPUBLICBLOB', 'MLKEMPRIVATEBLOB', 'MLKEMPRIVATESEEDBLOB'));
+  CNGML_MAGIC: array[boolean, TCngMlBlob] of cardinal = (
+    ($4b505344, $4b535344, $53535344),  // 'DSPK' 'DSSK' 'DSSS'
+    ($504b4c4d, $524b4c4d, $534b4c4d)); // 'MLKP' 'MLKR' 'MLKS'
+  // CNG "ParameterSetName" property values
+  CNGML_PARAMSET: array[ckaMlDsa44 .. ckaMlKem1024] of PWideChar = (
+    '44', '65', '87', '512', '768', '1024');
+
+var
+  // the ML-DSA and ML-KEM algorithm providers, opened at startup if available
+  CngMlProvider: array[boolean] of BCRYPT_ALG_HANDLE;
+
+// all those functions expect cka in CKA_CNGML, as checked by their callers
+
+function CngMlSize(cka: TCryptKeyAlgo; blob: TCngMlBlob): PtrInt;
+var
+  caa: TCryptAsymAlgo;
+begin
+  // the exact FIPS 204 / FIPS 203 size in bytes of this key material
+  result := 0;
+  if cka in CKA_MLKEM then
+    case blob of
+      cmbPublic:
+        result := MLKEM_PUBSIZE[cka];
+      cmbPrivate:
+        result := MLKEM_PRIVSIZE[cka];
+      cmbSeed:
+        result := MLKEM_SEEDSIZE;
+    end
+  else if blob = cmbSeed then
+    result := MLDSA_SEEDSIZE
+  else
+    for caa := low(MLDSA_PUBSIZE) to high(MLDSA_PUBSIZE) do
+      if CAA_CKA[caa] = cka then
+      begin
+        if blob = cmbPublic then
+          result := MLDSA_PUBSIZE[caa]
+        else
+          result := MLDSA_PRIVSIZE[caa];
+        break;
+      end;
+end;
+
+function CngMlParamSet(cka: TCryptKeyAlgo; out len: PtrInt): PWideChar;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := CNGML_PARAMSET[cka];
+  len := (StrLenW(result) + 1) * 2; // UTF-16 with its ending #0
+end;
+
+procedure CngMlFree(var key: BCRYPT_KEY_HANDLE);
+begin
+  if key = nil then
+    exit;
+  WinBCrypt.DestroyKey(key);
+  key := nil;
+end;
+
+function CngMlGenerate(cka: TCryptKeyAlgo): BCRYPT_KEY_HANDLE;
+var
+  alg: BCRYPT_ALG_HANDLE;
+  ps: PWideChar;
+  pslen: PtrInt;
+begin
+  result := nil;
+  alg := CngMlProvider[cka in CKA_MLKEM];
+  if alg = nil then
+    exit;
+  ps := CngMlParamSet(cka, pslen);
+  if WinBCrypt.GenerateKeyPair(alg, result, 0, 0) <> 0 then
+    result := nil
+  else if (WinBCrypt.SetProperty(result, 'ParameterSetName', ps, pslen, 0) <> 0) or
+          (WinBCrypt.FinalizeKeyPair(result, 0) <> 0) then
+    CngMlFree(result);
+end;
+
+function CngMlImport(cka: TCryptKeyAlgo; blob: TCngMlBlob;
+  key: pointer; keylen: PtrInt): BCRYPT_KEY_HANDLE;
+var
+  kem: boolean;
+  ps: PWideChar;
+  pslen: PtrInt;
+  h: PCngMlKeyBlob;
+  tmp: TSynTempBuffer;
+begin
+  result := nil;
+  kem := cka in CKA_MLKEM;
+  if (CngMlProvider[kem] = nil) or
+     (key = nil) or
+     (keylen <> CngMlSize(cka, blob)) then // exact size before any allocation
+    exit;
+  ps := CngMlParamSet(cka, pslen);
+  h := tmp.Init(SizeOf(h^) + pslen + keylen); // header + parameter set + key
+  try
+    h^.dwMagic := CNGML_MAGIC[kem, blob];
+    h^.cbParameterSet := pslen;
+    h^.cbKey := keylen;
+    inc(h);
+    MoveFast(ps^, h^, pslen);
+    MoveFast(key^, PByteArray(h)[pslen], keylen);
+    if WinBCrypt.ImportKeyPair(CngMlProvider[kem], nil, CNGML_BLOB[kem, blob],
+         result, tmp.buf, tmp.len, 0) <> 0 then
+      result := nil;
+  finally
+    if blob <> cmbPublic then
+      FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+    tmp.Done;
+  end;
+end;
+
+function CngMlExport(key: BCRYPT_KEY_HANDLE; cka: TCryptKeyAlgo;
+  blob: TCngMlBlob): RawByteString;
+var
+  kem: boolean;
+  typ, ps: PWideChar;
+  keylen, pslen: PtrInt;
+  len: cardinal;
+  h: PCngMlKeyBlob;
+  tmp: TSynTempBuffer;
+begin
+  // returns '' on error, e.g. for the cmbSeed of a key imported as cmbPrivate
+  FastAssignNew(result);
+  if key = nil then
+    exit;
+  kem := cka in CKA_MLKEM;
+  typ := CNGML_BLOB[kem, blob];
+  keylen := CngMlSize(cka, blob);
+  ps := CngMlParamSet(cka, pslen);
+  len := 0;
+  if (WinBCrypt.ExportKey(key, nil, typ, nil, 0, len, 0) <> 0) or
+     (len <> cardinal(SizeOf(h^) + pslen + keylen)) then // before allocation
+    exit;
+  h := tmp.Init(len);
+  try
+    if (WinBCrypt.ExportKey(key, nil, typ, h, len, len, 0) = 0) and
+       (len = cardinal(tmp.len)) and
+       (h^.dwMagic = CNGML_MAGIC[kem, blob]) and
+       (h^.cbParameterSet = cardinal(pslen)) and
+       (h^.cbKey = cardinal(keylen)) and
+       CompareMem(@PByteArray(h)[SizeOf(h^)], ps, pslen) then
+      FastSetRawByteString(result, @PByteArray(h)[SizeOf(h^) + pslen], keylen);
+  finally
+    if blob <> cmbPublic then
+      FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+    tmp.Done;
+  end;
+end;
+
+
+{ TCryptPublicKeyCngMl }
+
+destructor TCryptPublicKeyCngMl.Destroy;
+begin
+  inherited Destroy;
+  CngMlFree(fKey);
+end;
+
+function TCryptPublicKeyCngMl.Load(Algorithm: TCryptKeyAlgo;
+  const PublicKeySaved: RawByteString): boolean;
+var
+  raw: RawByteString;
+begin
+  result := false;
+  if (fKeyAlgo <> ckaNone) or
+     not (Algorithm in CKA_CNGML) then
+    exit;
+  // the raw format, as stored in a X.509 certificate, has a fixed size
+  raw := PublicKeySaved;
+  if length(raw) <> CngMlSize(Algorithm, cmbPublic) then
+    // or the regular ASN1_SEQ format in PEM or DER, with this algorithm OID
+    raw := SeqToEccPubKey(Algorithm, PemToDer(raw));
+  fKey := CngMlImport(Algorithm, cmbPublic, pointer(raw), length(raw));
+  if fKey = nil then
+    exit;
+  fKeyAlgo := Algorithm;
+  result := true;
+end;
+
+function TCryptPublicKeyCngMl.Verify(Algorithm: TCryptAsymAlgo;
+  Data, Sig: pointer; DataLen, SigLen: integer): boolean;
+begin
+  // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
+  result := (self <> nil) and
+            (fKey <> nil) and
+            (Algorithm in CAA_MLDSA) and
+            (CAA_CKA[Algorithm] = fKeyAlgo) and // ML-DSA with this key size
+            (DataLen >= 0) and // those are 32-bit unsigned values for Windows
+            ((DataLen = 0) or (Data <> nil)) and
+            (Sig <> nil) and
+            (SigLen = MLDSA_SIGSIZE[Algorithm]) and
+            (WinBCrypt.VerifySignature(
+               fKey, nil, Data, DataLen, Sig, SigLen, 0) = 0);
+end;
+
+function TCryptPublicKeyCngMl.GetParams(out x, y: RawByteString): boolean;
+begin
+  result := false;
+end;
+
+function TCryptPublicKeyCngMl.Seal(const Message: RawByteString;
+  const Cipher: RawUtf8): RawByteString;
+begin
+  FastAssignNew(result);
+end;
+
+function TCryptPublicKeyCngMl.Encapsulate(
+  out Cipher, Secret: RawByteString): boolean;
+var
+  clen, slen: cardinal;
+begin
+  result := false;
+  if (self = nil) or
+     (fKey = nil) or
+     not (fKeyAlgo in CKA_MLKEM) then
+    exit;
+  // no size query: FIPS 203 encapsulations and secrets have a fixed size
+  clen := MLKEM_CIPHERSIZE[fKeyAlgo];
+  slen := MLKEM_SECRETSIZE;
+  try
+    result := (WinBCrypt.Encapsulate(fKey,
+                 FastNewRawByteString(Secret, slen), slen, slen,
+                 FastNewRawByteString(Cipher, clen), clen, clen, 0) = 0) and
+              (slen = MLKEM_SECRETSIZE) and
+              (clen = MLKEM_CIPHERSIZE[fKeyAlgo]);
+  finally
+    if not result then
+    begin
+      FillZero(Secret);
+      FastAssignNew(Cipher);
+    end;
+  end;
+end;
+
+
+{ TCryptPrivateKeyCngMl }
+
+destructor TCryptPrivateKeyCngMl.Destroy;
+begin
+  inherited Destroy;
+  CngMlFree(fKey);
+end;
+
+function TCryptPrivateKeyCngMl.FromDer(algo: TCryptKeyAlgo;
+  const der: RawByteString; pub: TCryptPublicKey): boolean;
+var
+  bin, choice, raw: RawByteString;
+  inp, key, seed, exp: TAsnBuffer;
+  typ: integer;
+begin
+  result := false;
+  if (fKey <> nil) or
+     not (algo in CKA_CNGML) then
+    exit;
+  try
+    bin := PemToDer(der);
+    choice := SeqToEccPrivKey(algo, bin); // check the OID of this algorithm
+    inp.Data := pointer(choice);
+    inp.Len := length(choice);
+    typ := AsnNextDer(inp, key);
+    if inp.Len = 0 then // a single CHOICE - CngMlImport() checks its exact size
+      case typ of
+        ASN1_CTX0:   // seed
+          fKey := CngMlImport(algo, cmbSeed, key.Data, key.Len);
+        ASN1_OCTSTR: // expandedKey
+          fKey := CngMlImport(algo, cmbPrivate, key.Data, key.Len);
+        ASN1_SEQ:    // both, as saved by OpenSSL: they should be consistent
+          if (AsnNextDer(key, seed) = ASN1_OCTSTR) and
+             (seed.Len = CngMlSize(algo, cmbSeed)) and
+             (AsnNextDer(key, exp) = ASN1_OCTSTR) and
+             (exp.Len = CngMlSize(algo, cmbPrivate)) and
+             (key.Len = 0) then
+          begin
+            fKey := CngMlImport(algo, cmbSeed, seed.Data, seed.Len);
+            raw := CngMlExport(fKey, algo, cmbPrivate);
+            if (raw = '') or
+               not IsEqual(pointer(raw)^, exp.Data^, exp.Len) then // constant-time
+              CngMlFree(fKey);
+            FillZero(raw);
+          end;
+      end;
+    // an associated public key should match this private key
+    if (fKey <> nil) and
+       (pub <> nil) then
+    begin
+      raw := CngMlExport(fKey, algo, cmbPublic);
+      if (raw = '') or
+         (PClass(pub)^ <> TCryptPublicKeyCngMl) or
+         (pub.KeyAlgo <> algo) or
+         (raw <> CngMlExport(TCryptPublicKeyCngMl(pub).fKey, algo, cmbPublic)) then
+        CngMlFree(fKey);
+    end;
+    result := fKey <> nil;
+  finally
+    if not result then
+      CngMlFree(fKey);
+    FillZero(raw);
+    FillZero(choice);
+    FillZero(bin);
+  end;
+end;
+
+function TCryptPrivateKeyCngMl.Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+begin
+  result := Generate(CAA_CKA[Algorithm]);
+end;
+
+function TCryptPrivateKeyCngMl.Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+begin
+  FastAssignNew(result);
+  if (self = nil) or
+     (fKeyAlgo <> ckaNone) or
+     not (Algorithm in CKA_CNGML) then
+    exit;
+  fKey := CngMlGenerate(Algorithm);
+  try
+    result := CngMlExport(fKey, Algorithm, cmbPublic);
+    if result <> '' then
+      fKeyAlgo := Algorithm;
+  finally
+    if fKeyAlgo = ckaNone then
+      CngMlFree(fKey); // no key is kept if its public key can not be returned
+  end;
+end;
+
+function TCryptPrivateKeyCngMl.ToDer: RawByteString;
+var
+  typ: integer;
+  key, oct: RawByteString;
+begin
+  FastAssignNew(result);
+  if (self = nil) or
+     (fKey = nil) then
+    exit;
+  try
+    // the seed is what FIPS 204 / FIPS 203 compute the keys from
+    typ := ASN1_CTX0;
+    key := CngMlExport(fKey, fKeyAlgo, cmbSeed);
+    if key = '' then
+    begin
+      // this key was loaded with no seed
+      typ := ASN1_OCTSTR;
+      key := CngMlExport(fKey, fKeyAlgo, cmbPrivate);
+      if key = '' then
+        exit;
+    end;
+    // PKCS#8 PrivateKeyInfo with the private key CHOICE, as OpenSSL 3.5
+    oct := Asn(typ, [key]);
+    FillZero(key);
+    key := AsnOctStr(oct);
+    FillZero(oct);
+    result := Asn(ASN1_SEQ, [
+                Asn(0), // version
+                CkaToSeq(fKeyAlgo),
+                key
+              ]);
+  finally
+    FillZero(key);
+    FillZero(oct);
+  end;
+end;
+
+function TCryptPrivateKeyCngMl.ToSubjectPublicKey: RawByteString;
+begin
+  if (self = nil) or
+     (fKey = nil) then
+    FastAssignNew(result)
+  else
+    result := CngMlExport(fKey, fKeyAlgo, cmbPublic);
+end;
+
+function TCryptPrivateKeyCngMl.Sign(Algorithm: TCryptAsymAlgo;
+  Data: pointer; DataLen: integer): RawByteString;
+var
+  len: cardinal;
+begin
+  FastAssignNew(result);
+  if (self = nil) or
+     (fKey = nil) or
+     not (Algorithm in CAA_MLDSA) or
+     (CAA_CKA[Algorithm] <> fKeyAlgo) or // ML-DSA with this key size
+     (DataLen < 0) or // is a 32-bit unsigned value for Windows
+     ((DataLen <> 0) and (Data = nil)) then
+    exit;
+  // no size query: FIPS 204 signatures have a fixed size
+  len := MLDSA_SIGSIZE[Algorithm];
+  // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
+  if (WinBCrypt.SignHash(fKey, nil, Data, DataLen,
+        FastNewRawByteString(result, len), len, len, 0) <> 0) or
+     (len <> MLDSA_SIGSIZE[Algorithm]) then
+    FastAssignNew(result);
+end;
+
+function TCryptPrivateKeyCngMl.Open(const Message: RawByteString;
+  const Cipher: RawUtf8): RawByteString;
+begin
+  FastAssignNew(result);
+end;
+
+function TCryptPrivateKeyCngMl.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  slen: cardinal;
+begin
+  result := false;
+  if (self = nil) or
+     (fKey = nil) or
+     not (fKeyAlgo in CKA_MLKEM) or
+     (length(Cipher) <> MLKEM_CIPHERSIZE[fKeyAlgo]) then
+    exit;
+  // a tampered Cipher returns true with an unrelated Secret, as FIPS 203
+  slen := MLKEM_SECRETSIZE;
+  try
+    result := (WinBCrypt.Decapsulate(fKey, pointer(Cipher), length(Cipher),
+                 FastNewRawByteString(Secret, slen), slen, slen, 0) = 0) and
+              (slen = MLKEM_SECRETSIZE);
+  finally
+    if not result then
+      FillZero(Secret);
+  end;
+end;
+
+
+type
+  /// 'ML-DSA-44' .. 'ML-DSA-87' Asym() algorithms over the classes above
+  TCryptAsymCngMl = class(TCryptAsym)
+  protected
+    fCaa: TCryptAsymAlgo;
+  public
+    constructor Create(const name: RawUtf8); override;
+    function KeyAlgo: TCryptKeyAlgo; override;
+    procedure GenerateDer(out pub, priv: RawByteString;
+      const privpwd: RawUtf8); override;
+    function Sign(hasher: TCryptHasher; msg: pointer; msglen: PtrInt;
+      const priv: RawByteString; out sig: RawByteString;
+      const privpwd: RawUtf8 = ''): boolean; override;
+    function Verify(hasher: TCryptHasher; msg: pointer; msglen: PtrInt;
+      const pub, sig: RawByteString): boolean; override;
+  end;
+
+
+{ TCryptAsymCngMl }
+
+constructor TCryptAsymCngMl.Create(const name: RawUtf8);
+begin
+  fCaa := caaMlDsa44; // name is CAA_JWT[] with an optional '-cng' suffix
+  while not IdemPChar(pointer(name), pointer(CAA_JWT[fCaa])) do
+    if fCaa = caaMlDsa87 then
+      ECrypt.RaiseUtf8('%.Create: unsupported %', [self, name])
+    else
+      inc(fCaa);
+  inherited Create(name); // also register it to GlobalCryptAlgo main list
+end;
+
+function TCryptAsymCngMl.KeyAlgo: TCryptKeyAlgo;
+begin
+  result := CAA_CKA[fCaa];
+end;
+
+procedure TCryptAsymCngMl.GenerateDer(out pub, priv: RawByteString;
+  const privpwd: RawUtf8);
+var
+  key: ICryptPrivateKey;
+begin
+  if privpwd <> '' then
+    ECrypt.RaiseUtf8('%.GenerateDer(%): unsupported privpwd', [self, fName]);
+  key := TCryptPrivateKeyCngMl.Create;
+  pub := key.Generate(fCaa);
+  if pub = '' then
+    exit;
+  priv := key.ToDer;
+  if priv = '' then
+    FastAssignNew(pub)
+  else
+    pub := X509PubKeyToDer(CAA_CKA[fCaa], pub);
+end;
+
+function TCryptAsymCngMl.Sign(hasher: TCryptHasher; msg: pointer;
+  msglen: PtrInt; const priv: RawByteString; out sig: RawByteString;
+  const privpwd: RawUtf8): boolean;
+var
+  key: ICryptPrivateKey;
+begin
+  result := false;
+  FastAssignNew(sig);
+  if (PtrUInt(msglen) > PtrUInt(high(integer))) or
+     ((msglen <> 0) and (msg = nil)) then
+    exit; // do not narrow an out-of-range PtrInt on Win64
+  key := TCryptPrivateKeyCngMl.Create; // hasher is ignored: pure signature
+  if key.Load(CAA_CKA[fCaa], nil, priv, privpwd) then
+    sig := key.Sign(fCaa, msg, integer(msglen));
+  result := sig <> '';
+end;
+
+function TCryptAsymCngMl.Verify(hasher: TCryptHasher; msg: pointer;
+  msglen: PtrInt; const pub, sig: RawByteString): boolean;
+var
+  key: ICryptPublicKey;
+begin
+  result := false;
+  if (PtrUInt(msglen) > PtrUInt(high(integer))) or
+     ((msglen <> 0) and (msg = nil)) or
+     (length(sig) <> MLDSA_SIGSIZE[fCaa]) then
+    exit;
+  key := TCryptPublicKeyCngMl.Create;
+  result := key.Load(CAA_CKA[fCaa], pub) and
+            key.Verify(fCaa, msg, pointer(sig), integer(msglen), length(sig));
 end;
 
 
@@ -808,11 +1508,14 @@ begin
   if not fX509.LoadFromDer(der) then
     RaiseError('Create: invalid X.509 certificate');
   xka := fX509.Signed.SubjectPublicKeyAlgorithm;
-  if not (xka in [xkaRsa, xkaRsaPss, xkaEcc256, xkaEcc384, xkaEcc512]) then
+  if not (xka in [xkaRsa, xkaRsaPss, xkaEcc256, xkaEcc384, xkaEcc512,
+                  xkaMlDsa44 .. xkaMlDsa87, xkaMlKem512 .. xkaMlKem1024]) then
     RaiseError('Create: unsupported public key algorithm %',
       [ToText(xka)^]);
   // XKA_TO_CAA defaults RSA/RSA-PSS to SHA-256, as with PKCS#11
-  fCaa := XKA_TO_CAA[xka];
+  // - its range excludes ML-KEM, which has no signature algorithm
+  if not (XKA_TO_CKA[xka] in CKA_MLKEM) then
+    fCaa := XKA_TO_CAA[xka];
   // safe access of its own private key using the Windows CNG API
   fPrivateKey := TCryptPrivateKeyCng.Create(self);
 end;
@@ -963,13 +1666,16 @@ end;
 function TCryptCertCng.AsymAlgo: TCryptAsymAlgo;
 begin
   // don't return fCryptAlgo.AsymAlgo which is not relevant here
-  result := fCaa;
+  if IsKem then
+    result := CertAlgo.AsymAlgo // raises: KEM has no signature algorithm
+  else
+    result := fCaa;
 end;
 
 function TCryptCertCng.CertAlgo: TCryptCertAlgo;
 begin
   // certificate parsing/verification still uses the regular TX509 engine
-  result := CryptCertX509[fCaa];
+  result := ResolveCertAlgo(fCaa);
 end;
 
 function TCryptCertCng.Generate(Usages: TCryptCertUsages;
@@ -1018,6 +1724,7 @@ function TCryptCertCng.Sign(Data: pointer; Len: integer;
 begin
   if HasPrivateSecret and
      (fX509 <> nil) and
+     not IsKem and
      (Usage in fX509.Usages) then
     result := fPrivateKey.Sign(fCaa, Data, Len)
   else
@@ -1034,6 +1741,8 @@ end;
 
 procedure TCryptCertCng.SetAsymAlgo(caa: TCryptAsymAlgo);
 begin
+  if IsKem then
+    RaiseError('SetAsymAlgo: KEM has no signature algorithm');
   if caa = fCaa then
     exit;
   if fX509 = nil then
@@ -1054,7 +1763,7 @@ begin
         exit;
       end;
   else
-    // ECC curves should remain exactly compatible with their key algorithm
+    // ECC and ML-DSA should remain exactly compatible with their key algorithm
     if CAA_CKA[fCaa] = CAA_CKA[caa] then
     begin
       fCaa := caa;
@@ -1104,11 +1813,39 @@ end;
 
 
 procedure InitializeUnit;
+var
+  kem: boolean;
+  cka: TCryptKeyAlgo;
+  caa: TCryptAsymAlgo;
 begin
+  // Windows 11 24H2+ knows ML-DSA and ML-KEM: asking for an algorithm provider
+  // is the only way to know it - RegisterOpenSsl may override those classes
+  if not (wsWeakCng in WindowsSpecs) and // Wine only implements stubs
+     WinBCrypt.Available then
+    for kem := false to Assigned(WinBCrypt.Encapsulate) and // ML-KEM own API
+                        Assigned(WinBCrypt.Decapsulate) do
+      if WinBCrypt.OpenAlgorithmProvider(
+           CngMlProvider[kem], CNGML_ALGORITHM[kem], nil, 0) <> 0 then
+        CngMlProvider[kem] := nil;
+  for cka := ckaMlDsa44 to ckaMlKem1024 do
+    if CngMlProvider[cka in CKA_MLKEM] <> nil then
+    begin
+      CryptPublicKey[cka]  := TCryptPublicKeyCngMl;
+      CryptPrivateKey[cka] := TCryptPrivateKeyCngMl;
+    end;
+  if CngMlProvider[{kem=}false] <> nil then
+    for caa := caaMlDsa44 to caaMlDsa87 do
+      CryptAsym[caa] := TCryptAsymCngMl.Implements([
+        CAA_JWT[caa], CAA_JWT[caa] + '-cng']);
 end;
 
 procedure FinalizeUnit;
+var
+  kem: boolean;
 begin
+  for kem := false to true do
+    if CngMlProvider[kem] <> nil then
+      WinBCrypt.CloseAlgorithmProvider(CngMlProvider[kem], 0);
   {$ifdef USE_PROV_RSA_AES}
   if (CryptoApiAesProvider <> nil) and
      (CryptoApiAesProvider <> HCRYPTPROV_NOTTESTED) then

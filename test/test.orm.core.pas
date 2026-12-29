@@ -110,6 +110,8 @@ type
   /// this test case will test some generic classes
   // defined and implemented in the mormot.orm.core.pas unit
   TTestOrmCore = class(TSynTestCase)
+  protected
+    procedure DoUniqueUpdate;
   published
     /// test the TOrm class
     // - especially SQL auto generation, or JSON export/import
@@ -122,17 +124,45 @@ type
     // - use ExportServerGlobalLibraryRequest/TRestClientLibraryRequest for communication
     // - without any SQLite3 engine linked
     procedure _TRestServerFullMemory;
+    /// exercise bulk DELETE batches and sequential fallback
+    procedure _BulkBatchDelete;
   end;
 
 implementation  
 
 type
+  TOrmBatchDelete = class(TOrm)
+  protected
+    fName: RawUtf8;
+  published
+    property Name: RawUtf8 read fName write fName stored AS_UNIQUE;
+  end;
+
+  TOrmUniqueUpdate = class(TOrm)
+  protected
+    fCode: integer;
+    fName: RawUtf8;
+  published
+    property Code: integer
+      read fCode write fCode stored AS_UNIQUE;
+    property Name: RawUtf8
+      read fName write fName stored AS_UNIQUE;
+  end;
+
   TOrmJson = class(TOrm)
   protected
     fJson: RawJson;
   published
     property Json: RawJson
       read fJson write fJson;
+  end;
+
+  TOrmNullable = class(TOrm)
+  protected
+    fRate: TNullableFloat;
+  published
+    property Rate: TNullableFloat
+      read fRate write fRate;
   end;
 
 { TTestOrmCore }
@@ -168,6 +198,255 @@ begin
   Check(U.Address = 'addr');
   Check(U.Port = '');
   Check(U.Root = '');
+end;
+
+procedure TTestOrmCore._BulkBatchDelete;
+var
+  Model: TOrmModel;
+  Server: TRestServerFullMemory;
+  Rec: TOrmBatchDelete;
+  Batch: TRestBatch;
+  IDs: TIDDynArray;
+  i: integer;
+  bak: boolean;
+  call: TRestUriParams;
+begin
+  Model := TOrmModel.Create([TOrmBatchDelete]);
+  try
+    Server := TRestServerFullMemory.Create(Model);
+    try
+      Check(rsoNoTableURI in Server.Options, 'remote ORM disabled by default');
+      call.Init('root/BatchDelete', 'GET', '', '');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_BADREQUEST);
+      call.Init('root', 'GET', '', 'select ID from BatchDelete');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_BADREQUEST);
+      call.Init('root/batch', 'POST', '', '[]');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_BADREQUEST);
+      call.Init('root/timestamp', 'GET', '', '');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_SUCCESS);
+      CheckEqual(call.OutInternalState, 0);
+      Rec := TOrmBatchDelete.Create;
+      try
+        for i := 1 to 128 do
+        begin
+          Rec.Name := Int32ToUtf8(i);
+          CheckEqual(Server.Orm.Add(Rec, true), i);
+        end;
+        // two transaction chunks; reverse batch order; reuse a UNIQUE value
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 23);
+        try
+          for i := 64 downto 25 do
+            Check(Batch.Delete(i) >= 0);
+          Rec.Name := '64';
+          Check(Batch.Add(Rec, true, false, ALL_FIELDS) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 41);
+          for i := 0 to 39 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+          CheckEqual(IDs[40], 129);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 89);
+        for i := 1 to 128 do
+          Check(Server.Orm.MemberExists(TOrmBatchDelete, i) =
+            ((i < 25) or (i > 64)));
+        Check(Server.Orm.Retrieve(129, Rec));
+        CheckEqual(Rec.Name, '64');
+        // repeated or absent IDs are not silently deduplicated
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100);
+        try
+          for i := 1 to 18 do
+            Check(Batch.Delete(i) >= 0);
+          Check(Batch.Delete(1) >= 0);
+          Check(Batch.Delete(9999) >= 0);
+          Check(Batch.Delete(19) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 21);
+          for i := 0 to 17 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+          CheckEqual(IDs[18], HTTP_NOTMODIFIED);
+          CheckEqual(IDs[19], HTTP_NOTMODIFIED);
+          CheckEqual(IDs[20], HTTP_SUCCESS);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 70);
+        // native rollback-on-error stops at the failure (no native undo log)
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100,
+          [boExtendedJson, boRollbackOnError]);
+        try
+          for i := 80 to 96 do
+            Check(Batch.Delete(i) >= 0);
+          Check(Batch.Delete(9999) >= 0);
+          Check(Batch.Delete(97) >= 0);
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+          try
+            Check(Server.Orm.BatchSend(Batch, IDs) <> HTTP_SUCCESS);
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+          end;
+        finally
+          Batch.Free;
+        end;
+        for i := 80 to 96 do
+          Check(not Server.Orm.MemberExists(TOrmBatchDelete, i));
+        Check(Server.Orm.MemberExists(TOrmBatchDelete, 97));
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 53);
+        // sparse, scattered deletions must use the shared index map
+        for i := 130 to 1130 do
+        begin
+          Rec.Name := Int32ToUtf8(i);
+          CheckEqual(Server.Orm.Add(Rec, true), i);
+        end;
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100);
+        try
+          for i := 0 to 31 do
+            Check(Batch.Delete(130 + i * 3) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 32);
+          for i := 0 to 31 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 1022);
+        for i := 130 to 1130 do
+          if (i <= 223) and
+             ((i - 130) mod 3 = 0) then
+            Check(not Server.Orm.MemberExists(TOrmBatchDelete, i))
+          else
+          begin
+            Check(Server.Orm.Retrieve(i, Rec));
+            CheckEqual(Rec.Name, Int32ToUtf8(i));
+          end;
+        // check every deleted UNIQUE key can be reused
+        for i := 0 to 31 do
+        begin
+          Rec.Name := Int32ToUtf8(130 + i * 3);
+          CheckEqual(Server.Orm.Add(Rec, true), 1131 + i);
+        end;
+      finally
+        Rec.Free;
+      end;
+    finally
+      Server.Free;
+    end;
+  finally
+    Model.Free;
+  end;
+end;
+
+procedure TTestOrmCore.DoUniqueUpdate;
+const
+  MAX = 1000; // enough for some hash collisions
+var
+  server: TRestServerFullMemory;
+  rec: TOrmUniqueUpdate;
+  batch: TRestBatch;
+  ids: TIDDynArray;
+  i: integer;
+
+  procedure CheckRow(id, code: integer; const name: RawUtf8);
+  begin
+    Check(server.Orm.Retrieve('Code=?', [], [code], rec), 'code');
+    CheckEqual(rec.IDValue, id);
+    Check(server.Orm.Retrieve('Name=?', [], [name], rec), 'name');
+    CheckEqual(rec.IDValue, id);
+    CheckEqual(rec.Code, code);
+    CheckEqual(rec.Name, name);
+  end;
+
+begin
+  server := TRestServerFullMemory.CreateWithOwnModel([TOrmUniqueUpdate]);
+  try
+    rec := TOrmUniqueUpdate.Create;
+    try
+      for i := 1 to MAX do
+      begin
+        rec.Code := i;
+        rec.Name := Make(['old', i]);
+        CheckEqual(server.Orm.Add(rec, true), i);
+      end;
+      // update one or both UNIQUE fields
+      for i := 1 to MAX do
+      begin
+        Check(server.Orm.Retrieve(i, rec));
+        rec.Name := Make(['new', i]);
+        if i and 1 = 0 then
+          Check(server.Orm.Update(rec, 'Name'))
+        else
+        begin
+          rec.Code := i + MAX;
+          Check(server.Orm.Update(rec));
+        end;
+      end;
+      batch := TRestBatch.Create(server.Orm, TOrmUniqueUpdate, 100);
+      try
+        for i := 1 to 100 do
+        begin
+          rec.IDValue := i;
+          rec.Code := i + MAX * 2;
+          Check(batch.Update(rec, 'Code') >= 0);
+        end;
+        CheckEqual(server.Orm.BatchSend(batch, ids), HTTP_SUCCESS);
+      finally
+        batch.Free;
+      end;
+      for i := 1 to MAX do
+      begin
+        if i <= 100 then
+          CheckRow(i, i + MAX * 2, Make(['new', i]))
+        else
+          CheckRow(i, i + (i and 1) * MAX, Make(['new', i]));
+        Check(not server.Orm.Retrieve('Name=?', [], [Make(['old', i])], rec));
+      end;
+      // a rejected update should leave both fields untouched
+      Check(server.Orm.Retrieve(7, rec));
+      rec.Code := 0;
+      rec.Name := 'new8';
+      Check(not server.Orm.Update(rec), 'duplicate');
+      CheckRow(7, 7 + MAX * 2, 'new7');
+      CheckRow(8, 8 + MAX * 2, 'new8');
+      Check(not server.Orm.Retrieve('Code=?', [], [0], rec));
+      // only the previous values could be added
+      rec.Code := 0;
+      rec.Name := 'new7';
+      Check(server.Orm.Add(rec, true) <= 0, 'new7');
+      rec.Name := 'old7';
+      CheckEqual(server.Orm.Add(rec, true), MAX + 1);
+      CheckRow(MAX + 1, 0, 'old7');
+      // the updated rows could be deleted
+      for i := 1 to MAX do
+        Check(server.Orm.Delete(TOrmUniqueUpdate, i));
+      CheckEqual(server.Orm.TableRowCount(TOrmUniqueUpdate), 1);
+      CheckRow(MAX + 1, 0, 'old7');
+      // more than 65535 rows, i.e. with 32-bit indexes in the hash tables
+      for i := 1 to 66000 do
+      begin
+        rec.Code := i;
+        rec.Name := Make(['old', i + MAX]);
+        CheckEqual(server.Orm.Add(rec, true), MAX + 1 + i);
+      end;
+      for i := 65901 to 66000 do
+      begin
+        rec.IDValue := MAX + 1 + i;
+        rec.Name := Make(['new', i]);
+        Check(server.Orm.Update(rec, 'Name'));
+      end;
+      for i := 65901 to 66000 do
+        CheckRow(MAX + 1 + i, i, Make(['new', i]));
+    finally
+      rec.Free;
+    end;
+  finally
+    server.Free;
+  end;
 end;
 
 procedure TTestOrmCore._TRestServerFullMemory;
@@ -211,11 +490,14 @@ var
   T: TOrmTable;
   c: PtrInt;
   json: RawUtf8;
+  options: TRestServerOptions;
   {$ifdef ORMGENERICS}
   List: IList<TOrmTest>;
   {$endif ORMGENERICS}
 begin
   Model := TOrmModel.Create([TOrmTest]);
+  options := RestServerOptionsDefault;
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // tests expects remote access
   try
     DeleteFile(WorkDir + 'fullmem.data');
     Check(not FileExists(WorkDir + 'fullmem.data'));
@@ -501,11 +783,62 @@ begin
       Server.Free;
     end;
   finally
+    RestServerOptionsDefault := options;
     Model.Free;
   end;
+  DoUniqueUpdate;
 end;
 
 procedure TTestOrmCore._TOrm;
+const
+  WITH_READ: array[0 .. 4] of RawUtf8 = (
+    'with t as (select 1) select "last update",[a insert b],updated_at from t',
+    'with t as (select id as replace from t2) select * from t',
+    'with t as (select 1) select replace (a,'' update '',''''''insert'')from t',
+    'with t as (select 1) /* delete from t */ select * from t ',
+    'with t as (select 1) select * from t -- insert into t'#10'limit 1');
+  WITH_WRITE: array[0 .. 7] of RawUtf8 = (
+    'with t as ('#10'  select id from t2'#10')'#10'update toto set a=1',
+    'with t as (select 1)insert into toto select * from t',
+    'with t as (select 1)/**/delete from toto',
+    'with t as (select 1) -- '''#10'update toto set a=1 -- ''',
+    'with t as (select 1) insert/**/into toto select * from t',
+    'with t as (select 1) update"toto"set a=1',
+    'with t as (select 1) replace into toto select * from t',
+    'with t as (select 1) select ''');
+
+  procedure NullableFloats;
+  var
+    rec: TOrmNullable;
+    d: double;
+
+    procedure Load(const rate: RawUtf8);
+    var
+      json: RawUtf8;
+    begin
+      json := Join(['{"Rate":', rate, '}']);
+      rec.FillFrom(json);
+      CheckUtf8(NullableFloatToValue(rec.Rate, d) = (rate <> 'null'), rate);
+    end;
+
+  begin
+    rec := TOrmNullable.Create;
+    try
+      Load('0.5');
+      Check(d = 0.5);
+      Load('-3');
+      Check(d = -3);
+      Load('3.1415926535'); // more than the 4 decimals of a currency
+      CheckSame(d, 3.1415926535);
+      Load('1.5E-12');
+      CheckSame(d * 1E12, 1.5);
+      Load('null');
+      Check(NullableFloatIsEmptyOrNull(rec.Rate));
+    finally
+      rec.Free;
+    end;
+  end;
+
 var
   i: PtrInt;
   P: PRttiProp;
@@ -519,6 +852,7 @@ var
   bin: RawByteString;
   valid: boolean;
   obj, v: Variant;
+  cache: TOrmCacheTableDynArray;
 begin
   Check(IsSqlReserved('in'));
   Check(IsSqlReserved('iF'));
@@ -579,6 +913,10 @@ begin
     'select x+1 from cnt where x<1000000) select x from cnt'));
   Check(not IsSelect('with recursive cnt(x) as (values(1) union all ' +
     'select x+1 from cnt where x<1000000) insert into toto select x from cnt'));
+  for i := 0 to high(WITH_READ) do
+    CheckUtf8(IsSelect(pointer(WITH_READ[i])), WITH_READ[i]);
+  for i := 0 to high(WITH_WRITE) do
+    CheckUtf8(not IsSelect(pointer(WITH_WRITE[i])), WITH_WRITE[i]);
   Check(IsCacheableDML('select * from toto'));
   Check(IsCacheableDML(' select * from toto'));
   Check(IsCacheableDML('select'#13#10'* from toto'));
@@ -604,6 +942,9 @@ begin
     'select a,b  from  titi,tutu')), 'titi,tutu');
   CheckEqual(RawUtf8ArrayToCsv(GetTableNamesFromSqlSelect(
     'select a,b  from  titi, tutu ,  tata where a=2')), 'titi,tutu,tata');
+  CheckEqual(RawUtf8ArrayToCsv(GetTableNamesFromSqlSelect(
+    'select '' from tata '',[a from b] /* from tutu */ from/**/titi')), 'titi');
+  Check(PosSelectTable('select 1 -- from toto') = nil);
   T := TOrmTest.Create;
   J := TOrmJson.Create;
   M := TOrmModel.Create([TOrmTest, TOrmJson]);
@@ -777,12 +1118,31 @@ begin
     Check(VariantLoad(v, pointer(bin), @JSON_[mFast],
       PAnsiChar(bin) + length(bin)) <> nil);
     CheckEqual(VariantSaveMongoJson(v, modMongoStrict), '{"name":"John","int":1234}');
+    // The first ID empties the cache while the batch still has work to do.
+    SetLength(cache, 1);
+    with cache[0] do
+    begin
+      Init;
+      try
+        SetCacheAll;
+        SetValue(1, J);
+        Check(Exists(1));
+        FlushCacheEntries([1, 2]);
+        CheckEqual(CachedEntries, 0);
+        SetValue(2, J);
+        Check(Exists(2));
+        Check(not Exists(1));
+      finally
+        Clear;
+      end;
+    end;
   finally
     M.Free;
     T2.Free;
     T.Free;
     J.Free;
   end;
+  NullableFloats;
 end;
 
 

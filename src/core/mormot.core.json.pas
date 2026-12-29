@@ -905,7 +905,10 @@ type
     /// append a UTF-8 encoded JSON buffer without any \u#### Unicode escape
     // - i.e. \u#### patterns will be converted into pure UTF-8 output
     // - as used for jsonNoEscapeUnicode transformation
-    procedure AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt);
+    // - \u0022 and \u005c are written as \" and \\ to keep the JSON valid,
+    // unless RawText is true, as needed by JsonUnicodeUnEscape()
+    procedure AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt;
+      RawText: boolean = false);
     /// append an open array constant value as UTF-8, according to the specified format
     // - "" won't be added for string values, but they may be escaped, depending
     // on the supplied Escape parameter - so if you use twJsonEscape the Format
@@ -990,7 +993,7 @@ type
     function WasIf(var P: PUtf8Char): boolean; virtual; abstract;
     /// called with P^=$ to recognize $(ident) into Value/Len
     function Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-      KeepMarker: boolean): PUtf8Char; virtual; abstract;
+      KeepMarker: boolean; Required: boolean = true): PUtf8Char; virtual; abstract;
     /// called with P^=$ to recognize and append $(ident) as plain unescaped text
     function ExpandTo(P: PUtf8Char; W: TTextWriter): PUtf8Char; virtual; abstract;
   end;
@@ -1079,6 +1082,7 @@ function JsonReformat(const Json: RawUtf8;
   Format: TTextWriterJsonFormat = jsonHumanReadable): RawUtf8;
 
 /// read a file content, and apply JsonReformat() to normalize it
+// - returns an empty string on read or reformat failure, never partial output
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat = jsonCompact): RawUtf8;
 
@@ -1150,6 +1154,7 @@ type
   protected
     fKeys: TDynArrayHashed;
     fValues: TDynArray;
+    fKeysMayHaveDuplicates: boolean; // conservatively disable mapped deletion
     fTimeOut: TCardinalDynArray;
     fSafe: TSynLocker; // Padding[] are used to store counts and tix
     fOnCanDelete: TOnSynDictionaryCanDelete;
@@ -1157,6 +1162,7 @@ type
     function InArray(const aKey, aArrayValue; aAction: TSynDictionaryInArray;
       aCompare: TDynArraySortCompare): boolean;
     procedure AdjustAfterLoad;
+    procedure DeleteIndexes(Indexes: PIntegerArray; DeleteCount: PtrInt);
     function ComputeNextTimeOut: cardinal;
       {$ifdef HASINLINE} inline; {$endif}
     function GetCapacity: integer;
@@ -1224,6 +1230,13 @@ type
     // - returns the index of the deleted item, -1 if aKey was not found
     // - this method is thread-safe, since it will lock the instance
     function Delete(const aKey): PtrInt;
+    /// delete several key/value associations from an array of keys
+    // - Keys points to KeyCount consecutive items of the exact key type
+    // - returns the number of deleted entries; missing and repeated keys ignored
+    // - if loaded data contains duplicate keys, only the entry found at the
+    // start of this operation is deleted for each matching key
+    // - thread-safe: one write lock; does not call OnCanDeleteDeprecated
+    function DeleteSeveral(Keys: pointer; KeyCount: PtrInt): PtrInt;
     /// delete a key/value association from its internal index
     // - this method is not thread-safe: you should use fSafe.Lock/Unlock
     // e.g. then Find/FindValue to retrieve the index value
@@ -1410,6 +1423,12 @@ type
     /// returns how many items are currently stored in this dictionary
     // - this method is NOT thread-safe so should be protected by fSafe.Lock/UnLock
     function Count: integer;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// wrapper to quickly check if TimeOutSeconds is set
+    function HasTimeout: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// wrapper to quickly check if the associated fSafe lock is activated
+    function HasLock: boolean;
       {$ifdef HASINLINE} inline; {$endif}
     /// direct access to the primary key identifiers
     // - if you want to access the keys, you should use fSafe.Lock/Unlock
@@ -1605,6 +1624,8 @@ type
   // (as generated e.g. via the woInt64AsHex option)
   // - by default, double values won't be stored as variant values, unless
   // jpoAllowDouble is set - see also dvoAllowDoubleValue in TDocVariantOptions
+  // - jpoRejectBinaryMagic disables base-64 encoded arrays deserialization with
+  // a JSON_BASE64_MAGIC_QUOTE_C marker - could be unsafe from untrusted clients
   // - jpoObjectListClassNameGlobalFindClass would also search for "ClassName":
   // TObjectList serialized field with the global Classes.FindClass() function
   // - null will release any class instance, unless jpoNullDontReleaseObjectInstance
@@ -1623,6 +1644,7 @@ type
     jpoSetterNoCreate,
     jpoAllowInt64Hex,
     jpoAllowDouble,
+    jpoRejectBinaryMagic,
     jpoObjectListClassNameGlobalFindClass,
     jpoNullDontReleaseObjectInstance,
     jpoClearValues,
@@ -2098,7 +2120,7 @@ function ObjectToJsonFile(Value: TObject; const JsonFile: TFileName;
 // - complex values (e.g. dynamic array properties) will be returned as
 // TDocVariant after JSON conversion
 function GetValueObject(Instance: TObject; const Path: RawUtf8;
-  out Value: variant): boolean;
+  var Value: variant): boolean;
 
 /// unserialize most kind of content as JSON, using its RTTI, as saved by
 // TJsonWriter.AddRecordJson / RecordSaveJson
@@ -2611,7 +2633,7 @@ begin
       if esc then
         AddNoJsonEscapeForcedUnicode(pointer(s), length(s))
       else
-        AddNoJsonEscapeForcedNoUnicode(pointer(s), length(s));
+        AddNoJsonEscapeForcedNoUnicode(pointer(s), length(s), {RawText=}true);
       SetText(result);
     finally
       Free;
@@ -2779,7 +2801,7 @@ var
   JsonSet: PJsonCharSet; // will use a register for this lookup table
   {$endif CPUX86}
 label
-  ident, stop, assign;
+  ident, stop, assign, parse, skipspace;
 begin
   {$ifndef CPUX86}
   JsonSet := @JSON_CHARS;
@@ -2788,6 +2810,7 @@ begin
   if P = nil then
     exit;
   repeat
+parse:
     {$ifdef WIN32DELPHI} // inlined GotoNextNotSpace()
     if P^ in [#1 .. ' '] then // Delphi i386 seems to prefer this kind of code
       repeat
@@ -2815,10 +2838,17 @@ begin
               exit; // buffer overflow detected as \#0
           until false;
           inc(P);
-          if (StackCount <> 0) or
-             (State = stObjectName) then
+          if State = stObjectName then
+          begin
+            if not ExpectStandard then
+              continue;
+            if P^ = ':' then
+              goto assign;
+            goto skipspace;
+          end;
+          if StackCount <> 0 then
             continue;
-          break;
+          goto skipspace;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -2832,23 +2862,29 @@ begin
           if (StackCount <> 0) or
              (State = stObjectName) then
             continue;
-          break;
+          goto skipspace;
         end;
       jtNullFirstChar: // 'n'
         if (PInteger(P)^ = NULL_LOW) and
-           (jcEndOfJsonValueField in JsonSet[P[4]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[4]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 3)
         else
           goto ident;
       jtTrueFirstChar: // 't'
         if (PInteger(P)^ = TRUE_LOW) and
-           (jcEndOfJsonValueField in JsonSet[P[4]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[4]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 3)
         else
           goto ident;
       jtFalseFirstChar: // 'f'
         if (PInteger(P + 1)^ = FALSE_LOW2) and
-           (jcEndOfJsonValueField in JsonSet[P[5]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[5]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 4)
         else
           goto ident;
@@ -2894,10 +2930,12 @@ stop:     n := StackCount;
           exit
         else
           goto stop;
-      jtAssign: // :
+      jtAssign, // :
+      jtEqual: // =
         begin
-assign:   if State <> stObjectName then
-            exit;
+          if (State <> stObjectName) or
+             ExpectStandard then
+            exit; // strict assignment must follow a quoted name
           State := stObjectValue;
           inc(P);
           continue;
@@ -2929,11 +2967,6 @@ assign:   if State <> stObjectName then
             if P^ < ' ' then
               exit;
           until P^ = '''';
-      jtEqual: // =
-        if ExpectStandard then
-          exit
-        else
-          goto assign;
       jtDollar,
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -3003,19 +3036,35 @@ ident:    if ExpectStandard then
         if StackCount <> 0 then
           exit // unclosed array or object
         else
-          break; // return #0
+          goto skipspace; // return #0
     else
       exit; // paranoid (every and each TJsonToken should be handled above)
     end;
     // if we are here we know this was an identifier or value
     inc(P);
-    if (StackCount = 0) and
-       (State <> stObjectName) then
+    if (StackCount <> 0) or
+       (State = stObjectName) then
+      continue;
+skipspace:
+    while P^ in [#1 .. ' '] do
+      inc(P);
+    if StackCount = 0 then
       break;
+    if State = stObjectName then
+    begin
+      if P^ <> ':' then
+        exit; // missing colon
+assign:
+      State := stObjectValue;
+      inc(P);
+      if P^ <= ' ' then
+        goto skipspace;
+    end;
+    if jcEndOfJsonFieldOr0 in JsonSet[P^] then
+      exit; // missing value
+    goto parse;
   until false;
-  while P^ in [#1 .. ' '] do
-    inc(P);
-  result := P; // points to the next meaningful char
+  result := P;
 end;
 
 function TJsonParser.GotoEnd(P: PUtf8Char; var EndOfObject: AnsiChar): PUtf8Char;
@@ -3241,7 +3290,8 @@ begin
     dec(l);
     if m = pmTemplate then
     begin
-      Reformat(v); // format templates as already-evaluated blocks
+      if not Reformat(v) then // format already-evaluated template blocks
+        result := nil;        // propagate a recursive parser failure
       exit;
     end;
   end
@@ -3266,6 +3316,47 @@ begin
   ReformatEndValue;
 end;
 
+// check the text after a property name not directly followed by ':'
+// - return true if a line feed then a value without : or = would make it the
+// value of this name, e.g. 'a:1'#10'b'#10'c:2' would set "c:2" as "b" value
+// - comma and closing bracket are rejected by the Reformat() main loop
+function JsonNameMissingValue(P: PUtf8Char): boolean;
+var
+  eol: boolean;
+  c: PUtf8Char;
+begin
+  eol := false;
+  repeat
+    case P^ of
+      #10, #13:
+        eol := true;
+      #1 .. #9, #11, #12, #14 .. ' ':
+        ;
+      '#': // # comment until the end of line
+        begin
+          P := GotoNextLineSmall(P);
+          eol := true;
+          continue;
+        end;
+      '/': // /*...*/ or // comment, including the spaces after it
+        begin
+          c := GotoEndOfSlashComment(P);
+          if c = P then
+            break; // not a comment, but an unquoted value
+          if not eol then
+            eol := PosChar(P, c - P, #10) <> nil;
+          P := c;
+          continue;
+        end;
+    else
+      break;
+    end;
+    inc(P);
+  until false;
+  result := eol and
+            not (P^ in [':', '=', '{', '[']);
+end;
+
 function TJsonParser.Reformat(P: PUtf8Char): boolean;
 var
   {$ifndef CPUX86}
@@ -3274,7 +3365,7 @@ var
   Value: PUtf8Char;
   ValueLen: PtrInt;
 label
-  dquote, ident, ident0, comment;
+  dquote, ident, ident0, endvalue, comment;
 begin
   result := false;
   {$ifndef CPUX86}
@@ -3300,7 +3391,7 @@ dquote:   ReformatBeginValue;
               W.AddNoJsonEscapeForcedUnicode(Value, ValueLen) // all \u####
             else // jsonEscapeNoUnicode:
               W.AddNoJsonEscapeForcedNoUnicode(Value, ValueLen); // pure UTF-8
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtSingleQuote: // 'string'
         begin
@@ -3314,17 +3405,18 @@ dquote:   ReformatBeginValue;
           else
           begin
             Value := P; // no nested quote support
-            repeat
-              inc(P);
+            while P^ <> '''' do
+            begin
               if P^ < ' ' then
                 exit;
-            until P^ = '''';
+              inc(P);
+            end;
             ValueLen := P - Value;
             inc(P);
             if not AddUnquoted(Value, ValueLen, {ident=}false) then
               W.AddJsonStringBuffer(Value, ValueLen); // as "string"
           end;
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -3335,7 +3427,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddNoJsonEscape(P, Value - P); // true number, unbounded length
             P := Value;
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3348,7 +3440,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(NULL_LOW);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3361,7 +3453,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(TRUE_LOW, 4);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3374,7 +3466,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShorter(BOOL_STR[false]);
             inc(P, 5);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3387,7 +3479,11 @@ dquote:   ReformatBeginValue;
         else if P[1] = '"' then
           P := PreprocString(P)           // $"..." substitution
         else
+        begin
           P := PreprocVar(P);             // $(ident) or $if$ $else$ $endif$
+          if P = nil then
+            exit;
+        end;
       jtNone, // handle unexpected chars - full UTF-8 range - as potential value
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -3402,14 +3498,22 @@ ident:    Value := P;
               inc(P);
             until (jcEndOfJsonFieldNotName in JsonSet[P^]) or // #0 , ] } { [ #10 #
                   (PCardinal(P)^ = $202f2f20); // detect ' // xx' not 'http://xx'
-          if P^ = #0 then
-             exit; // unquoted values should not appear stand-alone
+          if (P^ = #0) and
+             ((StackCount = 0) or
+              (State = stObjectName)) then
+            exit; // only a value within an object or array may end the input
           ValueLen := P - Value;
           while Value[ValueLen - 1] <= ' ' do // trim right
             dec(ValueLen);
           if not AddUnquoted(Value, ValueLen, {ident=}true) then
             W.AddJsonStringBuffer(Value, ValueLen); // as regular "string"
-          ReformatEndValue;
+endvalue: ReformatEndValue;
+          if State = stObjectValue then // a property name was just written
+            if P^ = ':' then
+              inc(P) // regular "name":value JSON: no need to parse ':' again
+            else if (StackCount <> 0) and // not a root value
+                    JsonNameMissingValue(P) then
+              exit;
         end;
       jtObjectStart, jtArrayStart: // { [
         begin
@@ -3439,8 +3543,9 @@ ident:    Value := P;
         end;
       jtObjectStop, jtArrayStop: // } ]
         begin
-          if StackCount = 0 then
-            exit; // invalid input
+          if (StackCount = 0) or          // invalid input
+             (State = stObjectValue) then // missing value, e.g. {a:1,b:}
+            exit;
           dec(StackCount);
           State := Stack[StackCount];
           dec(W.fHumanReadableLevel);
@@ -3459,7 +3564,8 @@ ident:    Value := P;
         begin
           inc(P);
           Value := P;
-          while (P^ <> #0) and (P^ <> #10) do
+          while (P^ <> #0) and
+                (P^ <> #10) do
             inc(P);
           if jrfComments in Fmt then
             goto comment;
@@ -3488,10 +3594,20 @@ comment:    AddStartComment;
             W.AddDirect(#10);
           end;
         end;
+      jtComma:
+        if (State = stObjectValue) and
+           (StackCount <> 0) then
+          exit // missing value, e.g. {a:1,b,c:2} or {a:1,b:,c:2}
+        else
+          inc(P);
       jtEndOfBuffer:
-        break;
+        if (State = stObjectValue) and
+           (StackCount <> 0) then
+          exit // missing value at the end of an implicit Hjson object
+        else
+          break;
     else
-      inc(P); // jtComma/jtAssign/jtEqual are just ignored from input
+      inc(P); // jtAssign/jtEqual are just ignored from input
     end;
   until false;
   if jrfTrailingComma in Fmt then
@@ -3842,12 +3958,14 @@ end;
 procedure TGetJsonField.GetJsonField;
 var
   P, D: PUtf8Char;
-  c1, c2: PtrUInt;
+  c1, c2, c3: PtrUInt;
   c: AnsiChar;
   {$ifdef CPUX86NOTPIC}
   tab: TJsonCharSet absolute JSON_CHARS; // not enough registers
+  hex: TAnsiCharToByte absolute ConvertHexToBin;
   {$else}
   tab: PJsonCharSet;
+  hex: PAnsiCharToByte;
   {$endif CPUX86NOTPIC}
 label
   ident, ident2;
@@ -3867,6 +3985,7 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
   end;
   {$ifndef CPUX86NOTPIC}
   tab := @JSON_CHARS;
+  hex := @ConvertHexToBin;
   {$endif CPUX86NOTPIC}
   case JSON_TOKENS[P^] of
     jtFirstDigit: // '-', '0'..'9'
@@ -3882,8 +4001,6 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
           if c = '.' then
             inc(ValueLen);
         until not (jcDigitFloatChar in tab[c]); // -+.eE0123456789
-        if c = #0 then
-          exit; // a JSON number value should be followed by , } or ]
         if ValueLen > 1 then
           goto ident2; // e.g. 192.168.0.0/24
         ValueLen := P - Value;
@@ -3899,8 +4016,10 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
         inc(P);
         Value := P; // points to the unescaped JSON string
         WasString := true;
-        while not (jcJsonStringMarker in tab[P^]) do // #0 " \
-          inc(P); // very fast parsing of most UTF-8 chars within "string"
+        if not (jcJsonStringMarker in tab[P^]) then // #0 " \
+          repeat
+            inc(P); // very fast parsing of most UTF-8 chars within "string"
+          until jcJsonStringMarker in tab[P^];
         D := P;
         if P^ <> '"' then
         repeat
@@ -3932,10 +4051,21 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
             exit; // avoid \#0 potential buffer overflow issue or control char
           // JSON_UNESCAPE_UTF16: decode '\u0123' UTF-16 into UTF-8
           // (inlined JsonUnicodeEscapeToUtf8() to optimize GetJsonField)
-          c1 := (ConvertHexToBin[P[1]] shl 12) or
-                (ConvertHexToBin[P[2]] shl 8) or
-                (ConvertHexToBin[P[3]] shl 4) or
-                 ConvertHexToBin[P[4]]; // optimistic conversion (no check)
+          c1 := hex[P[1]];
+          if c1 > 15 then
+            exit;
+          c2 := hex[P[2]];
+          if c2 > 15 then
+            exit;
+          c1 := (c1 shl 12) or (c2 shl 8);
+          c2 := hex[P[3]];
+          if c2 > 15 then
+            exit;
+          c1 := c1 or (c2 shl 4);
+          c2 := hex[P[4]];
+          if c2 > 15 then
+            exit;
+          c1 := c1 or c2;
           inc(P, 5);
           if c1 <= $7f then
             if c1 <> 0 then
@@ -3962,21 +4092,36 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
           end
           else
           begin
-            if cardinal(PWord(P)^) = JSON_UHEX then
+            if P^ = #0 then
+              exit;
+            if cardinal(PWord(P)^) = JSON_UHEX then // 2nd UTF-16 surrogate
             begin
-              c2 := (ConvertHexToBin[P[2]] shl 12) or // 2nd UTF-16 surrogate
-                    (ConvertHexToBin[P[3]] shl 8) or
-                    (ConvertHexToBin[P[4]] shl 4) or
-                     ConvertHexToBin[P[5]];
-              if c1 <= UTF16_HISURROGATE_MAX then // inlined Utf16SurrogateToUtf8()
-                c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c2 xor UTF16_LOSURROGATE_MIN)
-              else
-                c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c1 xor UTF16_LOSURROGATE_MIN);
-              if (c1 >= UTF16_SURROGATE_MIN) and
-                 (c1 <= UTF16_SURROGATE_MAX) then // in U+10000 to U+10FFFF range
+              c2 := hex[P[2]];
+              if c2 > 15 then
+                exit;
+              c3 := hex[P[3]];
+              if c3 > 15 then
+                exit;
+              c2 := (c2 shl 12) or (c3 shl 8);
+              c3 := hex[P[4]];
+              if c3 > 15 then
+                exit;
+              c2 := c2 or (c3 shl 4);
+              c3 := hex[P[5]];
+              if c3 > 15 then
+                exit;
+              c2 := c2 or c3;
+              if (c2 >= UTF16_HISURROGATE_MIN) and
+                 (c2 <= UTF16_LOSURROGATE_MAX) and
+                 ((c1 <= UTF16_HISURROGATE_MAX) <>
+                  (c2 <= UTF16_HISURROGATE_MAX)) then
               begin
+                if c1 <= UTF16_HISURROGATE_MAX then
+                  c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c2 xor UTF16_LOSURROGATE_MIN)
+                else
+                  c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c1 xor UTF16_LOSURROGATE_MIN);
                 PCardinal(D)^ := (c1 shr 18) or (((c1 shr 12) and $3f) shl 8) or
                   (((c1 shr 6) and $3f) shl 16) or ((c1 and $3f) shl 24) or UTF8_10FF;
                 inc(D, 4);
@@ -3984,8 +4129,7 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
                 continue;
               end;
             end;
-            inc(P);
-            D^ := '?'; // unexpected surrogate without its pair or invalid range
+            D^ := '?'; // unpaired surrogate: do not consume the next char
             inc(D);
           end;
         until false;
@@ -5312,8 +5456,13 @@ end;
 
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat): RawUtf8;
+var
+  json: RawUtf8;
 begin
-  JsonBufferReformat(pointer(RawUtf8FromFile(FileName)), result, Format);
+  json := RawUtf8FromFile(FileName);
+  if (StrLen(pointer(json)) <> length(json)) or
+     not JsonBufferReformat(pointer(json), result, Format) then
+    result := '';
 end;
 
 function JsonBufferReformatToFile(P: PUtf8Char; const Dest: TFileName;
@@ -5876,6 +6025,25 @@ begin
 end;
 {$endif DELPHI_ARM32_UNALIGNED}
 
+procedure _JS_OnePropDirect(var c: TJsonSaveContext; p: PRttiCustomProp;
+  Data: PAnsiChar);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  // direct value write (record field or plain class property)
+  c.Info := p^.Value;
+  c.Prop := p;
+  inc(Data, p^.OffsetGet);
+  if c.Info.JsonSave <> nil then
+    {$ifdef DELPHI_ARM32_UNALIGNED}
+    if IsUnalignedValue(Data, c.Info) then
+      _JS_Unaligned(Data, c)
+    else
+    {$endif DELPHI_ARM32_UNALIGNED}
+      TRttiJsonSave(c.Info.JsonSave)(Data, c)
+  else
+    c.W.AddNull;
+end;
+
 procedure _JS_OneProp(var c: TJsonSaveContext; p: PRttiCustomProp; Data: PAnsiChar);
   {$ifdef HASINLINE} inline; {$endif}
 begin
@@ -5883,20 +6051,7 @@ begin
      (rcfSpi in p^.Value.Flags) then
     c.W.AddShorter('"***"')
   else if p^.OffsetGet >= 0 then // avoid GPF
-  begin
-    // direct value write (record field or plain class property)
-    c.Info := p^.Value;
-    c.Prop := p;
-    if c.Info.JsonSave <> nil then
-      {$ifdef DELPHI_ARM32_UNALIGNED}
-      if IsUnalignedValue(Data + p^.OffsetGet, c.Info) then
-        _JS_Unaligned(Data + p^.OffsetGet, c)
-      else
-      {$endif DELPHI_ARM32_UNALIGNED}
-        TRttiJsonSave(c.Info.JsonSave)(Data + p^.OffsetGet, c)
-    else
-      c.W.AddNull;
-  end
+    _JS_OnePropDirect(c, p, Data)
   else
     // need to call a getter method
     p^.AddValueJson(c.W, Data, c.Options);
@@ -5911,9 +6066,14 @@ var
   item: TRttiCustom;
   p: PRttiCustomProp;
   f: integer;
+  direct: boolean;
 begin
   // {"fieldCount":2,"rowCount":20,"values":["f1","f2","1v1",1v2,"2v1",2v2...]}
   item := c.Info;
+  direct := (rcfHasOffsetGetProperties in item.Flags) and
+            not (rcfHookWriteProperty in item.Flags) and
+            (item.Props.CountNonVoid = item.Props.Count) and
+            not (woHideSensitivePersonalInformation in c.Options);
   c.W.BlockBegin('{', c.Options);
   c.W.AddShort('"fieldCount":');
   c.W.AddU(item.Props.CountNonVoid);
@@ -5929,17 +6089,25 @@ begin
         v := Data;
       p := pointer(item.Props.List);
       f := item.Props.Count;
-      repeat
-        if p^.Name <> '' then
-        begin
-          if not (rcfHookWriteProperty in item.Flags) or
-             not TORHook(v).RttiWritePropertyValue(c.W, p, c.Options) then
-            _JS_OneProp(c, p, v);
-          c.W.AddComma;  // no c.W.BlockAfterItem() if non-expanded
-        end;
-        inc(p);
-        dec(f);
-      until f = 0;
+      if direct then
+        repeat
+          _JS_OnePropDirect(c, p, v);
+          c.W.AddComma;
+          inc(p);
+          dec(f);
+        until f = 0
+      else
+        repeat
+          if p^.Name <> '' then
+          begin
+            if not (rcfHookWriteProperty in item.Flags) or
+               not TORHook(v).RttiWritePropertyValue(c.W, p, c.Options) then
+              _JS_OneProp(c, p, v);
+            c.W.AddComma; // no c.W.BlockAfterItem() if non-expanded
+          end;
+          inc(p);
+          dec(f);
+        until f = 0;
       inc(Data, item.Cache.Size);
       dec(n);
     until n = 0;
@@ -7157,16 +7325,15 @@ begin
   end
   else
     start := nil;
-  result := parser.Reformat(Json);
-  if start = nil then // no manual ending } of HJson implicit object
-    exit;
-  result := result and
-            (parser.StackCount = 1);
+  result := parser.Reformat(Json) and
+            (parser.StackCount = ord(start <> nil));
   if not result then
   begin
     fHumanReadableLevel := level;
-    exit; // do not close an incomplete or already-closed implicit object
+    exit; // incomplete or already-closed document
   end;
+  if start = nil then
+    exit; // no implicit object to close
   if (jrfTrailingComma in parser.Fmt) and
      not (parser.State in [stObjectNameFirst, stValueFirst]) then
     AddDirect(',');
@@ -7494,7 +7661,8 @@ nxt:  if Len = 0 then
     until false;
 end;
 
-procedure TJsonWriter.AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt);
+procedure TJsonWriter.AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt;
+  RawText: boolean);
 var
   P2: PUtf8Char;
 begin
@@ -7531,6 +7699,13 @@ begin
       inc(B);
       P := JsonUnicodeEscapeToUtf8(B, P); // decode up to two UTF-16 surrogates
       dec(B);
+      if (B^ in ['"', '\']) and
+         not RawText then
+      begin
+        B[1] := B^; // decoded \u0022 or \u005c should still be escaped
+        B^ := '\';
+        inc(B);
+      end;
       dec(Len, P - P2);
     until Len <= 0;
 end;
@@ -7913,14 +8088,11 @@ procedure TJsonParserContext.ParseEndOfObject;
 var
   P: PUtf8Char;
 begin
-  if Valid then
-  begin
-    P := Json;
-    if P^ <> #0 then
-      P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
-    Json := P;
-    Valid := P <> nil;
-  end;
+  if not Valid then
+    exit;
+  P := mormot.core.json.ParseEndOfObject(Json, Get.EndOfObject);
+  Json := P;
+  Valid := P <> nil;
 end;
 
 function TJsonParserContext.ParseNull: boolean;
@@ -8090,7 +8262,7 @@ end;
 procedure _JL_Currency(Data: PInt64; var Ctxt: TJsonParserContext);
 begin
   if Ctxt.ParseNext then
-    Data^ := StrToCurr64(Ctxt.Value);
+    Data^ := StrToCurr64Exp(Ctxt.Value);
 end;
 
 procedure _JL_Double(Data: PDouble; var Ctxt: TJsonParserContext);
@@ -8523,6 +8695,9 @@ any:      if not Ctxt.GetJsonFieldName then
         (jpoIgnoreUnknownProperty in Ctxt.Options)) then
       goto any;
     Ctxt.Info := root; // restore
+    if (Ctxt.EndOfObject = #0) and
+       (root.Props.Count <> 0) then
+      goto no; // truncated input with no closing }
   end
   else // {}
     Ctxt.Json := j + 1;
@@ -8628,12 +8803,13 @@ begin
     exit;
   if PCardinal(Ctxt.Json)^ = JSON_BASE64_MAGIC_QUOTE_C then
     // raw RTTI binary layout with a single Base64 encoded item
-    Ctxt.Valid := Ctxt.ParseNext and
-              (Ctxt.EndOfObject = ']') and
-              (Ctxt.Value <> nil) and
-              (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-                Data, Ctxt.Info.Info, {uri=}false, [rkArray], {withcrc=}false)
+    Ctxt.Valid := not (jpoRejectBinaryMagic in Ctxt.Options) and
+      Ctxt.ParseNext and
+      (Ctxt.EndOfObject = ']') and
+      (Ctxt.Value <> nil) and
+      (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
+        Data, Ctxt.Info.Info, {uri=}false, [rkArray], {withcrc=}false)
   else
   begin
     // efficient load of all JSON items
@@ -8793,12 +8969,13 @@ begin
     exit
   else if PCardinal(Ctxt.Json)^ = JSON_BASE64_MAGIC_QUOTE_C then
     // raw RTTI binary layout with a single Base64 encoded item
-    Ctxt.Valid := Ctxt.ParseNext and
-              (Ctxt.EndOfObject = ']') and
-              (Ctxt.Value <> nil) and
-              (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-                Data, Ctxt.Info.Info, {uri=}false, [rkDynArray], {withcrc=}false)
+    Ctxt.Valid := not (jpoRejectBinaryMagic in Ctxt.Options) and
+      Ctxt.ParseNext and
+      (Ctxt.EndOfObject = ']') and
+      (Ctxt.Value <> nil) and
+      (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
+        Data, Ctxt.Info.Info, {uri=}false, [rkDynArray], {withcrc=}false)
   else
   begin
     // efficient load of all JSON items
@@ -9364,6 +9541,16 @@ begin // we need a function to avoid URW1111 Internal Error on Delphi
   result := fSafe.Padding[DIC_KEYCOUNT].VInteger;
 end;
 
+function TSynDictionary.HasTimeout: boolean;
+begin
+  result := fSafe.Padding[DIC_TIMESEC].VInteger <> 0;
+end;
+
+function TSynDictionary.HasLock: boolean;
+begin
+  result := fSafe.RWUse <> uNoLock;
+end;
+
 function TSynDictionary.GetTimeOutSeconds: cardinal;
 begin // we need a function to avoid URW1111 Internal Error on Delphi
   result := fSafe.Padding[DIC_TIMESEC].VInteger;
@@ -9400,21 +9587,58 @@ procedure TSynDictionary.AdjustAfterLoad;
 var
   i: PtrInt;
   timeout: cardinal;
+  duplicates: integer;
 begin
-  fKeys.ForceRehash; // warning: duplicated keys won't be identified
   fTimeOut := nil;
   if fSafe.Padding[DIC_TIMESEC].VInteger = 0 then
+  begin
+    fKeys.ForceReHash; // no expiration: keep the original loading performance
+    fKeysMayHaveDuplicates := fKeys.Count > 1; // bulk deletion must be conservative
     exit;
+  end;
+  // keep all loaded keys (even duplicates) for backward compatibility
+  fKeys.Hasher.ForceReHash(@duplicates);
+  fKeysMayHaveDuplicates := duplicates <> 0;
+  if fKeysMayHaveDuplicates then
+    fKeys.ForceReHash; // restore all hash entries as in the original loader
   SetLength(fTimeOut, fKeys.Capacity);
   timeout := ComputeNextTimeOut;
   for i := 0 to fSafe.Padding[DIC_KEYCOUNT].VInteger - 1 do
     fTimeOut[i] := timeout;
 end;
 
+procedure TSynDictionary.DeleteIndexes(Indexes: PIntegerArray; DeleteCount: PtrInt);
+var
+  n, timeoutcount: integer;
+  timeouts: TDynArray;
+begin
+  n := fSafe.Padding[DIC_KEYCOUNT].VInteger;
+  fKeys.DeleteSeveral(Indexes, DeleteCount,
+    {aRehash=}(DeleteCount < n) and
+      (fKeysMayHaveDuplicates or
+       ((DeleteCount > 1) and (Int64(DeleteCount) * 10 > n))));
+  fValues.DeleteSeveral(Indexes, DeleteCount);
+  if DeleteCount = n then
+  begin
+    fTimeOut := nil;
+    fKeysMayHaveDuplicates := false;
+  end
+  else if fSafe.Padding[DIC_TIMESEC].VInteger <> 0 then
+  begin
+    // length(fTimeOut) is a capacity, not the original logical count
+    timeouts.Init(TypeInfo(TCardinalDynArray), fTimeOut, @timeoutcount);
+    timeoutcount := n; // Init resets the external count
+    timeouts.DeleteSeveral(Indexes, DeleteCount);
+  end;
+end;
+
 function TSynDictionary.DeleteDeprecated(tix64: Int64): integer;
 var
   i, tomove: PtrInt;
+  n: integer;
   tix32, c32, timeout32: cardinal;
+  ndx: TIntegerDynArray;
+  writelocked: boolean;
 begin
   result := 0;
   if (self = nil) or
@@ -9429,34 +9653,70 @@ begin
   if (c32 = tix32) or
      not LockedExc32(fSafe.Padding[DIC_TIMETIX].VCardinal, tix32, c32) then
     exit; // no need to search more often than every second
+  writelocked := false;
   fSafe.ReadWriteLock; // would upgrade to cWrite only if needed
   try
-    for i := fSafe.Padding[DIC_KEYCOUNT].VInteger - 1 downto 0 do
+    n := fSafe.Padding[DIC_KEYCOUNT].VInteger;
+    if Assigned(fOnCanDelete) then
     begin
-      timeout32 := fTimeOut[i];
-      if (tix32 > timeout32) and
-         (timeout32 <> 0) and
-         (not Assigned(fOnCanDelete) or
-          fOnCanDelete(fKeys.ItemPtr(i)^, fValues.ItemPtr(i)^, i)) then
+      // preserve callback order and the intermediate dictionary state
+      for i := n - 1 downto 0 do
       begin
-        if result = 0 then
-          fSafe.Lock; // = cWrite
-        fKeys.Delete(i);
-        fValues.Delete(i);
-        tomove := fSafe.Padding[DIC_KEYCOUNT].VInteger - i;
-        if tomove <> 0 then
-          MoveFast(fTimeOut[i + 1], fTimeOut[i], tomove * 4);
-        inc(result);
+        timeout32 := fTimeOut[i];
+        if (tix32 > timeout32) and
+           (timeout32 <> 0) and
+           (not Assigned(fOnCanDelete) or
+            fOnCanDelete(fKeys.ItemPtr(i)^, fValues.ItemPtr(i)^, i)) then
+        begin
+          if not writelocked then
+          begin
+            fSafe.Lock; // = cWrite
+            writelocked := true;
+          end;
+          fKeys.Delete(i);
+          fValues.Delete(i);
+          tomove := fSafe.Padding[DIC_KEYCOUNT].VInteger - i;
+          if tomove <> 0 then
+            MoveFast(fTimeOut[i + 1], fTimeOut[i], tomove * 4);
+          inc(result);
+        end;
       end;
-    end;
-    if result <> 0 then
+      if result <> 0 then
+      begin
+        fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
+        if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+        begin
+          fTimeOut := nil;
+          fKeysMayHaveDuplicates := false;
+        end;
+      end;
+    end
+    else
     begin
-      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeout := nil;
-      fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
+      // gather increasing original indexes, without allocation if none expire
+      for i := 0 to n - 1 do
+      begin
+        timeout32 := fTimeOut[i];
+        if (tix32 <= timeout32) or
+           (timeout32 = 0) then
+          continue;
+        if not writelocked then
+        begin
+          fSafe.Lock; // = cWrite
+          writelocked := true;
+          // a reader may have refreshed this timeout before the upgrade
+          timeout32 := fTimeOut[i];
+          if (tix32 <= timeout32) or
+             (timeout32 = 0) then
+            continue;
+        end;
+        AddInteger(ndx, result, i);
+      end;
+      if result <> 0 then
+        DeleteIndexes(pointer(ndx), result);
     end;
   finally
-    if result > 0 then
+    if writelocked then
       fSafe.UnLock; // = cWrite
     fSafe.ReadWriteUnLock;
   end;
@@ -9473,6 +9733,7 @@ begin
     fKeys.Hasher.ForceReHash(nil); // mandatory to avoid GPF
     fValues.Clear;
     fTimeOut := nil;
+    fKeysMayHaveDuplicates := false;
   finally
     fSafe.UnLock;
   end;
@@ -9485,7 +9746,8 @@ var
   tim: cardinal;
 begin
   tim := ComputeNextTimeOut;
-  fSafe.Lock; // = RWLock(cWrite) - cReadWrite is not possible here
+  if fSafe.RWUse <> uNoLock then
+    fSafe.Lock; // = RWLock(cWrite) - cReadWrite is not possible here
   try
     result := fKeys.FindHashedForAdding(aKey^, added);
     if added then
@@ -9509,7 +9771,8 @@ begin
     else
       result := -1;
   finally
-    fSafe.UnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.UnLock;
   end;
 end;
 
@@ -9530,11 +9793,13 @@ begin
     result := fKeys.FindHashed(aKey);
     if result >= 0 then
     begin
-      fSafe.Lock;
+      if fSafe.RWUse <> uNoLock then
+        fSafe.Lock;
       fValues.ItemClear(fValues.ItemPtr(result));
       if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
         fTimeOut[result] := 0;
-      fSafe.UnLock;
+      if fSafe.RWUse <> uNoLock then
+        fSafe.UnLock;
     end;
   finally
     fSafe.ReadWriteUnLock;
@@ -9549,13 +9814,52 @@ begin
     if result >= 0 then
     begin
       fValues.Delete(result);
-      if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
-        if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-          fTimeout := nil
-        else
-          MoveFast(fTimeOut[result + 1], fTimeOut[result],
-            (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
+      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+      begin
+        fTimeOut := nil;
+        fKeysMayHaveDuplicates := false;
+      end
+      else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
+        MoveFast(fTimeOut[result + 1], fTimeOut[result],
+          (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
     end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TSynDictionary.DeleteSeveral(Keys: pointer; KeyCount: PtrInt): PtrInt;
+var
+  P: PAnsiChar;
+  siz, i, found: PtrInt;
+  ndx: TIntegerDynArray;
+  n: integer;
+begin
+  result := 0;
+  if (self = nil) or
+     (Keys = nil) or
+     (KeyCount <= 0) then
+    exit;
+  fSafe.Lock;
+  try
+    if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+      exit;
+    P := Keys;
+    siz := fKeys.Info.Cache.ItemSize;
+    n := 0;
+    for i := 1 to KeyCount do
+    begin
+      // resolve all keys against the original hash table, without updating TTL
+      found := fKeys.FindHashed(P^);
+      if found >= 0 then
+        AddInteger(ndx, n, found);
+      inc(P, siz);
+    end;
+    if n = 0 then
+      exit;
+    n := DeduplicateInteger(pointer(ndx), n);
+    DeleteIndexes(pointer(ndx), n);
+    result := n;
   finally
     fSafe.UnLock;
   end;
@@ -9684,8 +9988,7 @@ end;
 function TSynDictionary.Find(const aKey; aUpdateTimeOut: boolean): PtrInt;
 var
   tim: cardinal;
-begin
-  // caller is expected to call fSafe.Lock/Unlock
+begin // caller is expected to have called fSafe.Lock/Unlock
   if self <> nil then
   begin
     result := fKeys.Hasher.FindOrNew(fKeys.Hasher.HashOne(@aKey), @aKey);
@@ -9750,7 +10053,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   {$ifdef HASFASTTRYFINALLY}
   try
   {$else}
@@ -9765,7 +10069,8 @@ begin
   {$ifdef HASFASTTRYFINALLY}
   finally
   {$endif HASFASTTRYFINALLY}
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -9823,24 +10128,26 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadWriteLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.Lock;
   try
     ndx := fKeys.FindHashedAndDelete(aKey);
     if ndx < 0 then
       exit;
-    fSafe.Lock;
     fValues.ItemMoveTo(ndx, @aValue); // faster than ItemCopy()
     fValues.Delete(ndx);
-    if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
-      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeout := nil
-      else
-        MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
-          (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
-    fSafe.UnLock;
+    if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+    begin
+      fTimeOut := nil;
+      fKeysMayHaveDuplicates := false;
+    end
+    else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
+      MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
+        (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
     result := true;
   finally
-    fSafe.ReadWriteUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.UnLock;
   end;
 end;
 
@@ -9850,7 +10157,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   {$ifdef HASFASTTRYFINALLY}
   try
   {$else}
@@ -9860,7 +10168,8 @@ begin
   {$ifdef HASFASTTRYFINALLY}
   finally
   {$endif HASFASTTRYFINALLY}
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -9871,11 +10180,13 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   try
     result := fValues.Find(aValue, aCompare) >= 0;
   finally
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -10055,6 +10366,7 @@ begin
     CustomVariantOptions := @JSON_[mFast]; // may contain TDocVariant values
   fSafe.Lock;
   try
+    fKeysMayHaveDuplicates := true; // until AdjustAfterLoad succeeds
     if (fKeys.LoadFromJson(pointer(k), nil, CustomVariantOptions) <> nil) and
        (fKeys.Count = n) and
        (fValues.LoadFromJson(pointer(v), nil, CustomVariantOptions) <> nil) and
@@ -10081,6 +10393,7 @@ begin
   rdr.Init(plain);
   fSafe.Lock;
   try
+    fKeysMayHaveDuplicates := true; // until AdjustAfterLoad succeeds
     try
       RTTI_BINARYLOAD[rkDynArray](fKeys.Value,   rdr, fKeys.Info.Info);
       RTTI_BINARYLOAD[rkDynArray](fValues.Value, rdr, fValues.Info.Info);
@@ -10537,11 +10850,12 @@ begin
       TRttiJsonLoad(fJsonLoad)(Data, ctxt)
     else
       // try if binary serialization was used
-      ctxt.Valid := ctxt.ParseNext and
-            (Ctxt.Value <> nil) and
-            (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-            BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-              Data, Ctxt.Info.Info, {uri=}false, rkAllTypes, {withcrc=}false);
+      ctxt.Valid := not (jpoRejectBinaryMagic in ctxt.Options) and
+        ctxt.ParseNext and
+        (ctxt.Value <> nil) and
+        (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+        BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
+          Data, ctxt.Info.Info, {uri=}false, rkAllTypes, {withcrc=}false);
     if ctxt.Valid then
       Json := ctxt.Json
     else
@@ -11328,10 +11642,11 @@ begin // we keep woHumanReadable in Options for proper comment and set generatio
 end;
 
 function GetValueObject(Instance: TObject; const Path: RawUtf8;
-  out Value: variant): boolean;
+  var Value: variant): boolean;
 var
   p: PRttiCustomProp;
 begin
+  VarClear(Value);
   result := GetInstanceByPath(Instance, Path, p);
   if result then
     p^.GetValueVariant(Instance, TVarData(Value), @JSON_[mFastFloat]);
@@ -11439,14 +11754,10 @@ function JsonNormalizeToObject(var ObjectInstance; const From: RawUtf8;
 var
   json: RawUtf8;
 begin
-  if From = '' then
-    result := false
-  else
-  begin
-    JsonBufferReformat(pointer(From), json, jsonUnquotedPropNameCompact);
+  result := JsonBufferReformat(pointer(From), json, jsonUnquotedPropNameCompact);
+  if result then // don't modify the instance from an invalid input
     JsonToObject(ObjectInstance, pointer(json), result,
       TObjectListItemClass, Options, Interning);
-  end;
 end;
 
 function JsonSettingsToObject(const JsonContent: RawUtf8; Instance: TObject): boolean;

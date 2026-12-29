@@ -543,6 +543,8 @@ Server := TRestServerFullMemory.Create(Model, '', False, False);
 Server := TRestServerFullMemory.Create(Model, 'data.json', False, False);
 ```
 
+This server handles native single-table SELECT queries with AND/OR filters, ID ordering and pagination, in addition to CRUD. See [Chapter 7.6](mORMot2-SAD-Chapter-07.md#76-in-memory-storage) for the supported SQL dialect and limitations.
+
 ### 5.11.2. External SQL Database
 
 ```pascal
@@ -559,6 +561,8 @@ begin
   // Map TOrm to external database
   OrmMapExternal(Model, TOrmCustomer, Props);
   OrmMapExternal(Model, TOrmOrder, Props);
+
+  // Props is used by the server: free it after the server, at shutdown
 end;
 ```
 

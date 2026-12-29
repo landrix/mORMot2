@@ -9,6 +9,7 @@ unit mormot.crypt.factory;
    High-Level Cryptographic Algorithms Factories shared by all framework units
     - Rnd/Hash/Sign/Cipher/Asym/Cert/Store High-Level Algorithms Factories
     - Key and Certificate Aware PEM/DER Helpers
+    - RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData
 
    Uses optimized mormot.crypt.core.pas and mormot.crypt.secure.pas for the
    actual cryptographic process; the algorithm providers (mormot.crypt.ecc,
@@ -284,6 +285,10 @@ type
   /// the algorithms supported by a ICryptPublicKey/ICryptPrivateKey
   // - does not match TCryptAsymAlgo because ckaRsa/ckaRsaPss do not define the
   // hash algorithm needed, so dedicated caaRSxxx/caaPSxxx items are needed
+  // - ckaMlKem512, ckaMlKem768 and ckaMlKem1024 are the FIPS 203 ML-KEM
+  // post-quantum key encapsulation of OpenSSL 3.5+ (128, 192 and 256-bit of
+  // security): they can not sign, so have no TCryptAsymAlgo, and only support
+  // ICryptPublicKey.Encapsulate and ICryptPrivateKey.Decapsulate
   TCryptKeyAlgo = (
     ckaNone,
     ckaRsa,
@@ -292,7 +297,13 @@ type
     ckaEcc384,
     ckaEcc512,
     ckaEcc256k,
-    ckaEdDSA);
+    ckaEdDSA,
+    ckaMlDsa44,
+    ckaMlDsa65,
+    ckaMlDsa87,
+    ckaMlKem512,
+    ckaMlKem768,
+    ckaMlKem1024);
 
   /// asymmetric public-key cryptography parent class, as returned by Asym()
   TCryptAsym = class(TCryptAlgo)
@@ -345,10 +356,12 @@ type
   // - caaPS256, caaPS384 and caaPS512 match OpenSSL EVP_PKEY_RSA_PSS with
   // SHA-256, SHA-384 and SHA-512 digest method
   // - caaEdDSA match OpenSSL EVP_PKEY_ED25519 curve
+  // - caaMlDsa44, caaMlDsa65 and caaMlDsa87 match the FIPS 204 ML-DSA
+  // post-quantum signatures of OpenSSL 3.5+ (128, 192 and 256-bit of security)
   // - mormot.crypt.ecc unit implements caaES256 with native pascal
   // - mormot.crypt.rsa unit implements all caaRS256 .. caaPS512 algorithms
   // - mormot.crypt.openssl unit implements all those algorithms
-  // - our RSA wrappers generate with RSA_DEFAULT_GENERATION_BITS = 2048-bit,
+  // - our RSA wrappers generate with RSA_DEFAULT_GENERATION_BITS = 3072/2048,
   // but our units can read and manage any other size of existing certificates
   // generated e.g. by OpenSSL or our mormot.crypt.rsa unit
   TCryptAsymAlgo = (
@@ -362,7 +375,10 @@ type
     caaPS256,
     caaPS384,
     caaPS512,
-    caaEdDSA);
+    caaEdDSA,
+    caaMlDsa44,
+    caaMlDsa65,
+    caaMlDsa87);
 
   /// set of supported asymmetric algorithms
   TCryptAsymAlgos = set of TCryptAsymAlgo;
@@ -391,6 +407,12 @@ type
     /// use EciesSeal or RSA sealing, i.e. encryption with this public key
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString;
+    /// generate a new shared secret and its encapsulation for this public key
+    // - only for a Key Encapsulation Mechanism, e.g. ckaMlKem768
+    // - Cipher is to be sent to the owner of the associated private key
+    // - Secret should not be used directly as key, but through a KDF
+    // - returns false if this key or its provider does not support it
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean;
     /// the high-level asymmetric algorithm used for this public key
     function KeyAlgo: TCryptKeyAlgo;
     /// direct access to the class instance implementing this interface
@@ -409,7 +431,13 @@ type
     /// create a new private / public key pair
     // - this instance should be void, i.e. just created with no prior Load
     // - returns the associated public key binary in X.509 SubjectPublicKey format
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; overload;
+    /// create a new private / public key pair from its key algorithm
+    // - to be used e.g. for ckaMlKem768, which has no TCryptAsymAlgo
+    // - this instance should be void, i.e. just created with no prior Load
+    // - returns the associated public key binary in X.509 SubjectPublicKey
+    // format, which is the raw FIPS 203 encapsulation key for ML-KEM
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString; overload;
     /// return the private key as raw binary
     // - follow PKCS#8 PrivateKeyInfo encoding for RSA and prime256v1
     function ToDer: RawByteString;
@@ -431,6 +459,15 @@ type
     /// compute the shared-secret with another public key
     // - by design, ECDHE is only available for ECC
     function SharedSecret(const PeerKey: ICryptPublicKey): RawByteString;
+    /// retrieve the shared secret of an encapsulation with this private key
+    // - only for a Key Encapsulation Mechanism, e.g. ckaMlKem768
+    // - returns false e.g. if Cipher has not the expected length, or if this
+    // key or its provider does not support it
+    // - a tampered Cipher of the expected length is not detected by ML-KEM,
+    // but returns true with an unrelated Secret: both parties should confirm
+    // that they share the same key before using it
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean;
     /// the high-level asymmetric algorithm used for this private key
     function KeyAlgo: TCryptKeyAlgo;
     /// direct access to the class instance implementing this interface
@@ -464,6 +501,7 @@ type
     function GetParams(out x, y: RawByteString): boolean; virtual; abstract;
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; virtual; abstract;
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean; virtual;
   end;
 
   /// abstract public key metaclass, as stored by the CryptPublicKey[] factory
@@ -472,6 +510,11 @@ type
   /// abstract private key parent class, as returned by the CryptPrivateKey[] factory
   TCryptPrivateKey = class(TCryptAbstractKey, ICryptPrivateKey)
   protected
+    /// decrypt CMS KEM content after all ASN.1 and algorithm validation
+    // - override to keep intermediate secret keys within a HSM
+    function KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+      KekLen, CekLen: integer; const Nonce, Cipher, Tag: TAsnBuffer;
+      out Plain: RawByteString): boolean; virtual;
     /// default Load() will call PrivateKeyDecrypt() then FromDer()
     function FromDer(algo: TCryptKeyAlgo; const der: RawByteString;
       pub: TCryptPublicKey): boolean; virtual;
@@ -482,7 +525,10 @@ type
     // ICryptPrivateKey methods
     function Load(Algorithm: TCryptKeyAlgo; const AssociatedKey: ICryptPublicKey;
       const PrivateKeySaved: RawByteString; const Password: SpiUtf8): boolean; virtual;
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; virtual; abstract;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+      overload; virtual; abstract;
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+      overload; virtual;
     function ToDer: RawByteString; virtual; abstract;
     function ToSubjectPublicKey: RawByteString; virtual; abstract;
     function Save(AsPem: boolean; const Password: SpiUtf8): RawByteString; virtual;
@@ -494,6 +540,8 @@ type
       const Cipher: RawUtf8): RawByteString; virtual; abstract;
     function SharedSecret(
       const PeerKey: ICryptPublicKey): RawByteString; virtual;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; virtual;
   end;
 
   /// abstract public key metaclass class, as stored by the CryptPrivateKey factory
@@ -671,15 +719,19 @@ type
     ccmIssuedBy);
 
 const
-  /// our units generate RSA keypairs with 2048-bit by default
-  // - anything lower than 2048-bit is unsafe and should not be used
-  // - 2048-bit is today's norm, creating 112-bit of security
-  // - 3072-bit is supposed to be supported up to 2030, with 128-bit of security
+  /// our units generate RSA keypairs with 3072-bit by default
+  // - 2048-bit provides 112-bit of security on slow pure pascal targets
+  // - 3072-bit provides 128-bit of security and is the new default when we
+  // supply some faster asm low-level routines (Intel and FPC aarch64)
   // - 4096-bit has no security advantage, just slower process
-  // - 7680-bit or 8192-bit are highly impractical (e.g. generation can be more
-  // than 30 secs) and offers only 192-bit of security
+  // - 7680-bit or 8192-bit are highly impractical (e.g. generation can be
+  // within minutes) and offers only 192-bit of security
   // - see also OpenSslDefaultRsaBits() and RSA_INTERNAL_DEFAULT_GENERATION_BITS
+  {$ifdef ASMINTELARM64}
+  RSA_DEFAULT_GENERATION_BITS = 3072;
+  {$else}
   RSA_DEFAULT_GENERATION_BITS = 2048;
+  {$endif ASMINTELARM64}
 
   /// the JWT algorithm names according to our known asymmetric algorithms
   // - as implemented e.g. by mormot.crypt.jwt
@@ -694,7 +746,10 @@ const
     'PS256',      // caaPS256
     'PS384',      // caaPS384
     'PS512',      // caaPS512
-    'EdDSA');     // caaEdDSA
+    'EdDSA',      // caaEdDSA
+    'ML-DSA-44',  // caaMlDsa44
+    'ML-DSA-65',  // caaMlDsa65
+    'ML-DSA-87'); // caaMlDsa87
 
   /// the JWS ECC curve names according to our known asymmetric algorithms
   // - see https://www.iana.org/assignments/jose/jose.xhtml#web-key-elliptic-curve
@@ -709,7 +764,10 @@ const
     '',          // caaPS256
     '',          // caaPS384
     '',          // caaPS512
-    'Ed25519');  // caaEdDSA
+    'Ed25519',   // caaEdDSA
+    '',          // caaMlDsa44
+    '',          // caaMlDsa65
+    '');         // caaMlDsa87
 
   /// the THashAlgo according to our known asymmetric algorithms
   CAA_HF: array[TCryptAsymAlgo] of THashAlgo = (
@@ -723,7 +781,10 @@ const
     hfSHA256,     // caaPS256
     hfSHA384,     // caaPS384
     hfSHA512,     // caaPS512
-    hfSHA512);    // caaEdDSA - SHA-512 is included in the algorithm
+    hfSHA512,     // caaEdDSA - SHA-512 is included in the algorithm
+    hfShake256,   // caaMlDsa44 - SHAKE-256 is included in the algorithm
+    hfShake256,   // caaMlDsa65
+    hfShake256);  // caaMlDsa87
 
   /// the TCryptKeyAlgo according to our known asymmetric algorithms
   CAA_CKA: array[TCryptAsymAlgo] of TCryptKeyAlgo = (
@@ -737,7 +798,10 @@ const
     ckaRsaPss,    // caaPS256
     ckaRsaPss,    // caaPS384
     ckaRsaPss,    // caaPS512
-    ckaEdDSA);    // caaEdDSA
+    ckaEdDSA,     // caaEdDSA
+    ckaMlDsa44,   // caaMlDsa44
+    ckaMlDsa65,   // caaMlDsa65
+    ckaMlDsa87);  // caaMlDsa87
 
   /// the known asymmetric algorithms which implement ECC cryptography
   CAA_ECC = [caaES256, caaES384, caaES512, caaES256K, caaEdDSA];
@@ -748,14 +812,67 @@ const
   /// the known asymmetric algorithms which implement RSA-PSS cryptography
   CAA_PSS = [caaPS256 .. caaPS512];
 
+  /// the known asymmetric algorithms which implement ML-DSA cryptography
+  CAA_MLDSA = [caaMlDsa44 .. caaMlDsa87];
+
+  /// the known asymmetric algorithms which sign the message itself, not its hash
+  // - CAA_HF[] is part of the algorithm, so the default TCryptPublicKey.Verify
+  // and TCryptPrivateKey.Sign won't call VerifyDigest/SignDigest for them
+  CAA_PURESIGNATURE = CAA_MLDSA + [caaEdDSA];
+
   /// the known asymmetric algorithms which expects no ASN1_SEQ in JWT/JWS
-  CAA_RAWSIGNATURE = CAA_RSA + [caaEdDSA];
+  CAA_RAWSIGNATURE = CAA_RSA + CAA_PURESIGNATURE;
+
+  /// the security strength in bits of each FIPS 204 ML-DSA parameter set
+  MLDSA_SECURITY: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    128, 192, 256);
+
+  /// the size in bytes of each FIPS 204 ML-DSA raw public key
+  // - i.e. of the X.509 subjectPublicKey content, not of its DER/PEM container
+  MLDSA_PUBSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    1312, 1952, 2592);
+
+  /// the size in bytes of each FIPS 204 ML-DSA signature
+  MLDSA_SIGSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    2420, 3309, 4627);
+
+  /// the size in bytes of each FIPS 204 ML-DSA raw expanded private key
+  // - i.e. of the PKCS#8 expandedKey content, not of its DER/PEM container
+  MLDSA_PRIVSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    2560, 4032, 4896);
+
+  /// the size in bytes of the FIPS 204 ML-DSA private seed
+  MLDSA_SEEDSIZE = 32;
 
   /// the known key algorithms which implement ECC cryptography
   CKA_ECC = [ckaEcc256, ckaEcc384, ckaEcc512, ckaEcc256k, ckaEdDSA];
 
   /// the known key algorithms which implement RSA cryptography
   CKA_RSA = [ckaRsa, ckaRsaPss];
+
+  /// the known key algorithms which implement ML-DSA cryptography
+  CKA_MLDSA = [ckaMlDsa44 .. ckaMlDsa87];
+
+  /// the known key algorithms which implement ML-KEM key encapsulation
+  CKA_MLKEM = [ckaMlKem512 .. ckaMlKem1024];
+
+  /// the size in bytes of each FIPS 203 ML-KEM raw public (encapsulation) key
+  MLKEM_PUBSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    800, 1184, 1568);
+
+  /// the size in bytes of each FIPS 203 ML-KEM raw private (decapsulation) key
+  MLKEM_PRIVSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    1632, 2400, 3168);
+
+  /// the size in bytes of each FIPS 203 ML-KEM encapsulation
+  MLKEM_CIPHERSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    768, 1088, 1568);
+
+  /// the size in bytes of the FIPS 203 ML-KEM private seed (d || z)
+  MLKEM_SEEDSIZE = 64;
+
+  /// the size in bytes of the FIPS 203 ML-KEM shared secret
+  MLKEM_SECRETSIZE = 32;
 
   /// such a Certificate could be used for anything
   CU_ALL = [low(TCryptCertUsage) .. high(TCryptCertUsage)];
@@ -1054,21 +1171,28 @@ type
     // - is implemented by default as a wrapper to GetKeyParams() results
     function JwkCompute: RawUtf8;
     /// encrypt a message using the public key of this certificate
-    // - only RSA and ES256 algorithms do support this method by now
+    // - RSA, ES256 and ML-KEM certificates support this method
     // - 'x509-rs*' and 'x509-ps*' RSA algorithms use an OpenSSL Envelope key
     // transport then our EVP_PKEY.RsaSeal encoding (or TRsa.Seal)
     // - both 'x509-es256' and 'syn-es256' use our EciesSeal() ES256 encoding
+    // - 'x509-ml-kem-*' use RFC 9629/9936 CMS AuthEnvelopedData with
+    // 'aes-128-gcm' or 'aes-256-gcm' explicitly selected (not the CTR default)
     // - returns '' if this feature is not supported
-    // - certificate should have cuDataEncipherment or cuEncipherOnly usage
+    // - certificate should have cuDataEncipherment or cuEncipherOnly usage,
+    // or cuKeyEncipherment for ML-KEM; caller must validate trust and dates
     function Encrypt(const Message: RawByteString;
       const Cipher: RawUtf8 = 'aes-128-ctr'): RawByteString;
     /// decrypt a message using the private key of this certificate
-    // - not all algorithms support key transport, only RSA and ES256 by now
+    // - not all algorithms support encryption: RSA, ES256 and ML-KEM do
     // - 'x509-rs*' and 'x509-ps*' RSA algorithms use an OpenSSL Envelope key
     // transport then our EVP_PKEY.RsaOpen decoding (or TRsa.Open)
     // - both 'x509-es256' and 'syn-es256' use our EciesOpen() ES256 decoding
+    // - 'x509-ml-kem-*' authenticate and decrypt the RFC 9629/9936 CMS
+    // envelope with the explicitly selected 'aes-128-gcm' or 'aes-256-gcm'
+    // (must match the content cipher); requires the recipient certificate
     // - returns '' if this feature is not supported, or Message is incorrect
-    // - certificate should have cuDataEncipherment or cuDecipherOnly usage
+    // - certificate should have cuDataEncipherment or cuDecipherOnly usage,
+    // or cuKeyEncipherment for ML-KEM
     function Decrypt(const Message: RawByteString;
       const Cipher: RawUtf8 = 'aes-128-ctr'): RawByteString;
     /// compute a shared secret from the private key of this certificate and the
@@ -1095,7 +1219,8 @@ type
     // SetPrivateKey('') will wipe any private key currently stored in memory
     // - warning: don't forget FillZero() once done with this sensitive input
     function SetPrivateKey(const saved: RawByteString): boolean;
-    /// the high-level asymmetric algorithm used for this certificate
+    /// the high-level asymmetric signature algorithm used for this certificate
+    // - raises ECryptCert for a key which cannot sign, e.g. ML-KEM
     function AsymAlgo: TCryptAsymAlgo;
     /// the high-level asymmetric algorithm class used for this certificate
     // - i.e. the factory associated with this ICryptCert instance
@@ -1139,6 +1264,10 @@ type
   protected
     fLastLoadFromFileName: TFileName;
     fIndexer: TObject; // a TCryptCertAbstractList owner for EnsureCanWrite
+    function NoAsymAlgo: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    function IsKem: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     procedure RaiseError(const Msg: ShortString); overload; virtual;
     procedure RaiseError(const Fmt: RawUtf8; const Args: array of const); overload;
     procedure RaiseErrorGenerate(const api: ShortString);
@@ -1232,6 +1361,9 @@ type
   TCryptCertAlgo = class(TCryptAlgo)
   protected
     fCaa: TCryptAsymAlgo; // should be set by the overriden constructor
+    fKeyAlgo: TCryptKeyAlgo; // ckaNone for a multi-algorithm CNG/PKCS#11 factory
+    fNoAsymAlgo: boolean; // for a non-signing key, e.g. ML-KEM
+    function GetAsymAlgo: TCryptAsymAlgo;
   public
     /// main factory to create a new Certificate instance with this algorithm
     // - return a new void instance, ready to call e.g. ICryptCert.Load
@@ -1283,11 +1415,22 @@ type
       ValidDays: integer = -1): ICryptCert; virtual;
     /// return the corresponding JWT algorithm name, computed from AsymAlgo
     // - e.g. 'ES256' for 'x509-es256' or 'syn-es256-v1'
+    // - returns '' for certificates with no signing algorithm
     function JwtName: RawUtf8;
+    /// true for an encapsulation key, e.g. ML-KEM
+    function IsKem: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// subject key algorithm (ckaNone for a multi-algorithm provider factory)
+    property KeyAlgo: TCryptKeyAlgo
+      read fKeyAlgo;
+    /// true if this key has no corresponding TCryptAsymAlgo
+    property NoAsymAlgo: boolean
+      read fNoAsymAlgo;
   published
-    /// the asymmetric algorithm used for these certificates
+    /// the asymmetric signature algorithm used for these certificates
+    // - raises ECryptCert for certificates with no signing algorithm
     property AsymAlgo: TCryptAsymAlgo
-      read fCaa;
+      read GetAsymAlgo;
   end;
 
   /// define the available source of trust for ICryptStore.IsValid/IsValidChain
@@ -1783,6 +1926,8 @@ function Decrypt(const name, hash, secret, salt: RawUtf8; rounds: integer): ICry
 // which are synonymous of our secp256r1 ECDSA and ECDHE pascal code
 // - mormot.crypt.openssl.pas will define 'es256' .. 'EdDSA' including
 // 'rs256' for the well known 2048-bit RSA + SHA256 digital signature
+// - with OpenSSL 3.5+, it will also define the 'ML-DSA-44', 'ML-DSA-65' and
+// 'ML-DSA-87' post-quantum digital signatures of FIPS 204
 // - the shared TCryptAsym of this algorithm is returned: caller should NOT free it
 function Asym(const name: RawUtf8): TCryptAsym;
 
@@ -1792,6 +1937,8 @@ function Asym(const name: RawUtf8): TCryptAsym;
 // limited Usage and Subjects support
 // - mormot.crypt.openssl.pas will define 'x509-es256' .. 'x509-eddsa' including
 // 'x509-rs256' for the well established 2048-bit RSA + SHA256 certificates
+// - with OpenSSL 3.5+, it will also define the 'x509-ml-dsa-44', 'x509-ml-dsa-65'
+// and 'x509-ml-dsa-87' post-quantum certificates
 // - the shared TCryptCertAlgo of this algorithm is returned: caller should
 // NOT free it
 function CertAlgo(const name: RawUtf8): TCryptCertAlgo;
@@ -1872,6 +2019,11 @@ var
   // ! CryptCertX509[caaRS256].New
   CryptCertX509: array[TCryptAsymAlgo] of TCryptCertAlgo;
 
+  /// X.509 certificate factories for ML-KEM key encapsulation algorithms
+  // - support CA-issued certificates, but not self-signing or digital signatures
+  // - use X509CreateKemCsr for RFC 9883 certificate enrollment
+  CryptCertX509Kem: array[ckaMlKem512 .. ckaMlKem1024] of TCryptCertAlgo;
+
   /// direct access to the mormot.crypt.openssl.pas ICryptCert factories
   // - may be nil if this unit was not included or if OpenSSL is not available
   // - to return a ICryptCert instance using OpenSSL RSA 2048 key, use e.g.
@@ -1921,7 +2073,13 @@ const
     '1.3.132.0.34',           // ckaEcc384  (with ASN1_OID_X962_PUBLICKEY)
     '1.3.132.0.35',           // ckaEcc512  (with ASN1_OID_X962_PUBLICKEY)
     '1.3.132.0.10',           // ckaEcc256k (with ASN1_OID_X962_PUBLICKEY)
-    '1.3.101.112');           // ckaEdDSA
+    '1.3.101.112',            // ckaEdDSA
+    '2.16.840.1.101.3.4.3.17',  // ckaMlDsa44
+    '2.16.840.1.101.3.4.3.18',  // ckaMlDsa65
+    '2.16.840.1.101.3.4.3.19',  // ckaMlDsa87
+    '2.16.840.1.101.3.4.4.1',   // ckaMlKem512
+    '2.16.840.1.101.3.4.4.2',   // ckaMlKem768
+    '2.16.840.1.101.3.4.4.3');  // ckaMlKem1024
 
 /// cipher a PrivateKeyInfo DER binary into standard PKCS#8 encryptedPrivateKeyInfo
 function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
@@ -1930,6 +2088,7 @@ function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
 /// compute the number of security bits of a digital signature
 // - RSA security depends on the signature size, not the hash size
 // - ECC security size is half of its X,Y coordinates storage size
+// - ML-DSA security is MLDSA_SECURITY[] for a signature of MLDSA_SIGSIZE[]
 // - e.g. 112 for RSA-2048, 128 for ECC-256
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 
@@ -1945,6 +2104,7 @@ function GetSignatureSecurityRaw(algo: TCryptAsymAlgo;
 // - incoming comes e.g. from base-64 decoded JSON Web Token/Signature (JWT/JWS)
 // - output is compatible e.g. with ICryptCert.Verify or ICryptPublicKey.Verify
 // - ECC are encoded from their raw x/y coordinates concatenation into ASN1_SEQ
+// - returns an empty string if the raw ECC signature length is invalid
 function SetSignatureSecurityRaw(algo: TCryptAsymAlgo;
   const rawsignature: RawUtf8): RawByteString;
 
@@ -1962,12 +2122,15 @@ function EccPrivKeyToSeq(cka: TCryptKeyAlgo; const rawecc: RawByteString): RawBy
 // - e.g. as generated by OpenSSL
 // - is also able to decode RFC 5915 Elliptic Curve key pair alternate format,
 // and its optional public key field
+// - for ML-DSA and ML-KEM, returns the private key CHOICE to be decoded, i.e.
+// the [0] seed, the OCTSTR expanded key, or a SEQ of both
 function SeqToEccPrivKey(cka: TCryptKeyAlgo; const seq: RawByteString;
   rfcpub: PRawByteString = nil): RawByteString;
 
 /// raw function to decode a specific PKCS#8 PublicKeyInfo into its raw binary
 // - e.g. as generated by OpenSSL or X509PubKeyToDer()
-// - behaves like X509PubKeyFromDer() but checking for one expected ECC algorithm
+// - behaves like X509PubKeyFromDer() but checking for one expected ECC, EdDSA,
+// ML-DSA or ML-KEM algorithm
 function SeqToEccPubKey(cka: TCryptKeyAlgo; const seq: RawByteString): RawByteString;
 
 /// compute the public key ASN.1 from a raw binary as stored in X.509 certificate
@@ -2027,6 +2190,31 @@ function WinX509Parse(const Cert: RawByteString; out Info: TX509Parsed): boolean
 procedure WinInfoToParse(const c: TWinCertInfo; out Info: TX509Parsed);
 
 {$endif OSWINDOWS}
+
+
+{ **************** RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData }
+
+/// map 'aes-128-gcm' or 'aes-256-gcm' to the CMS content key size
+// - returns 0 for an unsupported cipher, e.g. the legacy CTR default
+function CmsKemCipherBits(const Cipher: RawUtf8): integer;
+
+/// encrypt id-data into a single-recipient DER CMS AuthEnvelopedData
+// - Key is an ML-KEM public key, IssuerSerial is the DER issuerAndSerialNumber
+// - caller must check certificate trust, dates, usage and key association
+// - returns '' on failure; provider exceptions may propagate
+function CmsKemEncrypt(const Key: ICryptPublicKey;
+  const IssuerSerial, Message: RawByteString; KeyBits: integer = 256): RawByteString;
+
+/// authenticate and decrypt the supported single-recipient DER CMS profile
+// - caller must check certificate usage and that Key matches its public key
+// - IssuerSerial is the DER issuerAndSerialNumber, SubjectKeyID the raw SKI;
+// use '' for an unavailable identifier (the received identifier must match)
+// - KeyBits = 0 accepts both AES-GCM sizes; otherwise requires exact match
+// - returns false and no plaintext on failure; true also supports empty plaintext
+// - Message and Cms must be distinct variables; provider exceptions may propagate
+function CmsKemDecrypt(const Key: ICryptPrivateKey;
+  const IssuerSerial, SubjectKeyID, Cms: RawByteString;
+  out Message: RawByteString; KeyBits: integer = 0): boolean;
 
 
 implementation
@@ -3022,7 +3210,13 @@ const
     'syne384',    // ckaEcc384
     'syne512',    // ckaEcc512
     'synecck',    // ckaEcc256k
-    'syneddsa');  // ckaEdDSA
+    'syneddsa',   // ckaEdDSA
+    'synmld44',   // ckaMlDsa44
+    'synmld65',   // ckaMlDsa65
+    'synmld87',   // ckaMlDsa87
+    'synmlk512',  // ckaMlKem512
+    'synmlk768',  // ckaMlKem768
+    'synmlk1024'); // ckaMlKem1024
 
   /// per algorithm PrivateKeyEncrypt/PrivateKeyDecrypt AF-32 rounds
   // - ckaRsa/ckaRsaPss share the same public/private key files by definition
@@ -3035,7 +3229,13 @@ const
     23,    // ckaEcc384
     15,    // ckaEcc512
     31,    // ckaEcc256k
-    31);   // ckaEdDSA
+    31,    // ckaEdDSA
+    31,    // ckaMlDsa44
+    31,    // ckaMlDsa65
+    31,    // ckaMlDsa87
+    31,    // ckaMlKem512
+    31,    // ckaMlKem768
+    31);   // ckaMlKem1024
 
 { TCryptAbstractKey }
 
@@ -3065,6 +3265,9 @@ var
   dig: THash512Rec;
   diglen: PtrInt;
 begin
+  result := false;
+  if Algorithm in CAA_PURESIGNATURE then
+    exit; // the message itself is to be verified by an overriden method
   diglen := hasher.Full(CAA_HF[Algorithm], Data, DataLen, dig);
   result := (diglen <> 0) and
             VerifyDigest(Sig, dig, SigLen, diglen, CAA_HF[Algorithm]);
@@ -3077,8 +3280,26 @@ begin
     pointer(Data), pointer(Sig), length(Data), length(Sig));
 end;
 
+function TCryptPublicKey.Encapsulate(out Cipher, Secret: RawByteString): boolean;
+begin
+  result := false; // unsupported by this algorithm or this provider
+end;
+
 
 { TCryptPrivateKey }
+
+function TCryptPrivateKey.Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+var
+  caa: TCryptAsymAlgo;
+begin
+  for caa := low(caa) to high(caa) do
+    if CAA_CKA[caa] = Algorithm then
+    begin
+      result := Generate(caa); // e.g. caaRS256 for ckaRsa
+      exit;
+    end;
+  FastAssignNew(result); // e.g. ML-KEM is unsupported by this provider
+end;
 
 function TCryptPrivateKey.Save(AsPem: boolean;
   const Password: SpiUtf8): RawByteString;
@@ -3100,6 +3321,8 @@ begin
       if AsPem then
         if fKeyAlgo in CKA_RSA then
           k := pemRsaPrivateKey
+        else if fKeyAlgo in CKA_MLDSA + CKA_MLKEM then
+          k := pemPrivateKey // those have no other label than PKCS#8
         else
           k := pemEcPrivateKey
       else
@@ -3204,6 +3427,9 @@ var
   dig: THash512Rec;
   diglen: PtrInt;
 begin
+  FastAssignNew(result);
+  if Algorithm in CAA_PURESIGNATURE then
+    exit; // the message itself is to be signed by an overriden method
   diglen := hasher.Full(CAA_HF[Algorithm], Data, DataLen, dig);
   result := SignDigest(dig, diglen, Algorithm);
 end;
@@ -3220,8 +3446,19 @@ begin
   FastAssignNew(result); // unsupported by this algorithm (only ECC by now)
 end;
 
+function TCryptPrivateKey.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+begin
+  result := false; // unsupported by this algorithm or this provider
+end;
+
 
 { TCryptCertAlgo }
+
+function TCryptCertAlgo.IsKem: boolean;
+begin
+  result := fKeyAlgo in CKA_MLKEM;
+end;
 
 function TCryptCertAlgo.New: ICryptCert;
 begin
@@ -3246,9 +3483,13 @@ function TCryptCertAlgo.Generate(Usages: TCryptCertUsages;
   const Subjects: RawUtf8; const Authority: ICryptCert; ExpireDays: integer;
   ValidDays: integer; Fields: PCryptCertFields): ICryptCert;
 begin
+  if fNoAsymAlgo and
+     (Authority = nil) then
+    ECryptCert.RaiseUtf8('%.Generate: % requires a signing authority',
+      [self, AlgoName]);
   result := New;
   if Assigned(result) then // some classes may return nil
-    result.Generate(Usages, Subjects, Authority, ExpireDays, ValidDays, Fields);
+    result := result.Generate(Usages, Subjects, Authority, ExpireDays, ValidDays, Fields);
 end;
 
 function TCryptCertAlgo.CreateSelfSignedCsr(const Subjects: RawUtf8;
@@ -3258,6 +3499,8 @@ var
   csr: ICryptCert; // temporary certificate instance
 begin
   FastAssignNew(result);
+  if fNoAsymAlgo then
+    exit; // a KEM key cannot sign its own CSR
   if PrivateKeyPem <> '' then
     ECryptCert.RaiseUtf8('%.CreateSelfSignedCsr % does not support ' +
       'a custom private key', [self, AlgoName]);
@@ -3274,18 +3517,51 @@ end;
 function TCryptCertAlgo.GenerateFromCsr(const Csr: RawByteString;
   const Authority: ICryptCert; ExpireDays, ValidDays: integer): ICryptCert;
 begin
+  if fNoAsymAlgo then
+  begin
+    result := nil; // the default CSR mechanism requires a signing key
+    exit;
+  end;
   result := New;
   if Assigned(result) then // some classes may return nil
-    result.GenerateFromCsr(Csr, Authority, ExpireDays, ValidDays);
+    result := result.GenerateFromCsr(Csr, Authority, ExpireDays, ValidDays);
+end;
+
+function TCryptCertAlgo.GetAsymAlgo: TCryptAsymAlgo;
+begin
+  if fNoAsymAlgo then
+    ECryptCert.RaiseUtf8('% has no asymmetric signature algorithm', [AlgoName]);
+  result := fCaa;
 end;
 
 function TCryptCertAlgo.JwtName: RawUtf8;
 begin
-  result := CAA_JWT[fCaa];
+  if fNoAsymAlgo then
+    FastAssignNew(result)
+  else
+    result := CAA_JWT[fCaa];
 end;
 
 
 { TCryptCert }
+
+function TCryptCert.NoAsymAlgo: boolean;
+var
+  algo: TCryptCertAlgo;
+begin
+  algo := CertAlgo; // may be overridden by CNG or PKCS#11
+  result := (algo <> nil) and
+            algo.NoAsymAlgo;
+end;
+
+function TCryptCert.IsKem: boolean;
+var
+  algo: TCryptCertAlgo;
+begin
+  algo := CertAlgo;
+  result := (algo <> nil) and
+            algo.IsKem;
+end;
 
 procedure TCryptCert.RaiseError(const Msg: ShortString);
 begin
@@ -3536,12 +3812,17 @@ function TCryptCert.JwtCompute(const DataNameValue: array of const;
   ExpirationMinutes: integer; Signature: PRawByteString): RawUtf8;
 var
   payload: TDocVariantData;
-  headpayload: RawUtf8;
+  headpayload, algo: RawUtf8;
   sig: RawByteString;
 begin
   FastAssignNew(result);
   if not HasPrivateSecret then
     exit;
+  if CertAlgo = nil then
+    exit;
+  algo := CertAlgo.JwtName;
+  if algo = '' then
+    exit; // e.g. ML-KEM cannot sign a JWT
   // cut-down version of TJwtAbstract.PayloadToJson
   payload.InitObject(DataNameValue, JSON_FAST);
   if Issuer <> '' then
@@ -3557,7 +3838,7 @@ begin
   if payload.Count = 0 then
     exit; // we need something to sign
   // see TJwtAbstract.Compute
-  headpayload := BinToBase64Uri(FormatUtf8('{"alg":"%"}', [CertAlgo.JwtName])) +
+  headpayload := BinToBase64Uri(FormatUtf8('{"alg":"%"}', [algo])) +
            '.' + BinToBase64Uri(payload.ToJson);
   sig := self.Sign(headpayload);
   if sig = '' then
@@ -3575,10 +3856,16 @@ var
   P, S: PUtf8Char;
   pl: TDocVariantData;
   ms: Int64;
-  head, payl, sig: RawUtf8;
+  head, payl, sig, algo: RawUtf8;
 begin
   // same logic than TJwtAbstract.Verify, but (slower and) with no cache
   // -> TJwtAbstract is to be preferred if the ICryptCert is reused
+  result := cvNotSupported;
+  if CertAlgo = nil then
+    exit;
+  algo := CertAlgo.JwtName;
+  if algo = '' then
+    exit;
   result := cvWrongUsage;
   P := PosCharU(Jwt, '.'); // use fast SSE2 asm on x86_64
   if P = nil then
@@ -3587,7 +3874,7 @@ begin
   if S = nil then
     exit;
   head := Base64UriToBin(pointer(Jwt), P - pointer(Jwt));
-  if JsonDecode(head, 'alg') <> CertAlgo.JwtName then
+  if JsonDecode(head, 'alg') <> algo then
     exit;
   inc(P);
   payl := Base64UriToBin(pointer(P), S - P);
@@ -3627,6 +3914,8 @@ var
 begin
   // retrieve raw public key parameters and export as JWT
   FastAssignNew(result);
+  if NoAsymAlgo then
+    exit; // SaveAsJwk() only supports signing key algorithms
   if GetKeyParams(x, y) then
     result := SaveAsJwk(AsymAlgo, x, y);
 end;
@@ -4491,7 +4780,7 @@ begin
   FastAssignNew(result);
   if (x = '') or
      (y = '') or
-     (algo in [caaEdDSA]) then // EDSA not yet supported (single "x" parameter)
+     (algo in CAA_MLDSA + [caaEdDSA]) then // not yet supported (single parameter)
     exit;
   bx := BinToBase64uri(x);
   by := BinToBase64uri(y);
@@ -4742,10 +5031,20 @@ const
     0,   // caaPS256
     0,   // caaPS384
     0,   // caaPS512
-    32); // caaEdDSA
+    32,  // caaEdDSA
+    0,   // caaMlDsa44
+    0,   // caaMlDsa65
+    0);  // caaMlDsa87
+
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 begin
   result := 0;
+  if a in CAA_MLDSA then
+  begin
+    if len = MLDSA_SIGSIZE[a] then
+      result := MLDSA_SECURITY[a]; // of the parameter set, with a fixed size
+    exit;
+  end;
   len := len shl 3; // into bits
   if len < 128 then
     exit;
@@ -4774,7 +5073,8 @@ function GetSignatureSecurityRaw(algo: TCryptAsymAlgo;
 var
   derlen: cardinal;
   der: PByteArray;
-  eccbytes, len: PtrUInt;
+  eccbytes, len, hdr: PtrUInt;
+  derend: PAnsiChar;
   buf: array[0..131] of AnsiChar;
 begin
   if algo in CAA_RAWSIGNATURE then
@@ -4791,22 +5091,21 @@ begin
      (der[1] > derlen - 2) then
     exit;
   eccbytes := CAA_SIZE[algo];
-  if der[1] and $80 <> 0 then
+  hdr := 2;
+  len := der[1];
+  if len and $80 <> 0 then
   begin
-    if (der[1] and $7f) <> 1 then // 2-byte length (e.g. ES512)
+    if len <> $81 then // 2-byte length (e.g. ES512)
       exit;
-    len := der[2]; // length in 2nd byte
-    if DerParse(DerParse(@der[3], @buf[0], eccbytes),
-        @buf[eccbytes], eccbytes) <> PAnsiChar(@der[len + 3]) then
-      exit;
-  end
-  else
-  begin
-    len := der[1]; // 1-byte length
-    if DerParse(DerParse(@der[2], @buf[0], eccbytes),
-        @buf[eccbytes], eccbytes) <> PAnsiChar(@der[len + 2]) then
-      exit;
+    len := der[2];
+    hdr := 3;
   end;
+  if len > derlen - hdr then
+    exit;
+  derend := @der[len + hdr];
+  if DerParse(DerParse(@der[hdr], @buf[0], eccbytes, derend),
+      @buf[eccbytes], eccbytes, derend) <> derend then
+    exit;
   result := BinToBase64uri(@buf[0], eccbytes * 2);
 end;
 
@@ -4824,7 +5123,9 @@ begin
     result := Asn(ASN1_SEQ, [
       AsnEncInt(@PByteArray(result)[0], eccbytes),
       AsnEncInt(@PByteArray(result)[eccbytes], eccbytes)
-      ]);
+      ])
+  else
+    result := ''; // JWS requires raw ECC signatures of exactly eccbytes * 2
 end;
 
 function OidToCka(const oid, oid2: RawUtf8): TCryptKeyAlgo;
@@ -4843,7 +5144,12 @@ begin
   else if oid = CKA_OID[ckaEdDSA] then
     result := ckaEdDSA
   else
+  begin
+    for result := ckaMlDsa44 to ckaMlKem1024 do
+      if oid = CKA_OID[result] then
+        exit;
     result := ckaNone;
+  end;
 end;
 
 function CkaToSeq(cka: TCryptKeyAlgo): RawByteString;
@@ -4855,7 +5161,8 @@ begin
                   ASN1_NULL_VALUE // optional
                 ]);
     ckaRsaPss,
-    ckaEdDSA:
+    ckaEdDSA,
+    ckaMlDsa44 .. ckaMlKem1024:
       result := Asn(ASN1_SEQ, [
                   AsnOid(pointer(CKA_OID[cka]))
                 ]);
@@ -4888,6 +5195,43 @@ begin
   FillZero(oct);
 end;
 
+// the PQC key formats have an exact AlgorithmIdentifier and no extra fields
+function PqcKeyFromDer(cka: TCryptKeyAlgo; const seq: RawByteString;
+  privatekey: boolean): RawByteString;
+var
+  inp, outer, alg, key: TAsnBuffer;
+  oid: RawByteString;
+begin
+  FastAssignNew(result);
+  inp.Data := pointer(seq);
+  inp.Len := length(seq);
+  if (AsnNextDer(inp, outer) <> ASN1_SEQ) or
+     (inp.Len <> 0) then
+    exit;
+  if privatekey and
+     ((AsnNextDer(outer, key) <> ASN1_INT) or
+      (key.Len <> 1) or
+      (PByte(key.Data)^ <> 0)) then // PKCS#8 version 0
+    exit;
+  if AsnNextDer(outer, alg) <> ASN1_SEQ then
+    exit;
+  oid := AsnOid(pointer(CKA_OID[cka]));
+  if (alg.Len <> length(oid)) or
+     not CompareMem(alg.Data, pointer(oid), alg.Len) then
+    exit; // exactly the OID TLV, with no parameters
+  if privatekey then
+  begin
+    if AsnNextDer(outer, key) <> ASN1_OCTSTR then
+      exit;
+  end
+  else if (AsnNextDer(outer, key) <> ASN1_BITSTR) or
+          (key.Len = 0) or
+          (PAnsiChar(key.Data)[-1] <> #0) then
+    exit; // the raw public key is octet-aligned
+  if outer.Len = 0 then // no attributes nor trailing fields
+    FastSetRawByteString(result, key.Data, key.Len);
+end;
+
 function SeqToEccPrivKey(cka: TCryptKeyAlgo; const seq: RawByteString;
   rfcpub: PRawByteString): RawByteString;
 var
@@ -4898,6 +5242,11 @@ begin
   FastAssignNew(result);
   if rfcpub <> nil then
     rfcpub^ := '';
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    result := PqcKeyFromDer(cka, seq, {privatekey=}true);
+    exit;
+  end;
   // initial sequence decoding
   pos := 1;
   if AsnNext(pos, seq) <> ASN1_SEQ then
@@ -4955,7 +5304,12 @@ var
   pos: integer;
 begin
   FastAssignNew(result);
-  // PKCS#8 sequence decoding
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    result := PqcKeyFromDer(cka, seq, {privatekey=}false);
+    exit;
+  end;
+  // SubjectPublicKeyInfo sequence decoding
   pos := 1;
   if (AsnNext(pos, seq) <> ASN1_SEQ) or
      (AsnNext(pos, seq) <> ASN1_SEQ) or // algorithm
@@ -4968,7 +5322,7 @@ begin
          (AsnNext(pos, seq, @oid) <> ASN1_OBJID) then
         exit;
     ckaEdDSA:
-      ;
+      ; // a single OID with no parameter
   else
     exit; // this function is dedicated to ECC: use X509PubKeyFromDer() instead
   end;
@@ -4991,7 +5345,7 @@ end;
 
 function ParsedToText(const c: TX509Parsed): RawUtf8;
 
-  procedure KeyUsage(l, h: TCryptCertUsage; const ext: RawUtf8);
+  procedure AppendKeyUsage(l, h: TCryptCertUsage; const ext: RawUtf8);
   var
     cu: TCryptCertUsage;
     usage: RawUtf8;
@@ -5034,8 +5388,8 @@ begin
     exit;
   // append the X.509 v3 known extensions
   Append(result, '  X509v3 extensions:'#13#10);
-  KeyUsage(cuCrlSign,   cuDigitalSignature, 'Key Usage: critical');
-  KeyUsage(cuTlsServer, cuTimestamp,        'Extended Key Usage:');
+  AppendKeyUsage(cuCrlSign,   cuDigitalSignature, 'Key Usage: critical');
+  AppendKeyUsage(cuTlsServer, cuTimestamp,        'Extended Key Usage:');
   if cuCA in c.Usage then
     bits := 'TRUE'
   else
@@ -5092,8 +5446,329 @@ end;
 {$endif OSWINDOWS}
 
 
+{ **************** RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData }
+
+const
+  CMS_OID_AUTHENV = '1.2.840.113549.1.9.16.1.23';
+  CMS_OID_KEMORI  = '1.2.840.113549.1.9.16.13.3';
+  CMS_OID_DATA    = '1.2.840.113549.1.7.1';
+  CMS_OID_HKDF256 = '1.2.840.113549.1.9.16.3.28';
+  CMS_OID_WRAP128 = '2.16.840.1.101.3.4.1.5';
+  CMS_OID_WRAP256 = '2.16.840.1.101.3.4.1.45';
+  CMS_OID_GCM128  = '2.16.840.1.101.3.4.1.6';
+  CMS_OID_GCM256  = '2.16.840.1.101.3.4.1.46';
+
+var
+  CMS_AUTHENV, CMS_KEMORI, CMS_DATA, CMS_HKDF256,
+  CMS_WRAP128, CMS_WRAP256, CMS_GCM128, CMS_GCM256: TAsnObject;
+
+function CmsKemCipherBits(const Cipher: RawUtf8): integer;
+begin
+  if Cipher = 'aes-128-gcm' then
+    result := 128
+  else if Cipher = 'aes-256-gcm' then
+    result := 256
+  else
+    result := 0;
+end;
+
+// RFC 9936 mandatory-to-implement key wrapping profile
+function CmsKemWrap(cka: TCryptKeyAlgo; out len: integer): TAsnObject;
+begin
+  if cka = ckaMlKem512 then
+  begin
+    len := 16;
+    result := CMS_WRAP128;
+  end
+  else
+  begin
+    len := 32;
+    result := CMS_WRAP256;
+  end;
+end;
+
+// exact DER comparison of one bounded TLV (including AlgorithmIdentifier params)
+function CmsNextMatch(var inp: TAsnBuffer; const der: RawByteString): boolean;
+var
+  p: pointer;
+  len: PtrInt;
+  v: TAsnBuffer;
+begin
+  p := inp.Data;
+  len := inp.Len;
+  result := (AsnNextDer(inp, v) > 0) and
+            (len - inp.Len = length(der)) and
+            CompareMem(p, pointer(der), length(der));
+end;
+
+// outer shape of issuerAndSerialNumber; Name policy belongs to the certificate
+function CmsKemIssuerSerialValid(const der: RawByteString): boolean;
+var
+  inp, seq, val: TAsnBuffer;
+begin
+  inp.Data := pointer(der);
+  inp.Len := length(der);
+  result := (AsnNextDer(inp, seq) = ASN1_SEQ) and
+            (inp.Len = 0) and
+            (AsnNextDer(seq, val) = ASN1_SEQ) and
+            (AsnNextDer(seq, val) = ASN1_INT) and
+            (val.Len > 0) and
+            (seq.Len = 0);
+end;
+
+function CmsKemEncrypt(const Key: ICryptPublicKey;
+  const IssuerSerial, Message: RawByteString; KeyBits: integer): RawByteString;
+var
+  cka: TCryptKeyAlgo;
+  ct, secret, kek, cek, nonce, cipher, wrap, info, ori, alg, wrapped,
+  mac: RawByteString;
+  keklen: integer;
+  tag: TAesBlock;
+  gcm: TAesGcmEngine;
+begin
+  FastAssignNew(result);
+  if (Key = nil) or
+     not CmsKemIssuerSerialValid(IssuerSerial) or
+     ((KeyBits <> 128) and (KeyBits <> 256)) then
+    exit;
+  cka := Key.KeyAlgo;
+  if not (cka in CKA_MLKEM) then
+    exit;
+  wrap := CmsKemWrap(cka, keklen);
+  info := Asn(ASN1_SEQ, [wrap, Asn(keklen)]);
+  try
+    if not Key.Encapsulate(ct, secret) or
+       (length(ct) <> MLKEM_CIPHERSIZE[cka]) or
+       (length(secret) <> MLKEM_SECRETSIZE) then
+      exit;
+    kek := Hkdf(saSha256, secret, '', info, keklen);
+    if length(kek) <> keklen then
+      exit;
+    TAesPrng.Main.FillRandomVar(cek, KeyBits shr 3);
+    wrapped := AesKeyWrap(kek, cek);
+    if length(wrapped) <> length(cek) + 8 then
+      exit;
+    TAesPrng.Main.FillRandomVar(nonce, 12);
+    FastNewRawByteString(cipher, length(Message));
+    if not gcm.FullEncryptAndAuthenticate(pointer(cek)^, KeyBits,
+      pointer(nonce), nil, pointer(Message), pointer(cipher),
+      length(nonce), 0, length(Message), tag) then
+      exit;
+    // OtherRecipientInfo [4] IMPLICIT, not an EXPLICIT SEQUENCE
+    ori := Asn(ASN1_CTC4, [
+             CMS_KEMORI,
+             Asn(ASN1_SEQ, [
+               Asn(0), IssuerSerial, CkaToSeq(cka), AsnOctStr(ct), CMS_HKDF256,
+               Asn(keklen), wrap, AsnOctStr(wrapped)])]);
+    if KeyBits = 128 then
+      alg := CMS_GCM128
+    else
+      alg := CMS_GCM256;
+    alg := Asn(ASN1_SEQ, [alg, Asn(ASN1_SEQ, [AsnOctStr(nonce), Asn(16)])]);
+    AsnTyped(@tag, SizeOf(tag), ASN1_OCTSTR, mac);
+    // ContentInfo containing AuthEnvelopedData: id-data needs no authAttrs
+    result := Asn(ASN1_SEQ, [
+                CMS_AUTHENV,
+                Asn(ASN1_CTC0, [
+                  Asn(ASN1_SEQ, [
+                    Asn(0),
+                    Asn(ASN1_SETOF, [ori]),
+                    Asn(ASN1_SEQ, [
+                      CMS_DATA, alg, AsnTyped(cipher, ASN1_CTX0)]),
+                    mac])])]);
+  finally
+    FillZero(secret);
+    FillZero(kek);
+    FillZero(cek);
+    FillCharFast(gcm, SizeOf(gcm), 0);
+  end;
+end;
+
+// common software path, also for third-party ICryptPrivateKey implementations
+function CmsKemDecryptSoftware(const Key: ICryptPrivateKey;
+  const KemCt, Info, Wrapped: RawByteString; KekLen, CekLen: integer;
+  const Nonce, Cipher, Tag: TAsnBuffer; out Plain: RawByteString): boolean;
+var
+  secret, kek, cek, tmp: RawByteString;
+  gcm: TAesGcmEngine;
+begin
+  result := false;
+  FastAssignNew(Plain);
+  try
+    if not Key.Decapsulate(KemCt, secret) or
+       (length(secret) <> MLKEM_SECRETSIZE) then
+      exit;
+    kek := Hkdf(saSha256, secret, '', info, keklen);
+    if length(kek) <> keklen then
+      exit;
+    cek := AesKeyUnwrap(kek, Wrapped);
+    if length(cek) <> ceklen then
+      exit; // also detects ML-KEM implicit rejection
+    FastNewRawByteString(tmp, Cipher.Len);
+    if not gcm.FullDecryptAndVerify(pointer(cek)^, ceklen shl 3,
+             nonce.Data, nil, Cipher.Data, pointer(tmp), tag.Data,
+             nonce.Len, 0, Cipher.Len, tag.Len) then
+      exit;
+    Plain := tmp;
+    result := true;
+  finally
+    if not result then
+      FillZero(tmp);
+    FillZero(secret);
+    FillZero(kek);
+    FillZero(cek);
+    FillCharFast(gcm, SizeOf(gcm), 0);
+  end;
+end;
+
+function TCryptPrivateKey.KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+  KekLen, CekLen: integer; const Nonce, Cipher, Tag: TAsnBuffer;
+  out Plain: RawByteString): boolean;
+begin
+  result := CmsKemDecryptSoftware(self, KemCt, Info, Wrapped,
+    KekLen, CekLen, Nonce, Cipher, Tag, Plain);
+end;
+
+function CmsKemDecrypt(const Key: ICryptPrivateKey;
+  const IssuerSerial, SubjectKeyID, Cms: RawByteString;
+  out Message: RawByteString; KeyBits: integer): boolean;
+var
+  cka: TCryptKeyAlgo;
+  inp, root, env, recips, ori, kri, enc, alg, params, nonce, ct, tag,
+  tmp, ukm, ukmraw: TAsnBuffer;
+  wrap, kemct, wrapped, info, ukmder: RawByteString;
+  keklen, ceklen, taglen, vt: integer;
+  inst: TCryptAbstractKey;
+begin
+  result := false;
+  FastAssignNew(Message);
+  if Key = nil then
+    exit;
+  cka := Key.KeyAlgo;
+  if not (cka in CKA_MLKEM) then
+    exit;
+  wrap := CmsKemWrap(cka, keklen);
+  inp.Data := pointer(Cms);
+  inp.Len := length(Cms);
+  if (AsnNextDer(inp, root) <> ASN1_SEQ) or
+     (inp.Len <> 0) or
+     not CmsNextMatch(root, CMS_AUTHENV) or
+     (AsnNextDer(root, env) <> ASN1_CTC0) or
+     (root.Len <> 0) or
+     (AsnNextDer(env, root) <> ASN1_SEQ) or
+     (env.Len <> 0) or
+     not CmsNextMatch(root, Asn(0)) or
+     (AsnNextDer(root, recips) <> ASN1_SETOF) or
+     (AsnNextDer(recips, ori) <> ASN1_CTC4) or
+     (recips.Len <> 0) or
+     not CmsNextMatch(ori, CMS_KEMORI) or
+     (AsnNextDer(ori, kri) <> ASN1_SEQ) or
+     (ori.Len <> 0) or
+     not CmsNextMatch(kri, Asn(0)) then
+    exit;
+  if kri.Len = 0 then
+    exit;
+  vt := PByte(kri.Data)^;
+  case vt of
+    ASN1_SEQ:
+      if not CmsKemIssuerSerialValid(IssuerSerial) or
+         not CmsNextMatch(kri, IssuerSerial) then
+        exit;
+    ASN1_CTX0:
+      if (SubjectKeyID = '') or
+         not CmsNextMatch(kri, AsnTyped(SubjectKeyID, ASN1_CTX0)) then
+        exit;
+  else
+    exit;
+  end;
+  if not CmsNextMatch(kri, CkaToSeq(cka)) or
+     (AsnNextDer(kri, tmp) <> ASN1_OCTSTR) or
+     (tmp.Len <> MLKEM_CIPHERSIZE[cka]) then
+    exit;
+  FastSetRawByteString(kemct, tmp.Data, tmp.Len);
+  if not CmsNextMatch(kri, CMS_HKDF256) or
+     not CmsNextMatch(kri, Asn(keklen)) then
+    exit;
+  // optional user keying material is included verbatim in DER KDF info
+  if (kri.Len > 0) and
+     (PByte(kri.Data)^ = ASN1_CTC0) then
+  begin
+    ukmraw := kri;
+    if (AsnNextDer(kri, ukm) <> ASN1_CTC0) or
+       (AsnNextDer(ukm, tmp) <> ASN1_OCTSTR) or
+       (ukm.Len <> 0) then
+      exit;
+    FastSetRawByteString(ukmder, ukmraw.Data, ukmraw.Len - kri.Len);
+  end;
+  if not CmsNextMatch(kri, wrap) or
+     (AsnNextDer(kri, tmp) <> ASN1_OCTSTR) or
+     ((tmp.Len <> 24) and (tmp.Len <> 40)) or
+     (kri.Len <> 0) then
+    exit;
+  FastSetRawByteString(wrapped, tmp.Data, tmp.Len);
+  if (AsnNextDer(root, enc) <> ASN1_SEQ) or
+     not CmsNextMatch(enc, CMS_DATA) or
+     (AsnNextDer(enc, alg) <> ASN1_SEQ) then
+    exit;
+  // save position because CmsNextMatch consumes a TLV even if not equal
+  tmp := alg;
+  if CmsNextMatch(alg, CMS_GCM128) then
+    ceklen := 16
+  else
+  begin
+    alg := tmp;
+    if not CmsNextMatch(alg, CMS_GCM256) then
+      exit;
+    ceklen := 32;
+  end;
+  if ((KeyBits <> 0) and
+      (KeyBits <> ceklen shl 3)) or
+     (length(wrapped) <> ceklen + 8) or
+     (AsnNextDer(alg, params) <> ASN1_SEQ) or
+     (alg.Len <> 0) or
+     (AsnNextDer(params, nonce) <> ASN1_OCTSTR) or
+     (nonce.Len <> 12) then
+    exit;
+  taglen := 12; // RFC 5084 DEFAULT aes-ICVlen
+  if params.Len <> 0 then
+  begin
+    if (AsnNextDer(params, tmp) <> ASN1_INT) or
+       (tmp.Len <> 1) or
+       (params.Len <> 0) then
+      exit;
+    taglen := PByte(tmp.Data)^;
+    if (taglen < 12) or
+       (taglen > 16) then
+      exit;
+  end;
+  if (AsnNextDer(enc, ct) <> ASN1_CTX0) or
+     (enc.Len <> 0) or
+     (AsnNextDer(root, tag) <> ASN1_OCTSTR) or
+     (tag.Len <> taglen) or
+     (root.Len <> 0) then
+    exit; // no detached content or attributes in this profile
+  info := Asn(ASN1_SEQ, [wrap, Asn(keklen), ukmder]);
+  inst := Key.Instance;
+  if inst is TCryptPrivateKey then
+    result := TCryptPrivateKey(inst).KemDecrypt(kemct, info, wrapped,
+      keklen, ceklen, nonce, ct, tag, Message)
+  else
+    result := CmsKemDecryptSoftware(Key, kemct, info, wrapped,
+      keklen, ceklen, nonce, ct, tag, Message);
+end;
+
+
 procedure InitializeUnit;
 begin
+  // pre-compute some OID as raw ObjectID/SEQ binary
+  AsnOid(CMS_OID_AUTHENV, CMS_AUTHENV);
+  AsnOid(CMS_OID_KEMORI, CMS_KEMORI);
+  AsnOid(CMS_OID_DATA, CMS_DATA);
+  CMS_HKDF256 := AsnSeq(AsnOid(CMS_OID_HKDF256));
+  CMS_WRAP128 := AsnSeq(AsnOid(CMS_OID_WRAP128));
+  CMS_WRAP256 := AsnSeq(AsnOid(CMS_OID_WRAP256));
+  AsnOid(CMS_OID_GCM128, CMS_GCM128);
+  AsnOid(CMS_OID_GCM256, CMS_GCM256);
   // Rnd/Sign/Hash/Cipher/Asym/Cert/Store are registered in GlobalCryptAlgoInit
   {$ifdef OSWINDOWS}
   X509Parse         := @WinX509Parse; // use mormot.lib.sspi.pas WinCertDecode()

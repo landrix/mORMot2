@@ -221,7 +221,7 @@ begin
   CheckEqual(TimeToIso8601(rows.ColumnDateTime(10), true), 'T23:59:58', 'time');
   Check(rows.ColumnNull(11), 'null');
   Check(not rows.ColumnNull(0), 'not null');
-  CheckEqual(BinToHex(rows.ColumnBlob(12)), 'AA005CFF', 'blob');
+  CheckEqualHex(rows.ColumnBlob(12), 'AA005CFF', 'blob');
   CheckEqual(rows.ColumnInt(13), 3, 'hugeint');
   CheckEqual(rows.ColumnUtf8(14), '8f14e45f-ceea-467a-a5f0-6e0bd3f1d2a1', 'uuid');
   Check(not rows.Step, 'eof');
@@ -238,7 +238,7 @@ begin
   CheckEqual(rows.ColumnUtf8(0), '2001-02-03 04:05:06.123456+00',
     'timestamptz_ns text');
   Check(rows.ColumnType(1) = ftBlob, 'geometry type');
-  CheckEqual(BinToHex(rows.ColumnBlob(1)),
+  CheckEqualHex(rows.ColumnBlob(1),
     '0101000000000000000000F03F0000000000000040', 'geometry as wkb');
   CheckEqual(rows.ColumnUtf8(2), '42', 'variant as json');
 end;
@@ -369,6 +369,13 @@ begin
   CheckEqual(rows.ColumnUtf8(3), 'sad', 'enum');
   CheckEqual(rows.ColumnUtf8(4), '3 days', 'interval');
   CheckEqual(rows.ColumnUtf8(5), '[[1,2],[3]]', 'list of list');
+  // any text could be used as STRUCT name or MAP key
+  rows := fProps.Execute('select {''length (")'': 12} as s, ' +
+    'MAP {''24" screen'': 1, ''D:\reports'': 2, '''': 3} as m', []);
+  Check(rows.Step, 'names step');
+  CheckEqual(rows.ColumnUtf8(0), '{"length (\")":12}', 'struct name');
+  CheckEqual(rows.ColumnUtf8(1),
+    '{"24\" screen":1,"D:\\reports":2,"":3}', 'map keys');
 end;
 
 procedure TTestDuckDB.Json;
@@ -738,7 +745,7 @@ end;
 type
   TMockQuackType = (
     mqtInteger, mqtVarchar, mqtBigint, mqtDecimal, mqtDate,
-    mqtBoolean, mqtUuid, mqtEnum, mqtListInt, mqtStructAB,
+    mqtBoolean, mqtUuid, mqtEnum, mqtListInt, mqtStructAB, mqtMapAB,
     mqtDouble, mqtVariant, mqtTimestamp, mqtBlob);
 
   TMockQuackWriter = class(TBufferWriter)
@@ -843,12 +850,21 @@ begin
         EndObject;
         exit;
       end;
-    mqtListInt:
+    mqtListInt,
+    mqtMapAB:
       begin
-        Field(100); UInt(QTYPE_LIST);
+        Field(100);
+        if Typ = mqtMapAB then
+          UInt(QTYPE_MAP)
+        else
+          UInt(QTYPE_LIST);
         Field(101); Write1(1);
         Field(100); UInt(4); // LogicalTypeInfoType: LIST
-        Field(200); WriteType(mqtInteger);
+        Field(200);
+        if Typ = mqtMapAB then
+          WriteType(mqtStructAB) // MAP = LIST(STRUCT(key, value))
+        else
+          WriteType(mqtInteger);
         EndObject;
         EndObject;
         exit;
@@ -859,8 +875,8 @@ begin
         Field(101); Write1(1);
         Field(100); UInt(5); // LogicalTypeInfoType: STRUCT
         Field(200); UInt(2);
-        Field(0); Text('a'); Field(1); WriteType(mqtInteger); EndObject;
-        Field(0); Text('b'); Field(1); WriteType(mqtVarchar); EndObject;
+        Field(0); Text('a"'); Field(1); WriteType(mqtVarchar); EndObject;
+        Field(0); Text('b'); Field(1); WriteType(mqtInteger); EndObject;
         EndObject;
         EndObject;
         exit;
@@ -1477,29 +1493,29 @@ begin
   Check(not QuackHostIsLocal('example.org'));
   // heartbeat message: type=11 + void connection_id + no client_query_id
   req := QuackSimpleRequest(QUACK_HEARTBEAT_REQUEST, 'abc');
-  CheckEqual(BinToHexLower(req),
+  CheckEqualHex(req,
     '0100' + '10' + '0200' + '03616263' + '0300' + 'ffffffffffffffffff01' +
     'ffff' + 'ffff');
   // the prepare request is made of the sql text and a signed 128-bit uuid
   uuid.Upper := -2;
   uuid.Lower := 300;
   req := QuackPrepareRequest('c', 'select 1', uuid, 3);
-  CheckEqual(BinToHexLower(req),
+  CheckEqualHex(req,
     '0100' + '03' + '0200' + '0163' + '0300' + 'ffffffffffffffffff01' + 'ffff' +
     '0100' + '0873656c65637420' + '31' + '0200' + '7e' + 'ac02' + 'ffff');
   // messages captured from a real DuckDB 1.5.6 server (protocol version 1)
   uuid.Upper := 0;
   uuid.Lower := 0;
-  CheckEqual(BinToHexLower(QuackPrepareRequest(
-    '877CE45F500BE01EAE5EF96DE8FB31AF', 'SELECT 42 AS a', uuid, 1)),
+  CheckEqualHex(QuackPrepareRequest(
+    '877CE45F500BE01EAE5EF96DE8FB31AF', 'SELECT 42 AS a', uuid, 1),
     '01000302002038373743453435463530304245303145414535454639364445384642' +
     '333141460300ffffffffffffffffff01ffff01000e53454c4543542034322041532061' +
     'ffff', 'real prepare');
-  CheckEqual(BinToHexLower(QuackSimpleRequest(QUACK_DISCONNECT_MESSAGE,
-    '877CE45F500BE01EAE5EF96DE8FB31AF')),
+  CheckEqualHex(QuackSimpleRequest(QUACK_DISCONNECT_MESSAGE,
+    '877CE45F500BE01EAE5EF96DE8FB31AF'),
     '01000b02002038373743453435463530304245303145414535454639364445384642' +
     '333141460300ffffffffffffffffff01ffffffff', 'real disconnect');
-  CheckEqual(BinToHexLower(MockEmptyFetchResponseV1),
+  CheckEqualHex(MockEmptyFetchResponseV1,
     '0100080300ffffffffffffffffff01ffff0200ffffffffffffffffff01ffff',
     'real empty fetch');
   resp := TQuackResponse.Create(HexToBin(
@@ -1542,7 +1558,7 @@ begin
   Check((uuid.Lower <> 0) or
         (uuid.Upper <> 0));
   // check the generated mock header byte for byte under FPC i386
-  CheckEqual(BinToHexLower(copy(MockQuery('select 1'), 1, 19)),
+  CheckEqualHex(copy(MockQuery('select 1'), 1, 19),
     '0100040300ffffffffffffffffff01ffff0100', 'mock header bytes');
   // malformed responses are rejected
   TSynLog.Family.ExceptionIgnoreCurrentThread := true;
@@ -1653,11 +1669,12 @@ begin
   finally
     resp.Free;
   end;
-  // nested LIST and STRUCT vectors
+  // nested LIST, STRUCT and MAP vectors
   writer := TMockQuackWriter.Create;
   try
-    writer.BeginPrepare([mqtListInt, mqtStructAB], ['l', 's'], false, 1);
-    writer.BeginChunk(3, [mqtListInt, mqtStructAB], true);
+    writer.BeginPrepare([mqtListInt, mqtStructAB, mqtMapAB],
+      ['l', 's', 'm'], false, 1);
+    writer.BeginChunk(3, [mqtListInt, mqtStructAB, mqtMapAB], true);
     writer.BeginVector([true, true, false]);
     writer.Field(104); writer.UInt(3);
     writer.Field(105); writer.UInt(3);
@@ -1672,9 +1689,24 @@ begin
     writer.EndObject; // list vector
     writer.BeginVector([]);
     writer.Field(103); writer.UInt(2);
-    writer.VectorInt32([1, 0, 3], [true, false, true]); writer.EndObject;
     writer.VectorText(['x', 'y', 'z'], []); writer.EndObject;
+    writer.VectorInt32([1, 0, 3], [true, false, true]); writer.EndObject;
     writer.EndObject; // struct vector
+    writer.BeginVector([]);
+    writer.Field(104); writer.UInt(3);
+    writer.Field(105); writer.UInt(3);
+    for i := 0 to 2 do
+    begin
+      writer.Field(100); writer.UInt(i); writer.Field(101); writer.UInt(1);
+      writer.EndObject;
+    end;
+    writer.Field(106);
+    writer.BeginVector([]);
+    writer.Field(103); writer.UInt(2);
+    writer.VectorText(['24"', 'D:\reports', ''], []); writer.EndObject;
+    writer.VectorInt32([1, 2, 3], []); writer.EndObject;
+    writer.EndObject; // key/value struct vector
+    writer.EndObject; // map vector
     writer.EndChunk(true);
     writer.EndPrepare;
     message := writer.FlushTo;
@@ -1687,8 +1719,11 @@ begin
     CheckEqual(VectorText(c.Vectors[0], 0), '[10,20]', 'list0');
     CheckEqual(VectorText(c.Vectors[0], 1), '[30]', 'list1');
     CheckEqual(VectorText(c.Vectors[0], 2), '', 'null list');
-    CheckEqual(VectorText(c.Vectors[1], 0), '{"a":1,"b":"x"}', 'struct0');
-    CheckEqual(VectorText(c.Vectors[1], 1), '{"a":null,"b":"y"}', 'struct1');
+    CheckEqual(VectorText(c.Vectors[1], 0), '{"a\"":"x","b":1}', 'struct0');
+    CheckEqual(VectorText(c.Vectors[1], 1), '{"a\"":"y","b":null}', 'struct1');
+    CheckEqual(VectorText(c.Vectors[2], 0), '{"24\"":1}', 'map quote');
+    CheckEqual(VectorText(c.Vectors[2], 1), '{"D:\\reports":2}', 'map slash');
+    CheckEqual(VectorText(c.Vectors[2], 2), '{"":3}', 'map void');
     w := TJsonWriter.CreateOwnedStream(tmp);
     try
       for i := 0 to 2 do
@@ -1839,7 +1874,7 @@ var
       '2001-02-03T04:05:06.789');
     CheckEqual(rows.ColumnUtf8(3), '2001-02-03 04:05:06.789');
     CheckEqual(rows.ColumnUtf8(4), '[7,8]');
-    CheckEqual(BinToHexLower(rows.ColumnBlob(5)), '0100ff', 'blob');
+    CheckEqualHex(rows.ColumnBlob(5), '0100ff', 'blob');
     Check(rows.ColumnType(1) = ftCurrency);
     Check(rows.ColumnType(2) = ftDate);
     Check(rows.ColumnType(5) = ftBlob);
@@ -2057,7 +2092,7 @@ begin
       CheckEqual(CurrencyToStr(rows.ColumnCurrency(2)), '1234.5678', 'cur');
       CheckEqual(DateTimeToIso8601(rows.ColumnDateTime(3), true, 'T', true),
         '2001-02-03T04:05:06.789');
-      CheckEqual(BinToHexLower(rows.ColumnBlob(4)), '0001275cff');
+      CheckEqualHex(rows.ColumnBlob(4), '0001275cff');
       CheckEqual(DoubleToStr(rows.ColumnDouble(5)), '0.1', 'dbl');
       rows := nil;
       client.ThreadSafeConnection.StartTransaction;

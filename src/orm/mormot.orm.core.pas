@@ -1122,12 +1122,15 @@ type
     // - send all pending Add/Update/Delete statements to the DB or remote server
     // - will return the URI Status value, i.e. 200/HTTP_SUCCESS OK on success
     // - a dynamic array of integers will be created in Results,
-    // containing all ROWDID created for each BatchAdd call, 200 (=HTTP_SUCCESS)
-    // for all successful BatchUpdate/BatchDelete, or 0 on error
+    // containing the created ROWID for each successful BatchAdd call (0 on
+    // failure), or 200 (=HTTP_SUCCESS) for each successful BatchUpdate/
+    // BatchDelete (another value on failure)
     // - any error during server-side process MUST be checked against Results[]
     // (the main URI Status is 200 if about communication success, and won't
     // imply that all statements in the BATCH sequence were successful),
     // or boRollbackOnError should be set in TRestBatchOptions
+    // - on a global error, Results[] may not describe the committed state:
+    // earlier automatic transactions may already have been committed
     // - note that the caller shall still free the supplied Batch instance
     function BatchSend(Batch: TRestBatch; var Results: TIDDynArray): integer; overload;
     /// execute a BATCH sequence prepared in a TRestBatch instance
@@ -1384,8 +1387,9 @@ type
     // - URI is 'ModelRoot/TableName/0' with POST (or PUT) method
     // - will return the URI Status value, i.e. 200/HTTP_SUCCESS OK on success
     // - a dynamic array of integers will be created in Results,
-    // containing all ROWDID created for each BatchAdd call, 200 (=HTTP_SUCCESS)
-    // for all successful BatchUpdate/BatchDelete, or 0 on error
+    // containing the created ROWID for each successful BatchAdd call (0 on
+    // failure), or 200 (=HTTP_SUCCESS) for each successful BatchUpdate/
+    // BatchDelete (another value on failure)
     // - any error during server-side process MUST be checked against Results[]
     // (the main URI Status is 200 if about communication success, and won't
     // imply that all statements in the BATCH sequence were successful
@@ -4155,7 +4159,10 @@ type
     function GetTablesFromSqlSelect(const SQL: RawUtf8): TOrmClassDynArray;
     /// try to retrieve one or several table index from a SQL statement
     // - naive search of '... FROM Table1,Table2' pattern in the supplied SQL
-    function GetTableIndexesFromSqlSelect(const SQL: RawUtf8): TIntegerDynArray;
+    // - Strict accepts bare table names with optional simple aliases, and
+    // rejects ambiguous table references for restricted remote SELECT requests
+    function GetTableIndexesFromSqlSelect(const SQL: RawUtf8;
+      Strict: boolean = false): TIntegerDynArray;
     /// check if the supplied URI matches the model's Root property
     // - allows sub-domains, e.g. if Root='root/sub1', then '/root/sub1/toto' and
     // '/root/sub1?n=1' will match, whereas '/root/sub1nope/toto' won't
@@ -8256,7 +8263,7 @@ begin
       field.SetValue(orm, Context.Value, Context.ValueLen, Context.WasString);
     end;
   until Context.EndOfObject = '}';
-  Context.Json := mormot.core.json.ParseEndOfObject(Context.Json, Context.Get.EndOfObject);
+  Context.Json := ParseEndOfObject(Context.Json, Context.Get.EndOfObject);
   if Context.Json <> nil then
     Context.Valid := true;
 end;
@@ -8279,7 +8286,7 @@ begin
     W.AddPropJsonShort('ClassName', ClassNameShort(PClass(Instance)^)^);
   if woIDAsIDstr in Options then
   begin
-    W.AddPropInt64('ID', TOrm(Instance).fID);
+    W.AddPropInt64('ID',     TOrm(Instance).fID);
     W.AddPropInt64('ID_str', TOrm(Instance).fID, '"'); // for AJAX
   end
   else
@@ -9912,15 +9919,33 @@ begin
     result[i] := Tables[t[i]];
 end;
 
-function TOrmModel.GetTableIndexesFromSqlSelect(const SQL: RawUtf8): TIntegerDynArray;
+function EndOfFrom(q: PUtf8Char): boolean;
+begin
+  result := true;
+  if q^ in [#0, ';'] then
+    exit;
+  if IdemPCharSep(q, 'WHERE|GROUP|ORDER|LIMIT|') >= 0 then
+    inc(q, 5)
+  else if IdemPChar(q, 'HAVING') then
+    inc(q, 6)
+  else
+  begin
+    result := false;
+    exit;
+  end;
+  result := (q^ in [#0, '(']) or (SqlBegin(q) <> q);
+end;
+
+function TOrmModel.GetTableIndexesFromSqlSelect(
+  const SQL: RawUtf8; Strict: boolean): TIntegerDynArray;
 var
   p, beg: PUtf8Char;
   n: PtrInt;
-begin // same logic than in GetTableNamesFromSqlSelect()
+begin
   p := PosSelectTable(pointer(Sql));
   if p <> nil then
     repeat
-      p := GotoNextNotSpace(p);
+      p := SqlBegin(p);
       beg := p;
       while tcIdentifier in TEXT_CHARS[p^] do
         inc(p);
@@ -9931,9 +9956,26 @@ begin // same logic than in GetTableNamesFromSqlSelect()
       if n < 0 then
         break; // unknown table
       AddInteger(result, n);
-      p := GotoNextNotSpace(p);
+      p := SqlBegin(p);
       if p^ <> ',' then
-        exit; // reached last table name
+      begin
+        if not Strict or EndOfFrom(p) then
+          exit;
+        if (PWord(p)^ and $dfdf = ord('A') + ord('S') shl 8) and
+           (SqlBegin(p + 2) <> p + 2) then // skip one alias (EnginePrepareMany)
+          p := SqlBegin(p + 2);
+        beg := p;
+        while tcIdentifier in TEXT_CHARS[p^] do
+          inc(p);
+        if p = beg then
+          break;
+        p := SqlBegin(p);
+        if p^ <> ',' then
+          if EndOfFrom(p) then
+            exit
+          else
+            break;
+      end;
       inc(p);
     until false;
   result := nil;
@@ -11477,7 +11519,8 @@ begin
     exit; // invalid parameters, or not opened BATCH sequence
   props := Value.Orm;
   // ensure ForceID is properly set
-  if SendData and
+  if not ForceID and
+     SendData and
      ((fModel = nil) or
       (fModel.Props[POrmClass(Value)^].Kind in INSERT_WITH_ID)) then
     ForceID := true; // same format as TRestClient.Add

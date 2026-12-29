@@ -408,6 +408,7 @@ type
   // TTextWriter instance - as a TRawByteStringStream with twfRawByteStringStream
   // - twfDestIsShortString is set by CreateOwnedShort or with a TLocalWriter
   // - twfDestIsRawUtf8 is set by CreateOwnedStream(TTextWriterStackBuffer)
+  // and twfDestExpectsRawUtf8 would restore it even after promotion to TStream
   // - twfFlushNoAutoResize would forbid FlushToStream to adjust the internal
   // memory buffer size - see TTextWriter.FlushToStreamNoAutoResize property
   // - twfNoWriteToStreamException let WriteToStream silently fail - use
@@ -419,6 +420,7 @@ type
     twfRawByteStringStream,
     twfDestIsShortString,
     twfDestIsRawUtf8,
+    twfDestExpectsRawUtf8,
     twfFlushNoAutoResize,
     twfNoWriteToStreamException,
     twfBufferIsOnStack);
@@ -683,6 +685,9 @@ type
     // - call CancelAll to reuse this instance after this method - or SetText()
     procedure FlushFinal;
       {$ifdef HASINLINE}inline;{$endif}
+    /// call FlushFinal and extract the internal TStream instance as dis-owned
+    // - caller should Free itself if a TStream is returned
+    function FlushAsStream: TStream;
 
     /// append one ASCII char
     procedure Add(const c: AnsiChar); overload;
@@ -1514,10 +1519,16 @@ var
 
 /// convert a string into its INTEGER Curr64 (value*10000) representation
 // - this type is compatible with currency memory mapping with PInt64(@Curr)^
-// - fast conversion, using only integer operations
+// - using only integer ops: use StrToCurr64Exp() for the scientific notation
 // - if NoDecimal is defined, will be set to TRUE if there is no decimal, AND
 // the returned value will be an Int64 (not a PInt64(@Curr)^)
 function StrToCurr64(P: PUtf8Char; NoDecimal: PBoolean = nil): Int64;
+
+/// convert a string with an optional exponent into its INTEGER Curr64 value
+// - e.g. '1.23456789E7', as written from a double, returns 123456789000 whereas
+// StrToCurr64() ignores the exponent and returns 12345 (i.e. 1.2345 as currency)
+// - result is rounded to 4 decimals, or set to the closest limit if out of range
+function StrToCurr64Exp(P: PUtf8Char): Int64;
 
 /// convert a string into its currency representation
 // - will call StrToCurr64()
@@ -2393,9 +2404,9 @@ type
     // - note that the Head buffer should remain available and untouched during
     // all the process of this instance, since Cookies[] points to this memory
     procedure ParseServer(Head: PUtf8Char);
-    /// retrieve a cookie name/value pair in the internal storage
-    function FindCookie(const CookieName: RawUtf8): PHttpCookie;
-      {$ifdef HASINLINE} inline; {$endif}
+    /// retrieve a unique non-empty cookie name/value pair in the internal storage
+    // - returns nil for a missing, empty or duplicate exact (case-sensitive) name
+    function FindCookie(const CookieName: RawUtf8; Secured: boolean = false): PHttpCookie;
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
     function GetCookie(const CookieName: RawUtf8): RawUtf8;
@@ -2403,9 +2414,9 @@ type
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
     // - consider FindCookie() if you don't really require a transient RawUtf8
-    procedure RetrieveCookie(const CookieName: RawUtf8; var DestValue: RawUtf8);
-      {$ifdef HASINLINE} inline; {$endif}
-    {$ifdef HASINLINE} { Delphi 7 should use GetCookie() or RetrieveCookie() }
+    procedure RetrieveCookie(const CookieName: RawUtf8; var DestValue: RawUtf8;
+      Secured: boolean = false);
+    {$ifdef HASINLINE} inline; { Delphi 7 would use GetCookie/RetrieveCookie }
     /// retrieve an incoming HTTP cookie value
     // - cookie name are case-sensitive
     // - should always previously check "if not ###Parsed then Parse()"
@@ -2413,14 +2424,30 @@ type
       read GetCookie; default;
     {$endif HASINLINE}
     /// direct access to the internal name/value pairs list
+    // - duplicate exact names and empty values are removed by ParseServer()
     // - you may use NameTextBufferPair/ValueTextBufferPair() to have RawUtf8
     property Cookies: TTextBufferPairDynArray
       read fCookies;
   end;
   PHttpCookies = ^THttpCookies;
 
+/// returns TRUE if the buffer contains a non-empty HTTP token
+// - follows RFC 9110 section 5.6.2 token syntax, e.g. HTTP field names
+// - P need not be zero terminated: exactly Len bytes are checked
+function HttpTokenValid(P: PUtf8Char; Len: PtrInt): boolean;
+
+/// returns TRUE if the buffer contains a valid HTTP cookie name
+// - RFC 6265 section 4.1.1 uses the same token syntax as HttpTokenValid()
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean; overload;
+  {$ifdef HASINLINE} inline; {$endif}
+
+/// returns TRUE if the supplied name is a valid HTTP cookie name
+function CookieNameValid(const Name: RawUtf8): boolean; overload;
+  {$ifdef HASINLINE} inline; {$endif}
+
 /// quickly parse a 'Cookie: Name=Value' from within HTTP headers
-// - returns the length of the found Value, or 0 if Name did not match
+// - returns the length of the unique non-empty Value, or 0 with Value=nil
+// if the exact (case-sensitive) Name is missing, empty or duplicated
 // - could be directly applied e.g. to TBinaryCookieGenerator.Validate()
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
   out Value: PUtf8Char): PtrInt; overload;
@@ -4630,9 +4657,13 @@ begin
   ReplaceLastComma(']');
 end;
 
+const
+  STREAM_PROMOTE = [twfDestExpectsRawUtf8, twfDestIsOwnedStream, twfRawByteStringStream];
+
 procedure TTextWriter.WriteToStream(data: pointer; len: PtrUInt);
 var
   written: PtrInt;
+  s: TRawByteStringStream;
 begin
   if Assigned(fOnFlushToStream) then
     fOnFlushToStream(data, len);
@@ -4640,10 +4671,20 @@ begin
     exit;
   if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
   begin
-    inc(fWrittenBytes, len);
-    Append(RawUtf8(fDest), data, len); // fDest may be nil = ''
-  end
-  else if Assigned(fDest) then
+    if (len < _STREAM_MINWRITE) or
+       (length(RawUtf8(fDest)) < _STREAM_THRESHOLD) then
+    begin
+      Append(RawUtf8(fDest), data, len); // fDest may be nil = ''
+      inc(fWrittenBytes, len);
+      exit;
+    end;
+    s := TRawByteStringStream.Create(RawByteString(fDest));
+    s.Seek(0, soEnd);
+    FastAssignNew(RawUtf8(fDest));
+    fDest := s;
+    fFlags := fFlags - [twfDestIsRawUtf8] + STREAM_PROMOTE;
+  end;
+  if Assigned(fDest) then
     if twfDestIsShortString in fFlags then
     begin // here fDest is a PShortString not a TStream
       inc(fWrittenBytes, len);
@@ -4652,7 +4693,7 @@ begin
         fDest := nil; // don't write anything anymore
     end
     else
-    repeat
+    repeat // TStream(fDest).WriteBuffer logic but without EWriteError
       written := TStream(fDest).Write(data^, len);
       if written <= 0 then
         if twfNoWriteToStreamException in fFlags then
@@ -4686,7 +4727,7 @@ end;
 
 procedure TTextWriter.SetStream(aStream: TStream);
 begin
-  if fFlags * [twfDestIsRawUtf8, twfDestIsShortString] <> [] then
+  if fFlags * [twfDestIsRawUtf8, twfDestIsShortString, twfDestExpectsRawUtf8] <> [] then
     exit; // invalid call
   exclude(fFlags, twfRawByteStringStream);
   if fDest <> nil then
@@ -4752,6 +4793,19 @@ begin
   result := fTempBuf;
 end;
 
+function TTextWriter.FlushAsStream: TStream;
+begin
+  FlushFinal;
+  if not (twfDestIsOwnedStream in fFlags) then
+  begin
+    result := nil;
+    exit;
+  end;
+  result := GetStream;
+  if result <> nil then
+    fDest := nil; // caller will own this TStream from now on
+end;
+
 procedure TTextWriter.ForceContent(const text: RawUtf8);
 begin
   CancelAll;
@@ -4766,7 +4820,7 @@ end;
 procedure TTextWriter.SetText(var result: RawUtf8; reformat: TTextWriterJsonFormat);
 var
   Len: PtrInt;
-  temp: TTextWriter;
+  W: TTextWriter; // reformat using same fTempBuf but not the same RawUtf8
 begin
   FlushFinal;
   Len := fWrittenBytes - fInitialStreamPosition;
@@ -4779,7 +4833,16 @@ begin
   if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
     FastAssignUtf8(result, RawByteString(fDest)) // direct assign
   else if twfRawByteStringStream in fFlags then
-    TRawByteStringStream(fDest).GetAsText(fInitialStreamPosition, Len, result)
+  begin
+    if twfDestExpectsRawUtf8 in fFlags then
+      Len := TStream(fDest).Size; // include any initial aAppendTo prefix
+    TRawByteStringStream(fDest).GetAsText(fInitialStreamPosition, Len, result);
+    if twfDestExpectsRawUtf8 in fFlags then
+    begin
+      FreeAndNil(fDest);
+      fFlags := fFlags + [twfDestIsRawUtf8] - STREAM_PROMOTE;
+    end;
+  end
   else if TStream(fDest).InheritsFrom(TCustomMemoryStream) then
     FastSetString(result, PAnsiChar(TCustomMemoryStream(fDest).Memory) +
                             fInitialStreamPosition, Len)
@@ -4790,16 +4853,14 @@ begin
     if not StreamReadAll(TStream(fDest), pointer(result), Len) then
       FastAssignNew(result);
   end;
-  if reformat <> jsonCompact then
-  begin
-    // reformat using the very same temp buffer but not the same RawUtf8
-    temp := DefaultJsonWriter.CreateOwnedStream(fTempBuf, fTempBufSize);
-    try
-      temp.AddJsonReformat(pointer(result), reformat);
-      temp.SetText(result);
-    finally
-      temp.Free;
-    end;
+  if reformat = jsonCompact then
+    exit;
+  W := DefaultJsonWriter.CreateOwnedStream(fTempBuf, fTempBufSize);
+  try
+    W.AddJsonReformat(pointer(result), reformat);
+    W.SetText(result);
+  finally
+    W.Free;
   end;
 end;
 
@@ -4814,15 +4875,13 @@ begin
   result := nil; // if the TStream has no proper memory buffer to return
   if (fInitialStreamPosition = 0) and
      not (twfDestIsShortString in fFlags) then
-    if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
+    if fFlags * [twfDestIsRawUtf8, twfRawByteStringStream] <> [] then
     begin
       FlushFinal;
-      result := fDest;
-    end
-    else if twfRawByteStringStream in fFlags then
-    begin
-      FlushFinal;
-      result := pointer(TRawByteStringStream(fDest).DataString);
+      if twfDestIsRawUtf8 in fFlags then
+        result := fDest
+      else
+        result := pointer(TRawByteStringStream(fDest).DataString);
     end
     else if TStream(fDest).InheritsFrom(TCustomMemoryStream) then
     begin
@@ -4841,7 +4900,13 @@ procedure TTextWriter.CancelAll;
 begin
   if self = nil then
     exit; // avoid GPF
-  if fWrittenBytes <> 0 then
+  if twfDestExpectsRawUtf8 in fFlags then
+  begin
+    FreeAndNil(fDest);
+    fFlags := fFlags + [twfDestIsRawUtf8] - STREAM_PROMOTE;
+    fWrittenBytes := 0;
+  end
+  else if fWrittenBytes <> 0 then
     if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
     begin
       fWrittenBytes := 0;
@@ -7165,6 +7230,107 @@ begin
     result := -result;
 end;
 
+function ExpToCurr64(P, E: PUtf8Char): Int64;
+var
+  D: PUtf8Char;
+  n, c: PtrInt;
+  minus: boolean;
+begin
+  // use the decimal digits: a double may be wrong by 0.0001 above 1E11
+  n := GetInteger(E + 1) + 4; // currency has 4 decimals
+  minus := P^ = '-';
+  D := P;
+  while (D <> E) and
+        (D^ <> '.') do
+  begin
+    if D^ in ['0' .. '9'] then
+      inc(n);
+    inc(D);
+  end;
+  // read n digits, then round to the nearest according to the following one
+  result := 0; // as negative, since -MIN_INT64 > MAX_INT64
+  while (n >= 0) and
+        ((P <> E) or
+         (result <> 0)) do
+  begin
+    c := 0; // after the last digit
+    if P <> E then
+    begin
+      c := ord(P^) - ord('0');
+      inc(P);
+      if PtrUInt(c) > 9 then
+        continue; // ignore sign and decimal point
+    end;
+    if n = 0 then
+    begin
+      if (c >= 5) and
+         (result <> MIN_INT64) then
+        dec(result);
+    end
+    else if result < ord(c > 8) - MAX_INT64_DIV10 then
+    begin
+      result := MIN_INT64; // out of range
+      break;
+    end
+    else
+      result := result * 10 - c;
+    dec(n);
+  end;
+  if not minus then
+    if result = MIN_INT64 then
+      result := MAX_INT64
+    else
+      result := -result;
+end;
+
+function StrToCurr64Exp(P: PUtf8Char): Int64;
+const
+  SCALE: array[0..4] of cardinal = (1, 10, 100, 1000, CURR_RES);
+var
+  S: PUtf8Char;
+  c, n: cardinal;
+begin
+  result := 0;
+  if P = nil then
+    exit;
+  while P^ in [#1 .. ' '] do
+    inc(P);
+  S := P;
+  if P^ in ['-', '+'] then
+    repeat
+      inc(P)
+    until P^ <> ' ';
+  repeat
+    c := byte(P^) - 48;
+    if c > 9 then
+      break;
+    result := result {$ifdef HASSLOWMUL64} shl 3 + result + result {$else} * 10 {$endif};
+    inc(result, c);
+    inc(P);
+  until false;
+  n := 4; // currency has 4 decimals
+  if P^ = '.' then
+    repeat
+      inc(P);
+      c := byte(P^) - 48;
+      if c > 9 then
+        break;
+      if n = 0 then
+        continue; // truncate as StrToCurr64(), but search for the exponent
+      result := result {$ifdef HASSLOWMUL64} shl 3 + result + result {$else} * 10 {$endif};
+      inc(result, c);
+      dec(n);
+    until false;
+  if P^ in ['E', 'e'] then
+  begin
+    result := ExpToCurr64(S, P);
+    exit;
+  end;
+  result := result * SCALE[n];
+  if S^ = '-' then
+    result := -result;
+end;
+
 function StrToCurrency(P: PUtf8Char): currency;
 var
   curr: currency; // safer with a transient local value
@@ -9352,7 +9518,7 @@ n:    if vfNullAsVoid in Flags then
       PtrIntToTempUtf8(vd^.VInteger, Res);
     varLongWord,
     varOleUInt:
-      QWordToTempUtf8(vd^.VInt64, Res);  // seldom called
+      QWordToTempUtf8(cardinal(vd^.VInteger), Res);  // seldom called
     varInt64:
       {$ifdef CPU64}
       PtrIntToTempUtf8(vd^.VInt64, Res);
@@ -10638,7 +10804,7 @@ end;
 
 const
   // last item is fake HTTP status 513 = 'Invalid Request'
-  INDEX_HTTP_INVALID = 47;
+  INDEX_HTTP_INVALID = 48;
   // sorted by actual usage order for WordScanIndex() in matching HTTP_CODE[]
   HTTP_REASON: array[0 .. INDEX_HTTP_INVALID] of RawUtf8 = (
    'OK',                                // HTTP_SUCCESS - should be first
@@ -10676,6 +10842,7 @@ const
    'Unsupported Media Type',            // HTTP_UNSUPPORTEDMEDIATYPE
    'Requested Range Not Satisfiable',   // HTTP_RANGENOTSATISFIABLE
    'I''m a teapot',                     // HTTP_TEAPOT
+   'Misdirected Request',               // HTTP_MISDIRECTED_REQUEST
    'Unprocessable Content',             // HTTP_UNPROCESSABLE_CONTENT
    'Upgrade Required',                  // HTTP_UPGRADE_REQUIRED
    'Too Many Requests',                 // HTTP_TOO_MANY_REQUESTS
@@ -10725,6 +10892,7 @@ const
     HTTP_UNSUPPORTEDMEDIATYPE,
     HTTP_RANGENOTSATISFIABLE,
     HTTP_TEAPOT,
+    HTTP_MISDIRECTED_REQUEST,
     HTTP_UNPROCESSABLE_CONTENT,
     HTTP_UPGRADE_REQUIRED,
     HTTP_TOO_MANY_REQUESTS,
@@ -10835,6 +11003,38 @@ end;
 
 { THttpCookies }
 
+// parse one name=value pair within the current Cookie header only
+function NextHttpCookie(var P: PUtf8Char; var Len: PtrInt;
+  out Cookie: THttpCookie): boolean;
+var
+  v: PUtf8Char;
+  n: PtrInt;
+begin
+  result := false;
+  while (P <> nil) and
+        (Len > 0) do
+  begin
+    n := GetNextItemBufferLen(P, Len, ';', v, {trim=}true);
+    if n = 0 then
+      continue;
+    Cookie.NameLen := GetNextItemBufferLen(v, n, '=', Cookie.NameStart, true);
+    if (v = nil) or
+       (Cookie.NameLen = 0) then
+      continue; // ignore fragments without '=' or without a name
+    // already right-trimmed: keep empty values for duplicate detection
+    while (n <> 0) and
+          (v^ <= ' ') do
+    begin
+      inc(v);
+      dec(n);
+    end;
+    Cookie.ValueStart := v;
+    Cookie.ValueLen := n;
+    result := true;
+    exit;
+  end;
+end;
+
 procedure THttpCookies.Clear;
 begin
   fCookies := nil;
@@ -10842,16 +11042,17 @@ end;
 
 procedure THttpCookies.ParseServer(Head: PUtf8Char);
 var // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cookie
-  count, plen, total: PtrInt;
+  count, plen, total, i, n: PtrInt;
   p: PUtf8Char;
   new: THttpCookie;
+  c, d, first: PTextBufferPair;
 begin
   fCookies := nil; // first Clear any previous cookie
   count := 0;
   total := 0;
+  // parse all 'Cookie: name=value; name2=value2; name3=value3' lines
   while Head <> nil do
   begin
-    // find all 'Cookie: name=value; name2=value2; name3=value3' lines
     p := FindNameValuePointer(Head, 'COOKIE:', plen);
     if p = nil then
       break;
@@ -10860,33 +11061,76 @@ begin
       ESynException.RaiseUtf8('RetrieveCookies got % cookies (>%)',
         [KB(total), KB(COOKIE_MAXSIZE_DOSATTACK)]);
     Head := GotoNextLine(p + plen);
-    // parse each line pairs
-    repeat
-      p := GotoNextNotSpace(p);
-      new.NameLen := GetNextItemTrimedLineBuffer(p, '=', new.NameStart);
-      new.ValueLen := GetNextItemTrimedLineBuffer(p, ';', new.ValueStart);
-      if (new.NameLen = 0) or
-         (new.ValueLen = 0) then
-        continue;
+    while NextHttpCookie(p, plen, new) do
+    begin
       if count >= COOKIE_MAXCOUNT_DOSATTACK then
         ESynException.RaiseU('RetrieveCookies overflow: DOS attempt?');
       if count = length(fCookies) then
         SetLength(fCookies, NextGrow(count));
       fCookies[count] := new;
       inc(count);
-    until (p = nil) or
-          (p^ < ' '); // next 'name2=value2; ...' pair
+    end;
   end;
-  if count <> 0 then
-    DynArrayFakeLength(fCookies, count);
+  if count = 0 then
+    exit;
+  DynArrayFakeLength(fCookies, count); // needed by FindTextBufferPair()
+  // reject every occurrence of a duplicated exact name (#899)
+  // keep the first NameStart/NameLen as a marker until all pairs were checked
+  c := pointer(fCookies);
+  for i := 1 to count - 1 do
+  begin
+    inc(c);
+    first := FindTextBufferPair(c^.NameStart, c^.NameLen, pointer(fCookies));
+    if first = c then
+      continue;
+    first^.ValueLen := -1; // ValueLen=-1 is the rejection marker
+    c^.ValueLen := -1;
+  end;
+  // compact in place: only unique non-empty cookies are exposed
+  c := pointer(fCookies);
+  d := c;
+  n := 0;
+  while count > 0 do
+  begin
+    if c^.ValueLen > 0 then // -1=duplicated 0=empty
+    begin
+      if d <> c then
+        d^ := c^;
+      inc(n);
+      inc(d);
+    end;
+    inc(c);
+    dec(count);
+  end;
+  if n = 0 then
+    fCookies := nil
+  else
+    DynArrayFakeLength(fCookies, n);
 end;
 
-function THttpCookies.FindCookie(const CookieName: RawUtf8): PHttpCookie;
+function THttpCookies.FindCookie(const CookieName: RawUtf8; Secured: boolean): PHttpCookie;
+var
+  l: PtrInt;
+  tmp: TSynTempAdder;
 begin
   result := nil;
-  if @self <> nil then
-    result := pointer(FindTextBufferPair(
-                pointer(CookieName), length(CookieName), pointer(fCookies)));
+  l := length(CookieName);
+  if (@self = nil) or
+     (fCookies = nil) or
+     (l = 0) then
+    exit;
+  if (not Secured) or
+     StartWithExact(CookieName, '__Secure-') or
+     StartWithExact(CookieName, '__Host-') then
+    result := pointer(FindTextBufferPair(pointer(CookieName), l, pointer(fCookies)))
+  else
+  begin
+    tmp.Init;
+    tmp.AddShort('__Secure-');
+    tmp.Add(pointer(CookieName), l);
+    result := pointer(FindTextBufferPair(tmp.Buffer, tmp.Size, pointer(fCookies)));
+    tmp.Store.Done;
+  end;
 end;
 
 function THttpCookies.GetCookie(const CookieName: RawUtf8): RawUtf8;
@@ -10895,42 +11139,76 @@ begin
 end;
 
 procedure THttpCookies.RetrieveCookie(const CookieName: RawUtf8;
-  var DestValue: RawUtf8);
+  var DestValue: RawUtf8; Secured: boolean);
 var
   c: PHttpCookie;
 begin
-  c := FindCookie(CookieName);
+  c := FindCookie(CookieName, Secured);
   if c <> nil then
     FastSetString(DestValue, c^.ValueStart, c^.ValueLen)
   else
     FastAssignNew(DestValue);
 end;
 
+function HttpTokenValid(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := false;
+  if (P = nil) or
+     (Len <= 0) then
+    exit;
+  repeat
+    if not (P^ in ['a'..'z', 'A'..'Z', '0'..'9', '!', '#', '$', '%', '&',
+                   #39, '*', '+', '-', '.', '^', '_', '`', '|', '~']) then
+      exit;
+    inc(P);
+    dec(Len);
+  until Len = 0;
+  result := true;
+end;
+
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := HttpTokenValid(P, Len);
+end;
+
+function CookieNameValid(const Name: RawUtf8): boolean;
+begin
+  result := HttpTokenValid(pointer(Name), length(Name));
+end;
+
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
   out Value: PUtf8Char): PtrInt;
 var
-  p, n: PUtf8Char;
+  p: PUtf8Char;
   plen, l: PtrInt;
+  c: THttpCookie;
 begin // same logic than THttpCookies.ParseServer above
-  if Name <> '' then
-    while Headers <> nil do
-    begin
-      p := FindNameValuePointer(Headers, 'COOKIE:', plen);
-      if p = nil then
-        break;
-      Headers := GotoNextLine(p + plen);
-      repeat
-        p := GotoNextNotSpace(p);
-        l := GetNextItemTrimedLineBuffer(p, '=', n);
-        result := GetNextItemTrimedLineBuffer(p, ';', Value);
-        if (l = length(Name)) and
-           (result <> 0) and
-           mormot.core.base.CompareMem(n, pointer(Name), l) then
-          exit; // found the cookie and return its value
-      until (p = nil) or
-            (p^ < ' ');
-    end;
   result := 0;
+  Value := nil;
+  l := length(Name);
+  if l = 0 then
+    exit;
+  while Headers <> nil do
+  begin
+    p := FindNameValuePointer(Headers, 'COOKIE:', plen);
+    if p = nil then
+      break;
+    Headers := GotoNextLine(p + plen);
+    while NextHttpCookie(p, plen, c) do
+      if (c.NameLen = l) and
+         mormot.core.base.CompareMem(c.NameStart, pointer(Name), l) then
+      begin
+        if (Value <> nil) or
+           (c.ValueLen = 0) then
+        begin
+          Value := nil;
+          result := 0;
+          exit; // ambiguous (i.e. duplicated) or empty cookie
+        end;
+        Value := c.ValueStart;
+        result := c.ValueLen;
+      end;
+  end;
 end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8): RawUtf8;

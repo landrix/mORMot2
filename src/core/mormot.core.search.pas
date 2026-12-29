@@ -2476,9 +2476,7 @@ end;
 
 function TSynNameValue.DeleteByValue(const aValue: RawUtf8; Limit: integer): integer;
 begin
-  result := PDynArray(@DynArray)^.FindAndDeleteAll(aValue, CompByValue, Limit);
-  if result > 0 then
-    DynArray.ForceReHash; // required after direct DynArray.Delete()
+  result := DynArray.FindAndDeleteAll(aValue, CompByValue, Limit);
 end;
 
 function TSynNameValue.Value(const aName: RawUtf8; const aDefaultValue: RawUtf8): RawUtf8;
@@ -3527,13 +3525,10 @@ begin
         (P <= PMax)) do
   begin
     c := Upper[Pattern[P]];
-    if T > TMax then
+    if (T > TMax) and
+       (c <> '*') then
     begin
-      if (c = '*') and
-         (P + 1 > PMax) then
-        State := sVALID
-      else
-        State := sABORT;
+      State := sABORT;
       exit;
     end
     else
@@ -3636,34 +3631,22 @@ procedure TMatch.MatchAfterStar;
 var
   retryT, retryP: PtrInt;
 begin
-  if (TMax = 1) or
-     (P = PMax) then
-  begin
-    State := sVALID;
-    exit;
-  end
-  else if (PMax = 0) or
-          (TMax = 0) then
-  begin
-    State := sABORT;
-    exit;
-  end;
-  while (T <= TMax) and
-        (P < PMax) and
+  while (P <= PMax) and
         (Pattern[P] in ['?', '*']) do
   begin
     if Pattern[P] = '?' then
       inc(T);
     inc(P);
   end;
-  if T >= TMax then
+  if (P > PMax) and
+     (T <= TMax + 1) then
   begin
-    State := sABORT;
+    State := sVALID; // the pattern ends with * and enough chars for any ?
     exit;
   end
-  else if P >= PMax then
+  else if T > TMax then
   begin
-    State := sVALID;
+    State := sABORT;
     exit;
   end;
   repeat
@@ -3812,7 +3795,9 @@ begin
     end
     else if aText > txtend then
       break;
-    if (PtrInt(PtrUInt(txtretry)) > 0) and
+    // Android64 may use tagged pointers with the top bit set (e.g. B400...):
+    // a valid retry address must not be tested as a signed PtrInt
+    if (txtretry <> nil) and
        (txtretry <= txtend + 1) then
     begin
       aText := txtretry;
@@ -4243,7 +4228,7 @@ begin
           Search := SearchEndWith;
       end;
     end
-    else if Pattern[0] in ['*', '?'] then
+    else if Pattern[0] = '*' then
       Search := SearchContainsValid;
   if not Assigned(Search) then
   begin
@@ -5578,7 +5563,8 @@ type
 
 function TExprParserMatchNode.ParseWord: TExprParserResult;
 begin
-  fMatch.Prepare(fWord, (fOwner as TExprParserMatch).fCaseSensitive, {reuse=}true);
+  fMatch.Prepare(fWord,
+    not (fOwner as TExprParserMatch).fCaseSensitive, {reuse=}true);
   result := eprSuccess;
 end;
 
@@ -6955,6 +6941,7 @@ var
 begin
   s := sBegin;
   subdomains := 1;
+  c := #0;
   if P <> nil then
     repeat
       c := P^;
@@ -7036,6 +7023,7 @@ begin
       end;
     until false;
   result := (s = sSubDomain) and
+            (c = #0) and
             (subdomains >= 2);
 end;
 

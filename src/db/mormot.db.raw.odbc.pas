@@ -471,7 +471,7 @@ type
     // either a TDateTime content (for SQL_TYPE_TIMESTAMP)
     function ToDateTime(DataType: SqlSmallint = SQL_TYPE_TIMESTAMP): TDateTime;
     /// convert an ODBC date and time into its textual expanded ISO-8601
-    // - will fill up to 21 characters, including double quotes
+    // - will fill up to 25 characters, including double quotes and milliseconds
     // - depending on the column data type specified, it will return either an
     // ISO-8601 date (for SQL_TYPE_DATE), either a time (for SQL_TYPE_TIME),
     // either a full date + time ISO-8601 content (for SQL_TYPE_TIMESTAMP)
@@ -805,12 +805,6 @@ function OdbcInstalledDriversList(const aIncludeVersion: boolean; var aDrivers: 
 
 implementation
 
-{$ifdef OSWINDOWS}
-uses
-  Windows,
-  Registry; // for OdbcInstalledDriversList
-{$endif OSWINDOWS}
-
 
 { ************ Native ODBC Memory Structures }
 
@@ -858,37 +852,24 @@ end;
 
 function SQL_TIMESTAMP_STRUCT.ToIso8601(Dest: PUtf8Char; DataType: SqlSmallint;
   WithMS: boolean): integer;
+var
+  P: PUtf8Char;
 begin
   Dest^ := '"';
-  inc(Dest);
+  P := Dest + 1;
   if DataType <> SQL_TYPE_TIME then
-  begin
-    DateToIso8601PChar(Dest, true, Year, Month, Day);
-    inc(Dest, 10);
-  end;
+    P := DateToIso8601PChar(P, true, Year, Month, Day);
   if (DataType <> SQL_TYPE_DATE) and
-     (PInt64(@Hour)^ <> 0) and
+     ((DataType = SQL_TYPE_TIME) or // midnight is a regular time value
+      (PInt64(@Hour)^ <> 0)) and
      (Hour < 24) and
      (Minute < 60) and
      (Second < 60) then
-  begin
     // we use 'T' as TJsonWriter.AddDateTime
-    TimeToIso8601PChar(Dest, true, Hour, Minute, Second, Fraction div 1000000,
+    P := TimeToIso8601PChar(P, true, Hour, Minute, Second, Fraction div 1000000,
       'T', WithMS);
-    if WithMS then
-    begin
-      inc(Dest, 13);
-      result := 25;
-    end
-    else
-    begin
-      inc(Dest, 9);
-      result := 21;
-    end;
-  end
-  else
-    result := 12; // only date
-  Dest^ := '"';
+  P^ := '"';
+  result := P - Dest + 1;
 end;
 
 
@@ -906,7 +887,8 @@ const
   ODBC_LIB_BREWX64 = '/usr/local/lib/libodbc.2.dylib';
   ODBC_LIB_MACPORTS = '/opt/local/lib/libodbc.2.dylib';
   {$else}
-  ODBC_LIB = 'libodbc.so.1';
+  ODBC_LIB = 'libodbc.so.2'; // since unixODBC 2.3.1 (2011)
+  ODBC_LIB_OLD = 'libodbc.so.1';
   {$endif OSDARWIN}
   {$endif OSWINDOWS}
 
@@ -996,35 +978,40 @@ end;
 
 function OdbcInstalledDriversList(const aIncludeVersion: boolean;
   var aDrivers: TStrings): boolean;
+const
+  ODBCINST = 'Software\ODBC\ODBCINST.INI';
 var
+  reg: TWinRegistry;
+  names: TRawUtf8DynArray;
   i: PtrInt;
-  s: string;
+  s, driver: string;
 begin
-  with TRegistry.Create do
+  result := false;
+  reg.key := 0;
   try
-    RootKey := HKEY_LOCAL_MACHINE;
-    result := OpenKeyReadOnly('Software\ODBC\ODBCINST.INI\ODBC Drivers') or
-              OpenKeyReadOnly('Software\ODBC\ODBCINST.INI');
-    if result then
+    if not reg.ReadOpen(wrLocalMachine, ODBCINST + '\ODBC Drivers') then
+      if not reg.ReadOpen(wrLocalMachine, ODBCINST) then
+        exit;
+    names := reg.ReadEnumValueNames;
+    if Assigned(aDrivers) then
+      aDrivers.Clear
+    else
+      aDrivers := TStringList.Create;
+    for i := 0 to length(names) - 1 do
     begin
-      if not Assigned(aDrivers) then
-        aDrivers := TStringList.Create;
-      GetValueNames(aDrivers);
+      Utf8ToStringVar(names[i], driver);
       if aIncludeVersion then
-        for i := 0 to aDrivers.Count - 1 do
+        if reg.ReadReOpen(wrLocalMachine, [ODBCINST + '\', names[i]]) then
         begin
-          CloseKey;
-          result := OpenKeyReadOnly('Software\ODBC\ODBCINST.INI\'  +  aDrivers[i]);
-          if result then
-          begin
-            // expand environment variable, e.g. %windir%
-            s := ExpandEnvVars(ReadString('Driver'));
-            aDrivers[i] := aDrivers[i]  +  '='  +  GetFullFileVersion(s);
-          end;
+          s := ExpandEnvVars(reg.ReadFileName('Driver'));
+          if s <> '' then
+            driver := driver + '=' + GetFullFileVersion(s);
         end;
+      aDrivers.Add(driver);
     end;
+    result := true;
   finally
-    Free;
+    reg.Close;
   end;
 end;
 
@@ -1051,8 +1038,14 @@ begin
   inherited Create;
   try
     TryLoadResolve([ODBC_LIB
-      {$ifdef OSDARWIN}, ODBC_LIB_BREWARM, ODBC_LIB_BREWX64, ODBC_LIB_MACPORTS{$endif}],
-      'SQL', @ODBC_ENTRIES, @@AllocEnv, EOdbcException);
+      {$ifdef OSDARWIN}
+      , ODBC_LIB_BREWARM, ODBC_LIB_BREWX64, ODBC_LIB_MACPORTS
+      {$else}
+      {$ifdef OSPOSIX}
+      , ODBC_LIB_OLD
+      {$endif OSPOSIX}
+      {$endif OSDARWIN}
+      ], 'SQL', @ODBC_ENTRIES, @@AllocEnv, EOdbcException);
   except
     on E: Exception do
     begin

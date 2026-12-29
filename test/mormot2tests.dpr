@@ -18,7 +18,9 @@ program mormot2tests;
 uses
   {$I ..\src\mormot.uses.inc} // follow FPC_X64MM or FPC_LIBCMM conditionals
   {$ifdef UNIX}
+  {$ifndef OSFREEBSD} // FPC RTL uses iconv_open but should be __bsd_iconv_open
   cwstring, // needed as fallback if ICU is not available
+  {$endif OSFREEBSD}
   {$endif UNIX}
   classes,
   sysutils,
@@ -82,6 +84,8 @@ uses
   test.orm.sqlite3         in '.\test.orm.sqlite3.pas',
   test.orm.extdb           in '.\test.orm.extdb.pas',
   test.db.duckdb           in '.\test.db.duckdb.pas',
+  test.db.oracle           in '.\test.db.oracle.pas',
+  test.db.postgres         in '.\test.db.postgres.pas',
   test.orm.threads         in '.\test.orm.threads.pas',
   test.orm.network         in '.\test.orm.network.pas',
   test.soa.core            in '.\test.soa.core.pas',
@@ -116,12 +120,18 @@ begin
       {$else}
       'after kinit user or --ldapusr --ldappwd');
       {$endif OSWINDOWS}
-    Param('ldapusr', 'the LDAP #user for --dns, e.g. name@ad.company.com');
-    Param('ldappwd', 'the LDAP #password for --dns');
-    Option('ldaps',  'force LDAPS connection + plain auth instead of Kerberos');
+    Param('ldapusr',      'the LDAP #user for --dns, e.g. name@ad.company.com');
+    Param('ldappwd',      'the LDAP #password for --dns');
+    Option('ldaps',       'force LDAPS connection + plain auth instead of Kerberos');
+    Param('oraclesb',     'an Oracle single-byte database #server for charset tests');
+    Param('oraclemb',     'an Oracle AL32UTF8 database #server for charset tests');
+    Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
+    Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
+    Param('postgres',     'a PostgreSQL #conninfo string or URI for db tests');
     Option('fullthreads', 'force extensive test.core.threads coverage');
-    Param('ntp',     'a NTP/SNTP #server name/IP instead of time.google.com');
-    Option('nontp',  'disable the NTP/SNTP server tests');
+    Option('wsheartbeatwire', 'run real-time WebSocket heartbeat integration tests');
+    Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
+    Option('nontp',       'disable the NTP/SNTP server tests');
     {$ifdef USE_OPENSSL}
     // refine the OpenSSL library path - RegisterOpenSsl is done in Run method
     OpenSslDefaultCrypto := ParamS('lib&crypto',   'the OpenSSL libcrypto #filename');
@@ -186,6 +196,8 @@ begin
     TTestExternalDatabase,
     TTestDuckDB,
     TTestQuack,
+    TTestOracleCharset,
+    TTestPostgres,
     TTestClientServerAccess,
     TTestMultiThreadProcess
   ]);

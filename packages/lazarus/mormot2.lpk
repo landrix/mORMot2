@@ -49,7 +49,7 @@
     <Description Value="mORMot 2 ORM/SOA/MVC framework"/>
     <License Value="MPL, GPL or LGPL"/>
     <Version Major="2" Minor="4"/>
-    <Files Count="135">
+    <Files Count="136">
       <Item1>
         <Filename Value="../../src/app/mormot.app.console.pas"/>
         <UnitName Value="mormot.app.console"/>
@@ -580,17 +580,21 @@
         <UnitName Value="mormot.crypt.zip"/>
       </Item132>
       <Item133>
-        <Filename Value="../../src/lib/mormot.lib.core.pas"/>
-        <UnitName Value="mormot.lib.core"/>
+        <Filename Value="../../src/lib/mormot.lib.bzip2.pas"/>
+        <UnitName Value="mormot.lib.bzip2"/>
       </Item133>
       <Item134>
-        <Filename Value="../../src/lib/mormot.lib.freetype.pas"/>
-        <UnitName Value="mormot.lib.freetype"/>
+        <Filename Value="../../src/lib/mormot.lib.core.pas"/>
+        <UnitName Value="mormot.lib.core"/>
       </Item134>
       <Item135>
+        <Filename Value="../../src/lib/mormot.lib.freetype.pas"/>
+        <UnitName Value="mormot.lib.freetype"/>
+      </Item135>
+      <Item136>
         <Filename Value="../../src/lib/mormot.lib.harfbuzz.pas"/>
         <UnitName Value="mormot.lib.harfbuzz"/>
-      </Item135>
+      </Item136>
     </Files>
     <CompatibilityMode Value="True"/>
     <UsageOptions>

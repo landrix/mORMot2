@@ -102,15 +102,20 @@ uses
   mormot.core.test,
   mormot.lib.z,
   mormot.lib.lizard,
+  mormot.lib.bzip2,
   {$ifdef OSWINDOWS}
   mormot.lib.win7zip,
   {$endif OSWINDOWS}
   mormot.net.sock,
   mormot.db.core,
   mormot.db.nosql.bson,
+  {$ifndef MONGO_OLDPROTOCOL}
+  mormot.db.nosql.mongodb,
+  {$endif MONGO_OLDPROTOCOL}
   {$ifdef TEST_DBRAD}
   fmtbcd,
   mormot.db.rad,
+  mormot.db.rad.ui,
   {$endif TEST_DBRAD}
   mormot.orm.base,
   mormot.orm.core,
@@ -132,6 +137,8 @@ type
   TTestCoreProcess = class(TSynTestCase)
   protected
     procedure Setup; override;
+    procedure TDocVariantDepth;
+    function CompareRow(const V1, V2: variant): PtrInt;
     procedure MustacheTranslate(var English: string);
     procedure MustacheHelper(const Value: variant; out Result: variant);
     procedure XmlWalk(var p: TXmlParser; kind: TXmlToken;
@@ -142,6 +149,7 @@ type
     procedure RunYaml(const Yaml: array of const);
     procedure RunFile(const Yaml: array of const);
     procedure YamlExpectRaise(const Name, Yaml: RawUtf8);
+    procedure TomlExpectError(const Toml, Expected: RawUtf8; Line: integer);
     /// TLanguageFile table load and translation with fallback
     procedure I18nLanguageTable;
     /// TLanguageFiles registry, thread language and Mustache wiring
@@ -190,6 +198,19 @@ type
     /// an OpenAPI-shaped spec in YAML must yield the same TDocVariantData
     // as its JSON counterpart - this is the invariant mopenapi relies on
     procedure YamlOpenapiEquivalence;
+    /// TOML documents compared with their expected JSON
+    procedure TomlGolden;
+    /// TOML values stored with the expected TDocVariant types
+    procedure TomlTypes;
+    /// invalid TOML returns the expected error message and line number
+    procedure TomlErrors;
+    /// TDocVariant or JSON written as TOML, then parsed back
+    procedure TomlWriter;
+    /// TSynJsonFileSettings loaded from and saved as a TOML file
+    procedure TomlSettings;
+    /// run the valid and invalid TOML 1.1 cases of toml-lang/toml-test
+    // - is skipped if its archive is not available and can not be downloaded
+    procedure TomlConformance;
   published
     /// some low-level RTTI access
     // - especially the field type retrieval from published properties
@@ -216,6 +237,8 @@ type
     {$ifdef TEST_DBRAD}
     /// our TBcd wrapper functions
     procedure _TBcd;
+    /// read-only TDataSet over ragged and reordered TDocVariant rows
+    procedure _TDocVariantArrayDataSet;
     {$endif TEST_DBRAD}
     /// low-level TDecimal128 decimal value process (as used in BSON)
     procedure _TDecimal128;
@@ -231,6 +254,10 @@ type
     procedure _XML;
     /// regression tests for the mormot.core.fmt YAML parser
     procedure _YAML;
+    /// regression tests for mormot.core.fmt settings file
+    procedure SettingsFiles;
+    /// regression tests for the mormot.core.fmt TOML parser and writer
+    procedure _TOML;
     /// regression tests for the mormot.core.fmt relational table exporters
     procedure _Tables;
     /// regression tests for the mormot.core.i18n unit
@@ -261,6 +288,8 @@ type
     procedure ZipEncryption(Sender: TObject);
     /// TAlgoCompress classes
     procedure _TAlgoCompress(Sender: TObject);
+    /// mormot.lib.bzip2 decompression and compression
+    procedure Bzip2(Sender: TObject);
   public
     procedure Setup; override;
     procedure CleanUp; override;
@@ -891,6 +920,25 @@ type
     end;
   end;
 
+  TMustacheObject = class(TPersistent)
+  private
+    fName: RawUtf8;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+  end;
+  TMustacheObjectChild = class(TMustacheObject);
+  TMustacheObjectArray = array of TMustacheObject;
+
+  TMustacheObjectGetter = class(TMustacheObject)
+  private
+    function GetComputed: RawUtf8;
+  published
+    property Computed: RawUtf8
+      read GetComputed;
+  end;
+  TMustacheObjectGetterArray = array of TMustacheObjectGetter;
+
 const
   __TMustacheTest = 'desc,template,expected RawUtf8 data,partials variant';
   __TMustacheTests = 'tests TArray<TMustacheTest>';
@@ -916,6 +964,11 @@ const
       '"Alias":"mebr","Connected":true,"Resto":0}]}';
   RES_LOR = '- Gamegie Samsagace (false)<BR>'#13#10'- Touque Peregrin (false)<BR>'#13#10;
 
+function TMustacheObjectGetter.GetComputed: RawUtf8;
+begin
+  result := Name;
+end;
+
 procedure TTestCoreProcess.MustacheRenderer;
 var
   mustacheJson: RawByteString;
@@ -926,6 +979,8 @@ var
   helpers: TSynMustacheHelpers;
   colors: TMustacheColors;
   lor: TMustacheLOR;
+  objects: TMustacheObjectArray;
+  getters: TMustacheObjectGetterArray;
   guid: TGuid;
   spec, i: integer;
 begin
@@ -1103,10 +1158,29 @@ begin
   html := mustache.RenderJson('{tval:5}', nil, TSynMustache.HelpersGetStandardList);
   CheckEqual(html, '1+3=5 - is it 4?');
   mustache := TSynMustache.Parse(
+    '{{get customer,"name","Guest"}}/{{get customer,"address.city","?"}}/' +
+    '{{get customer,"rebate",5}}');
+  html := mustache.RenderJson(
+    '{customer:{name:"Ravi",address:{city:"Pune"},rebate:0}}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Ravi/Pune/0');
+  html := mustache.RenderJson('{customer:{id:27}}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Guest/?/5');
+  mustache := TSynMustache.Parse(
     '{{newguid}}');
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
         (TextToGuid(@html[2], @Guid) <> nil));
+  CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST test');
+  CheckEqual(TSynMustache.Parse('{{Upper Lower name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST');
+  CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}} {{Upper name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST test TEST');
   Rtti.RegisterFromText([
     TypeInfo(TMustacheColors), __TMustacheColors,
     TypeInfo(TMustacheLOR), __TMustacheLOR]);
@@ -1121,6 +1195,9 @@ begin
   Check(LoadJson(colors, JSON_COLORS, TypeInfo(TMustacheColors)));
   html := mustache.RenderData(colors, TypeInfo(TMustacheColors));
   CheckEqual(TrimU(html), RES_COLORS, 'RenderData1');
+  mustache := TSynMustache.Parse('{{#items}}{{name}}[{{missing}}]{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    'red[]green[]blue[]');
   mustache := TSynMustache.Parse(
     '<h1>{{header}}</h1>'#13#10'{{#items}}'#13#10'{{#first}}'#13#10 +
     '<li><strong>{{name}}</strong></li>'#13#10'{{/}}'#13#10 +
@@ -1148,6 +1225,57 @@ begin
   checkEqual(html, RES_LOR, 'RenderJson2Empty');
   html := mustache.RenderData(lor, TypeInfo(TMustacheLOR));
   checkEqual(html, RES_LOR, 'RenderData2Empty');
+
+  // direct record fields, escaping and fallback to the enclosing context
+  colors.items[0].name := '<red>';
+  mustache := TSynMustache.Parse(
+    '{{#items}}{{Name}}/{{{name}}}/{{&name}};{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    '&lt;red&gt;/<red>/<red>;green/green/green;blue/blue/blue;');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors),
+    nil, nil, nil, nil, {EscapeInvert=}true),
+    '<red>/&lt;red&gt;/&lt;red&gt;;green/green/green;blue/blue/blue;');
+  mustache := TSynMustache.Parse(
+    '{{#items}}{{url}}{{header}}{{missing}};{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    '#RedColors;#GreenColors;#BlueColors;');
+
+  // direct class properties, including inherited properties and nil items
+  Rtti.RegisterObjArray(TypeInfo(TMustacheObjectArray), TMustacheObject);
+  Check(rcfHasOffsetGetProperties in Rtti.RegisterClass(TMustacheObject).Flags);
+  SetLength(objects, 3);
+  try
+    objects[0] := TMustacheObject.Create;
+    objects[0].Name := '<red>';
+    objects[2] := TMustacheObjectChild.Create;
+    objects[2].Name := 'blue';
+    mustache := TSynMustache.Parse('{{#.}}{{Name}}/{{{Name}}};{{/.}}');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray)),
+      '&lt;red&gt;/<red>;/;blue/blue;');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray),
+      nil, nil, nil, nil, {EscapeInvert=}true),
+      '<red>/&lt;red&gt;;/;blue/blue;');
+    mustache := TSynMustache.Parse('{{#.}}{{Name}}{{missing}};{{/.}}');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray)),
+      '&lt;red&gt;;;blue;');
+  finally
+    ObjArrayClear(objects);
+  end;
+
+  // a getter makes the RTTI ineligible for direct rendering
+  Rtti.RegisterObjArray(TypeInfo(TMustacheObjectGetterArray), TMustacheObjectGetter);
+  Check(not (rcfHasOffsetGetProperties in
+    Rtti.RegisterClass(TMustacheObjectGetter).Flags));
+  SetLength(getters, 1);
+  try
+    getters[0] := TMustacheObjectGetter.Create;
+    getters[0].Name := 'green';
+    mustache := TSynMustache.Parse('{{#.}}{{Name}};{{/.}}');
+    CheckEqual(mustache.RenderData(getters, TypeInfo(TMustacheObjectGetterArray)),
+      'green;');
+  finally
+    ObjArrayClear(getters);
+  end;
 
   // run official {{mustache}} regression tests suite
   TRttiJson.RegisterFromText(TypeInfo(TMustacheTest), __TMustacheTest,
@@ -1560,6 +1688,35 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{url:"https://example.org/api"}}');
+    // an unquoted value may end a template
+    TestJop(
+      '$$'#10 +
+      'obj = {a:1, b:hello}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:1,b:"hello"}}');
+    TestJop(
+      '$$'#10 +
+      'arr = [one, two]'#10 +
+      '$$'#10 +
+      '[$(arr)]',
+      '["one","two"]');
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'bad = {a:1, b}'#10 +
+      '$$'#10 +
+      '{$(bad)}', jsonCompact), '', 'malformed template');
+    // a missing value must not take the next member as its value
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'bad = {a:1, b:, c:2}'#10 +
+      '$$'#10 +
+      '{$(bad)}', jsonCompact), '', 'missing value in template');
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'key = b'#10 +
+      '$$'#10 +
+      '{a:1,$(key),c:2}', jsonCompact), '', 'missing value after variable');
     TestJop(
       '$$'#10 +
       'url = https://example.org/api#section'#10 +
@@ -1578,6 +1735,40 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{a:123}}');
+    // comments must not affect template boundaries or merge adjacent tokens
+    TestJop(
+      '$$'#10 +
+      'name = hello'#10 +
+      'obj = {a:$(name) # comment with } and "'#10 +
+      'b:2}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:"hello",b:2}}');
+    // nested templates are not substituted into strings, as in ExpandTo()
+    TestJop(
+      '$$'#10 +
+      'inner = {x:"hello"}'#10 +
+      'obj = {text:"a$(inner)b", empty:'''', single:''$(inner)''}'#10 +
+      '$$'#10 +
+      '{direct:$"a$(inner)b",data:{$(obj)}}',
+      '{direct:"ab",data:{text:"ab",empty:"",single:""}}');
+    // within template strings, # and // are no comments, plain values are
+    // JSON-escaped, and $".." is expanded as an ordinary ".." string
+    TestJop(
+      '$$'#10 +
+      'obj = {a:"room #1 // b", b:''c #2''}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:"room #1 // b",b:"c #2"}}');
+    TestJop(
+      '$$'#10 +
+      'path = C:\work\test'#10 +
+      'name = say "hi"'#10 +
+      'obj = {d:''C:\'', a:"$(path)", b:"$(name)", c:$"in $(path)"}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{d:"C:\\",a:"C:\\work\\test",b:"say \"hi\"",' +
+        'c:"in C:\\work\\test"}}');
     TestJop(
       '$$'#10'empty=""'#10'$$'#10 +
       '[ $if empty$ 1 $else$ 2 $endif$ ]',
@@ -2268,6 +2459,13 @@ const
   SIMPLEENUM2TXT: array[TSimpleEnum] of RawUtf8 = (
     'un', 'd\eux');
 
+type
+  TDirectJsonRecord = packed record
+    I: integer;
+    S: SpiUtf8;
+  end;
+  TDirectJsonRecords = array of TDirectJsonRecord;
+
 procedure TTestCoreProcess.EncodeDecodeJSON;
 var
   J, J2, K, U, U2, y: RawUtf8;
@@ -2298,6 +2496,97 @@ var
   DA: TDynArray;
   F: TFV;
   TLNow: TTimeLog;
+
+  procedure TestDirectProperties;
+  var
+    rec: TDirectJsonRecords;
+    rc: TRttiCustom;
+    obj: TMustacheObjectArray;
+    getters: TMustacheObjectGetterArray;
+    json: RawUtf8;
+    i: integer;
+    spi: TRttiCustom;
+    pt: TRttiParserType;
+  begin
+    // validate type registration from name
+    spi := Rtti.RegisterType(TypeInfo(SpiUtf8));
+    Check(rcfSpi in spi.Flags);
+    Check(spi <> PT_RTTI[ptRawUtf8], 'not spi');
+    Check(Rtti.RegisterTypeFromName('SpiUtf8', @pt) = spi, 'spi');
+    Check(pt = ptRawUtf8);
+    Check(Rtti.RegisterTypeFromName('mormot.core.base.spiutf8') = spi);
+    Check(Rtti.RegisterTypeFromName('RawUtf8') = PT_RTTI[ptRawUtf8]);
+    rc := Rtti.RegisterTypeFromName('RawBlob');
+    Check(rc = Rtti.RegisterType(TypeInfo(RawBlob)));
+    Check(rcfIsRawBlob in rc.Cache.Flags);
+    CheckEqual(rc.Cache.CodePage, CP_RAWBYTESTRING);     // = type RawByteString
+    CheckEqual(rc.Info^.AnsiStringCodePage, CP_RAWBLOB); // internal usage
+    rc := Rtti.RegisterTypeFromName('RawByteString');
+    Check(not (rcfIsRawBlob in rc.Cache.Flags));
+    Check(rc.Cache.CodePage = CP_RAWBYTESTRING);
+    Check(Rtti.RegisterTypeFromName('TFileName') = PT_RTTI[ptString], 'TFileName');
+    // validate TDirectJsonRecord serialization
+    Rtti.RegisterFromText(TypeInfo(TDirectJsonRecord), 'I integer S SpiUtf8');
+    rc := Rtti.RegisterFromText(TypeInfo(TDirectJsonRecords), 'I integer S SpiUtf8');
+    Check(rcfHasOffsetGetProperties in rc.Flags);
+    Check(rc.Props.Find('S')^.Value = spi);
+    SetLength(rec, 2);
+    Check(IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
+    rec[0].I := 1;
+    rec[0].S := 'alpha';
+    rec[1].I := 2;
+    rec[1].S := 'beta';
+    Check(not IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json);
+    CheckEqual(json,
+      '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"alpha",2,"beta"]}');
+    // SPI masking must still use the generic path
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json,
+      [woHideSensitivePersonalInformation]);
+    CheckEqual(json,
+      '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"***",2,"***"]}');
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [], json,
+      [woHideSensitivePersonalInformation]);
+    CheckEqual(json, '[{"I":1,"S":"***"},{"I":2,"S":"***"}]');
+    // hidden property names also require the generic path
+    rc.Props.NameChange('S', '');
+    try
+      SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json);
+      CheckEqual(json, '{"fieldCount":1,"rowCount":2,"values":["I",1,2]}');
+    finally
+      rc.Props.NameChanges([], []);
+    end;
+    Rtti.RegisterObjArray(TypeInfo(TMustacheObjectArray), TMustacheObject);
+    SetLength(obj, 2);
+    try
+      for i := 0 to high(obj) do
+        obj[i] := TMustacheObject.Create;
+      Check(IsObjectDefaultOrVoid(obj[0]));
+      obj[0].Name := 'one';
+      obj[1].Name := 'two';
+      Check(not IsObjectDefaultOrVoid(obj[0]));
+      SaveJson(obj, TypeInfo(TMustacheObjectArray), [twoNonExpandedArrays], json);
+      CheckEqual(json, '{"fieldCount":1,"rowCount":2,"values":["Name","one","two"]}');
+    finally
+      ObjArrayClear(obj);
+    end;
+    Rtti.RegisterObjArray(TypeInfo(TMustacheObjectGetterArray), TMustacheObjectGetter);
+    SetLength(getters, 2);
+    try
+      for i := 0 to high(getters) do
+        getters[i] := TMustacheObjectGetter.Create;
+      Check(IsObjectDefaultOrVoid(getters[0]));
+      getters[0].Name := 'one';
+      getters[1].Name := 'two';
+      Check(not IsObjectDefaultOrVoid(getters[0]));
+      SaveJson(getters, TypeInfo(TMustacheObjectGetterArray), [twoNonExpandedArrays],
+        json);
+      CheckEqual(json, '{"fieldCount":2,"rowCount":2,"values":' +
+        '["Name","Computed","one","one","two","two"]}');
+    finally
+      ObjArrayClear(getters);
+    end;
+  end;
 
   procedure JsonConstants;
   var
@@ -2942,6 +3231,9 @@ var
     check(IsValidJson(U, {strict=}true), 'strict1');
     J := RecordSaveJson(agg, TypeInfo(TAggregate));
     CheckEqual(J, U);
+    for i := 1 to length(U) - 1 do
+      Check(not RecordLoadJson(agg2, copy(U, 1, i), TypeInfo(TAggregate)),
+        'truncated');
     Finalize(agg2);
     Check(RecordLoadJsonInPlace(agg2, UniqueRawUtf8(U), TypeInfo(TAggregate)) <> nil);
     J := RecordSaveJson(agg2, TypeInfo(TAggregate));
@@ -3196,6 +3488,10 @@ var
     CheckEqual(GNest.SomeField, 'toto');
     CheckEqual(GNest.NestedObject2.FieldString, 'nested1');
     CheckEqual(GNest.NestedObject2.NestedObject.FieldString, 'nested2');
+    U := ObjectToJson(GNest);
+    Check(ObjectLoadJson(GNest, U));
+    for i := 1 to length(U) - 1 do
+      Check(not ObjectLoadJson(GNest, copy(U, 1, i)), 'truncated');
     GNest.Free;
     G3 := TDtoObject2.Create;
     U := ObjectToIni(G3);
@@ -3260,9 +3556,9 @@ var
          '[Url-Debian]'#13#10 +
          'Methods = get,head'#13#10 +
          'Source = http://ftp.debian.org'#13#10 +
-         'HttpHeadCacheSec = 60'#13#10 +
-         'HttpKeepAlive = 30'#13#10 +
-         'HttpDirectGetKB = 16'#13#10 +
+         'HttpHeadCacheSec = 61'#13#10 +
+         'HttpKeepAlive = 31'#13#10 +
+         'HttpDirectGetKB = 17'#13#10 +
          'MemCache.ForceCsv = csv'#13#10 +
          #13#10 +
          '[Url-Ubuntu]'#13#10 +
@@ -3285,7 +3581,7 @@ var
          '[Server]'#13#10 +
          'Port = 809'#13#10 +
          'ThreadCount = 7'#13#10;
-    for i := 1 to 6 do
+    for i := 1 to 7 do
     begin
       ps := TMySettings.Create;
       try
@@ -3325,6 +3621,7 @@ var
         Check(ps.Server.Log.DestErrorFile = 'error1.log');
         CheckEqual(ps.Server.Log.DefaultRotateFiles, 5);
         CheckEqual(ps.MemCache.MaxSizeKB, 2);
+        CheckEqual(ps.MemCache.TimeoutSec, 300);
         Check(ps.DiskCache.Path = '/home/proxycache');
         CheckEqual(length(ps.Lines), 2);
         CheckEqual(RawUtf8ArrayToCsv(ps.Lines), 'one=1,two=2');
@@ -3332,9 +3629,9 @@ var
         begin
           Check(ps.Url[0].Methods = [urmGet, urmHead]);
           CheckEqual(ps.Url[0].Source, 'http://ftp.debian.org');
-          CheckEqual(ps.Url[0].HttpHeadCacheSec, 60);
-          CheckEqual(ps.Url[0].HttpKeepAlive, 30);
-          CheckEqual(ps.Url[0].HttpDirectGetKB, 16);
+          CheckEqual(ps.Url[0].HttpHeadCacheSec, 61);
+          CheckEqual(ps.Url[0].HttpKeepAlive, 31);
+          CheckEqual(ps.Url[0].HttpDirectGetKB, 17);
           CheckEqual(ps.Url[0].MemCache.ForceCsv, 'csv');
           Check(ps.Url[1].Methods = [urmGet, urmHead, urmPost]);
           CheckEqual(ps.Url[1].Source, 'http://ftp.ubuntu.org');
@@ -3355,6 +3652,8 @@ var
           5:
             j := ObjectToIni(ps, 'Main', [], 0,
               [ifClassValue, ifMultiLineSections]);
+          6:
+            j := ObjectToIni(ps); // [Main] with default [Url#0] [Url#1]
         end;
       finally
         ps.Free;
@@ -3518,6 +3817,55 @@ var
     check(CompareBuf(v, info.Value, info.ValueLen) = 0);
   end;
 
+  procedure TestGetJsonCodePoint(const s: RawUtf8; cp: cardinal);
+  var
+    v: RawUtf8;
+    buf: array[0..7] of AnsiChar;
+  begin
+    FastSetString(v, @buf, Ucs4ToUtf8(cp, @buf));
+    TestGetJsonField(s, v, true, false, ',', 'x');
+  end;
+
+  procedure TestSingleNumber(var Value; const Json: RawUtf8; Info: PRttiInfo);
+  begin
+    Check(LoadJson(Value, Json, Info), 'LoadJson');
+    CheckEqual(SaveJson(Value, Info), Json, 'SaveJson');
+  end;
+
+  procedure SingleNumbers;
+  var
+    i32: integer;
+    i64: Int64;
+    dbl: double;
+    cur: currency;
+    enum: TSimpleEnum;
+    flags: TEnumSet;
+    ints: TIntegerDynArray;
+  begin
+    // a number alone is a valid JSON text, e.g. the body of a HTTP response
+    TestGetJsonField('12', '12', false, false, #0, #0);
+    TestGetJsonField(' -1.2e3', '-1.2e3', false, false, #0, #0);
+    TestGetJsonField('192.168.0.1', '', false, true, #0, #0); // not a number
+    i32 := 0;
+    TestSingleNumber(i32, '42', TypeInfo(integer));
+    i64 := 0;
+    TestSingleNumber(i64, '-9007199254740993', TypeInfo(Int64));
+    dbl := 0;
+    TestSingleNumber(dbl, '19.5', TypeInfo(double));
+    cur := 0;
+    TestSingleNumber(cur, '19.99', TypeInfo(currency));
+    enum := low(enum);
+    TestSingleNumber(enum, '1', TypeInfo(TSimpleEnum));
+    flags := [];
+    TestSingleNumber(flags, '3', TypeInfo(TEnumSet));
+    // those truncated contents are still refused
+    Check(not DynArrayLoadJson(ints, '[1,2,3', TypeInfo(TIntegerDynArray)));
+    CheckEqual(length(ints), 0);
+    Check(not RecordLoadJson(Cache, '{"ID":1', TypeInfo(TEntry)));
+    U := '{"one":1';
+    Check(JsonDecode(UniqueRawUtf8(U), ['one'], @V) = nil);
+  end;
+
   procedure TestJsonArrayAsCsv(const json, expected: RawUtf8);
   var
     tmp: RawUtf8;
@@ -3569,8 +3917,16 @@ var
     end;
   end;
 
+  function Reformatted(const src: RawUtf8): boolean;
+  var
+    dest: RawUtf8;
+  begin
+    result := JsonBufferReformat(pointer(src), dest, jsonCompact);
+  end;
+
 begin
   JsonConstants;
+  TestDirectProperties;
   TestSimpleEnum;
   TestJopProcess;
   TestJsonArrayAsCsv('', '');
@@ -3594,12 +3950,102 @@ begin
   TestGetJsonField('12],', '12', false, false, ']', ',');
   TestGetJsonField('1.2],', '1.2', false, false, ']', ',');
   TestGetJsonField('1.2  ],', '1.2', false, false, ']', ',');
+  SingleNumbers;
   TestGetJsonField('"123"},false', '123', true, false, '}', ',');
   TestGetJsonField('"1\\3"},false', '1\3', true, false, '}', ',');
   TestGetJsonField('"1\r\n"},false', '1'#13#10, true, false, '}', ',');
   TestGetJsonField('"\"3"},false', '"3', true, false, '}', ',');
   TestGetJsonField('"\u00013"},false', #1'3', true, false, '}', ',');
   TestGetJsonField('"\u0020"},false', ' ', true, false, '}', ',');
+  // preserve existing \u0000 substitution
+  TestGetJsonField('"\u0000",x', '?', true, false, ',', 'x');
+  // UTF-8 encoding boundaries
+  TestGetJsonCodePoint('"\u0001",x', $0001);
+  TestGetJsonCodePoint('"\u0041",x', $0041);
+  TestGetJsonCodePoint('"\u007f",x', $007f);
+  TestGetJsonCodePoint('"\u0080",x', $0080);
+  TestGetJsonCodePoint('"\u00e9",x', $00e9);
+  TestGetJsonCodePoint('"\u00E9",x', $00e9);
+  TestGetJsonCodePoint('"\u07ff",x', $07ff);
+  TestGetJsonCodePoint('"\u0800",x', $0800);
+  TestGetJsonCodePoint('"\u20ac",x', $20ac);
+  TestGetJsonCodePoint('"\ud7ff",x', $d7ff);
+  TestGetJsonCodePoint('"\ue000",x', $e000);
+  TestGetJsonCodePoint('"\uffff",x', $ffff);
+  // UTF-16 surrogate pairs
+  TestGetJsonCodePoint('"\ud800\udc00",x', $10000);
+  TestGetJsonCodePoint('"\ud83d\ude00",x', $1f600);
+  TestGetJsonCodePoint('"\uDBFF\uDFFF",x', $10ffff);
+  // preserve existing reversed surrogate pair support
+  TestGetJsonCodePoint('"\ude00\ud83d",x', $1f600);
+  // unpaired UTF-16 surrogates - regression for #861
+  TestGetJsonField('"\ud800x",x', '?x', true, false, ',', 'x');
+  TestGetJsonField('"\udc00x",x', '?x', true, false, ',', 'x');
+  TestGetJsonField('"\ud800",x', '?', true, false, ',', 'x');
+  TestGetJsonField('"\udc00",x', '?', true, false, ',', 'x');
+  TestGetJsonField('"\ud800"}', '?', true, false, '}', #0);
+  TestGetJsonField('"\ud800\n",x', '?'#10, true, false, ',', 'x');
+  TestGetJsonField('"\ud800\"x",x', '?"x', true, false, ',', 'x');
+  // invalid surrogate pairs should be decoded independently
+  TestGetJsonField('"\ud800\u0041",x', '?A', true, false, ',', 'x');
+  TestGetJsonField('"\udc00\u0041",x', '?A', true, false, ',', 'x');
+  TestGetJsonField('"\ud800\ud800x",x', '??x', true, false, ',', 'x');
+  TestGetJsonField('"\udc00\udc00",x', '??', true, false, ',', 'x');
+  TestGetJsonField('"\ud800\u0000",x', '??', true, false, ',', 'x');
+  // resume normal parsing after an escape
+  TestGetJsonField('"a\u0042c\u0044e",x', 'aBcDe', true, false, ',', 'x');
+  // invalid or truncated UTF-16 escape sequences
+  TestGetJsonField('"\u', '', true, true, #0, #0);
+  TestGetJsonField('"\u0', '', true, true, #0, #0);
+  TestGetJsonField('"\u00', '', true, true, #0, #0);
+  TestGetJsonField('"\u000', '', true, true, #0, #0);
+  TestGetJsonField('"\ug000"', '', true, true, #0, #0);
+  TestGetJsonField('"\u0g00"', '', true, true, #0, #0);
+  TestGetJsonField('"\u00g0"', '', true, true, #0, #0);
+  TestGetJsonField('"\u000g"', '', true, true, #0, #0);
+  TestGetJsonField('"\u123"', '', true, true, #0, #0);
+  // truncated or invalid surrogate pair
+  TestGetJsonField('"\ud800', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\u', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\ud', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc0', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\ugc00"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udg00"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udcg0"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc0g"', '', true, true, #0, #0);
+  // decoded JSON structural characters
+  TestGetJsonField('"\u0022",x', '"', true, false, ',', 'x');
+  TestGetJsonField('"\u005c",x', '\', true, false, ',', 'x');
+  TestGetJsonField('"\u002c",x', ',', true, false, ',', 'x');
+  TestGetJsonField('"\u007d",x', '}', true, false, ',', 'x');
+  TestGetJsonField('"\u005d",x', ']', true, false, ',', 'x');
+  TestGetJsonField('"\u003a",x', ':', true, false, ',', 'x');
+  // no recursive unescaping
+  TestGetJsonField('"\u005cu0041",x', '\u0041', true, false, ',', 'x');
+  TestGetJsonField('"\\u0041",x', '\u0041', true, false, ',', 'x');
+  // exactly four hexadecimal digits consumed
+  TestGetJsonField('"\u0041abcdef",x', 'Aabcdef', true, false, ',', 'x');
+  TestGetJsonField('"\u00411234",x', 'A1234', true, false, ',', 'x');
+  // mixed regular and Unicode escapes
+  TestGetJsonField('"a\n\u0042\t\u0043\\d",x', 'a'#10'B'#9'C\d', true, false, ',', 'x');
+  TestGetJsonField('"\u0022\u005c\u000a",x', '"\'#10, true, false, ',', 'x');
+  // mixed-case hexadecimal digits within a single escape
+  TestGetJsonField('"\uAbCd\uaBcD",x',
+    mormot.core.text.HexToBin('eaaf8deaaf8d'), true, false, ',', 'x');
+  // Unicode zero surrounded by regular characters
+  TestGetJsonField('"a\u0000b\u0000c",x', 'a?b?c', true, false, ',', 'x');
+  // jsonNoEscapeUnicode should keep \u0022 and \u005c escaped
+  J := '{"size\u0022":"12\u0022 x","path":"C:\u005ctemp\u005Cnotes"}';
+  U := JsonReformat(J, jsonNoEscapeUnicode);
+  Check(IsValidJson(U, {strict=}true));
+  CheckEqual(U, '{"size\"":"12\" x","path":"C:\\temp\\notes"}');
+  CheckEqual(JsonReformat(U, jsonNoEscapeUnicode), U);
+  CheckEqual(JsonReformat('["\u005cu0041","\\u0041","\u0041\u000a"]',
+    jsonNoEscapeUnicode), '["\\u0041","\\u0041","A\u000a"]');
+  CheckEqual(JsonUnicodeUnEscape('12\u0022 C:\u005c'), '12" C:\', 'raw text');
+  // Validate high-level JSON functions
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto"'))) = '"');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto",'))) = '",');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"to'#0'to",')))^ = #0);
@@ -4055,6 +4501,46 @@ begin
   TestReformat(
     'one:{a:1,b:2}'#10'two:2',
     '{one:{a:1,b:2},two:2}');
+  // an unquoted value may end the input, e.g. with no final line feed
+  TestReformat(
+    'one:{a:1,b:2}'#10'two:two',
+    '{one:{a:1,b:2},two:"two"}');
+  U2 := 'one:1'#10'two';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'no value');
+  U2 := '{a:hello';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open object');
+  U2 := '[hello';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open array');
+  // a name with no value should not take the next member as its value
+  Check(not Reformatted('{a:1,b,c:2}'), 'shifted value');
+  Check(not Reformatted('{"a":1,"b","c":2}'), 'shifted quoted value');
+  Check(not Reformatted('{''a'':1,''b'',''c'':2}'), 'shifted single quoted value');
+  Check(not Reformatted('{a:1,2,c:3}'), 'shifted number name');
+  Check(not Reformatted('{a:1,true,c:3}'), 'shifted constant name');
+  Check(not Reformatted('{a:1,b:,c:2}'), 'shifted value after colon');
+  Check(not Reformatted('{a:1,b=,c:2}'), 'shifted value after equal');
+  Check(not Reformatted('{a:1,"b" /* c */,c:2}'), 'shifted value after comment');
+  Check(not Reformatted('a:1'#10'b'#10'c:2'#10), 'shifted Hjson value');
+  Check(not Reformatted('a:1'#13#10'b'#13#10'c:2'), 'shifted Hjson value');
+  Check(not Reformatted('a:1'#10'"b" # c'#10'c:2'), 'shifted Hjson value #');
+  Check(not Reformatted('a:1'#10'"b" // c'#10'c:2'), 'shifted Hjson value //');
+  Check(not Reformatted('a:1'#10'"b" /* c */'#10'c:2'), 'shifted Hjson value /*');
+  Check(not Reformatted('a:1'#10'b'#10'# c'#10'c:2'), 'shifted Hjson value line');
+  Check(not Reformatted('a:1'#10'b'#10), 'missing last Hjson value');
+  Check(not Reformatted('a:1'#10'b:'#10), 'missing last Hjson value after colon');
+  Check(not Reformatted('a:1'#10'"b" # c'), 'missing last Hjson value before comment');
+  Check(not Reformatted('{a:1,b}'), 'missing last value');
+  Check(not Reformatted('{a:1,b:}'), 'missing last value after colon');
+  Check(not Reformatted('{a:{"b"}}'), 'missing nested value');
+  Check(not Reformatted('[{a}]'), 'missing value within array');
+  Check(not Reformatted('[{a:}]'), 'missing value after colon within array');
+  TestReformat('{"a"'#10':1}', '{"a":1}', jsonCompact);
+  TestReformat('{a'#9'= 1}', '{"a":1}', jsonCompact);
+  TestReformat('a:'#10'  1'#10'b:2', '{"a":1,"b":2}', jsonCompact);
+  Check(Reformatted('{"a" /* c */ :1}'), 'comment before colon');
+  Check(Reformatted('{"a" # c'#10':1}'), 'comment and line feed before colon');
+  Check(Reformatted('{"a" "b"}'), 'missing colon is still tolerated');
+  TestReformat('[hello]', '["hello"]', jsonCompact);
   // content bigger than the TTextWriterStackBuffer (was a stack overflow)
   U2 := RawUtf8OfChar('1', 70000);
   TestReformat('[' + U2 + ']', '[' + U2 + ']', jsonCompact);
@@ -4219,6 +4705,41 @@ begin
     check(IsValidJson('{a:[{ }]}', strict) = not strict);
     check(IsValidJson('{123:123}', strict) = not strict);
     check(IsValidJson('{true:123}', strict) = not strict);
+    // strict object member validation - issue #908
+    check(IsValidJson('{"y":}', strict) = not strict);
+    check(IsValidJson('{"y":,"z":1}', strict) = not strict);
+    check(IsValidJson('[{"a":}]', strict) = not strict);
+    check(IsValidJson('{"y"}', strict) = not strict);
+    check(IsValidJson('{"a" "b"}', strict) = not strict);
+    check(IsValidJson('{"a"  }', strict) = not strict);
+    check(IsValidJson('{"a":  }', strict) = not strict);
+    check(IsValidJson('{"a" : '#9#10#13', "b":1}', strict) = not strict);
+    check(IsValidJson('{"a":{"b" : }}', strict) = not strict);
+    check(IsValidJson('{:1}', strict) = not strict);
+    check(IsValidJson('{"a":1,:2}', strict) = not strict);
+    check(IsValidJson('{"a":1,:{}}', strict) = not strict);
+    check(IsValidJson('{true :1}', strict) = not strict);
+    check(IsValidJson('{false :2}', strict) = not strict);
+    check(IsValidJson('{null :3}', strict) = not strict);
+    check(IsValidJson('{true}', strict) = not strict);
+    check(IsValidJson('{false}', strict) = not strict);
+    check(IsValidJson('{null}', strict) = not strict);
+    check(not IsValidJson('{"a":', strict));
+    check(not IsValidJson('{"a" '#9#10#13, strict));
+    check(IsValidJson('{"a":{},"b":[],"c":null,"d":false,"e":""}', strict));
+    check(IsValidJson('{"":0,"a" '#9#10#13': '#9#10#13' true}', strict));
+    check(IsValidJson('{"a" :[{"b":1}]}', strict));
+    check(IsValidJson('{"a": {"b":2}}', strict));
+    check(IsValidJson('{"a"' + RawUtf8OfChar(' ', 128) + ':' +
+      RawUtf8OfChar(' ', 128) + '1}', strict));
+    check(IsValidJson('{"a"' + RawUtf8OfChar(' ', 128) + '}',
+      strict) = not strict);
+    check(IsValidJson('{"a":' + RawUtf8OfChar(' ', 128) + '}',
+      strict) = not strict);
+    // keep the intentional tolerance of numbers and commas
+    check(IsValidJson('{"a":1,}', strict));
+    check(IsValidJson('{"a":1 2}', strict));
+    check(IsValidJson('[1,]', strict));
     check(not IsValidJson(' { ', strict));
     check(not IsValidJson(' [ ', strict));
     check(not IsValidJson(' } ', strict));
@@ -5620,7 +6141,7 @@ end;
 
 procedure TTestCoreProcess._IDocAny;
 var
-  l, l2, l3: IDocList;
+  l, l2, l3, l4: IDocList;
   i, n, num: integer;
   d, d2, d3: IDocDict;
   darr: IDocDicts;
@@ -5641,6 +6162,8 @@ begin
   l := DocList('[1,2, 3,"4",5,"6", 1.0594631]');
   Check(l <> nil);
   CheckEqual(l.Len, 7);
+  Check(l.Capacity >= l.Len);
+  CheckEqual(l.Capacity, l.Value^.Capacity);
   Check(l[0] = 1);
   CheckSame(l[6], 1.0594631);
   CheckEqual(l.Json, '[1,2,3,"4",5,"6",1.0594631]');
@@ -5683,6 +6206,22 @@ begin
   CheckEqual(l.Copy(1, 2).Json, '[2]');
   CheckEqual(l.Copy(1, 3).Json, '[2,3]');
   Check(l.Copy(1, -2).ToString = '[2,3,"4"]');
+  l3 := DocList('[0,1,2,3,4,5]');
+  CheckEqual(l3.DeleteRange(1, 3), 3);
+  CheckEqual(l3.Json, '[0,4,5]');
+  CheckEqual(l3.DeleteRange(1, MaxInt), 0);
+  CheckEqual(l3.Json, '[0,4,5]');
+  l3 := DocList('[0,1,2,3,4,5]');
+  CheckEqual(l3.DeleteSeveral([1, 3, 5]), 3);
+  CheckEqual(l3.Json, '[0,2,4]');
+  CheckEqual(l3.DeleteSeveral([]), 0);
+  CheckEqual(l3.DeleteSeveral([1, 1]), 0);
+  CheckEqual(l3.Json, '[0,2,4]');
+  l3 := DocList('[1,2,1,"ONE","one",1]');
+  CheckEqual(l3.RemoveAll(1), 3);
+  CheckEqual(l3.Json, '[2,"ONE","one"]');
+  CheckEqual(l3.RemoveAll('one', true), 2);
+  CheckEqual(l3.Json, '[2]');
   {$ifdef HASIMPLICITOPERATOR}
   // validate IDocList enumerators
   for f in DocList('[{"a":0,"b":20},{"a":2,"b":22}]').D[0] do
@@ -5698,6 +6237,20 @@ begin
     end
     else
       Check(false, 'f.ab');
+  d := DocDict('{a:1,b:2}');
+  Check(d.Capacity >= d.Len);
+  n := 0;
+  for f in d.Items do
+  begin
+    if f.Key.Equals('a') then
+      CheckEqual(f.Value, 1)
+    else if f.Key.Equals('b') then
+      CheckEqual(f.Value, 2)
+    else
+      Check(false, 'd.items');
+    inc(n);
+  end;
+  CheckEqual(n, 2);
   n := 0;
   for v in l do
   begin
@@ -6072,6 +6625,17 @@ begin
   d.Sort; // sort by key names
   CheckEqual(d.Json, '{"one":1,"three":[5,6,7,"huit"],"two":2}');
   CheckEqual(d.I['two'], 2); // faster O(log(n)) lookup after Sort
+  d.Update(DocDict(['four', 4]));
+  Check(d.Exists('four'), 'update dict');
+  d.Sort;
+  d.Update(['five', 5]);
+  Check(d.Exists('five'), 'update array');
+  d.Sort;
+  d.Merge(DocDict(['six', 6]));
+  Check(d.Exists('six'), 'merge');
+  d.Sort;
+  d.Json := '{"z":1,"a":2}';
+  Check(d.Exists('a'), 'json');
   CheckEqual(l2.Json, '[{"a":0,"b":20},{},{"a":2,"b":22}]', 'd copy');
   l3 := l2.Reduce(['a', 'b']);
   CheckEqual(l3.Json, '[{"a":0,"b":20},{"a":2,"b":22}]');
@@ -6096,6 +6660,11 @@ begin
   l3.Extend(['tobeignored']);
   CheckEqual(l3.Json, '[{"b":20},{"b":22},"tobeignored"]');
   CheckEqual(l2.Json, '[{"a":0,"b":20},{"a":2,"b":22},{"b":20},{"b":22}]');
+  l4 := DocList;
+  l4.Extend(l3); // should not share its values, even if void
+  l4.Reverse;
+  CheckEqual(l4.Json, '["tobeignored",{"b":22},{"b":20}]');
+  CheckEqual(l3.Json, '[{"b":20},{"b":22},"tobeignored"]');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['b']).Json, '{"b":1}');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['c', 'b']).Json, '{"c":4,"b":1}');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['d', 'a']).Json, '{"a":3}');
@@ -6181,6 +6750,16 @@ begin
   d.Update(d2, {onlymissing=}true);
   CheckEqual(d.Json, '{"name":"Mustermann","address":{"city":"Musterstadt",' +
     '"street":"Lindenallee"},"surname":"Max"}');
+  d := d3.Copy;
+  d.Value^.AddOrUpdateFrom(d2.AsVariant, {onlymissing=}true);
+  CheckEqual(d.Json, '{"name":"Mustermann","address":{"city":"Musterstadt",' +
+    '"street":"Lindenallee"},"surname":"Max"}');
+  d := DocDict;
+  d.Update(d2); // should not share its values, even if void
+  d.U['surname'] := 'Tom';
+  d.Sort;
+  CheckEqual(d.Json, '{"address":{"postal_code":"12345"},"surname":"Tom"}');
+  CheckEqual(d2.Json, '{"surname":"Max","address":{"postal_code":"12345"}}');
   one := _Json('{postal_code:"12345"}');
   d := d3.Copy;
   d.Update('address', one);
@@ -6437,6 +7016,144 @@ begin
     CheckEqual(u, u2, 'with spaces');
   end;
 end;
+
+procedure TTestCoreProcess._TDocVariantArrayDataSet;
+var
+  rows: TVariantDynArray;
+  ds: TDocVariantArrayDataSet;
+  id: Int64;
+
+  procedure CheckInvalidCount(count: integer);
+  var
+    bad: TDocVariantArrayDataSet;
+    rejected: boolean;
+  begin
+    bad := nil;
+    rejected := false;
+    try
+      try
+        bad := TDocVariantArrayDataSet.Create(nil, rows, count, ['id'],
+          [mormot.db.core.ftInt64]);
+      except
+        on E: EVirtualDataSet do
+          rejected := true;
+      end;
+      Check(rejected, 'invalid logical row count');
+    finally
+      bad.Free;
+    end;
+  end;
+
+begin
+  SetLength(rows, 7);
+  rows[0] := _JsonFast('{"id":9007199254740993,"name":"a","n":10,"late":null,"d":1}');
+  rows[1] := _JsonFast('{"id":2}'); // missing trailing properties
+  rows[2] := _JsonFast('{"late":123,"n":30,"name":"c","id":3,"d":3}');
+  rows[3] := _JsonFast('{}');
+  rows[4] := _JsonFast('{"id":null,"n":null,"late":456}');
+  rows[5] := _JsonFast('{"name":"f","n":6.5,"id":6}'); // late currency
+  rows[6] := _JsonFastFloat('{"d":7.1256789,"id":7}'); // late double
+  ds := VariantsToDataSet(nil, rows);
+  try
+    CheckEqual(ds.RecordCount, 7);
+    CheckEqual(ds.Fields.Count, 5);
+    ds.First;
+    CheckEqual(VarType(ds.Fields[0].Value), varInt64, 'null does not widen');
+    if Check(VariantToInt64(ds.Fields[0].Value, id)) then
+      CheckEqual(id, Int64(9007199254740993), 'no integer precision loss');
+    CheckEqual(VarType(ds.Fields[2].Value), varDouble, 'late currency');
+    CheckEqual(VarType(ds.Fields[4].Value), varDouble, 'late double');
+    Check(ds.Fields[3].IsNull);
+    ds.Next;
+    CheckEqual(ds.Fields[0].AsInteger, 2);
+    Check(ds.Fields[1].IsNull);
+    Check(ds.Fields[2].IsNull);
+    Check(ds.Fields[3].IsNull);
+    Check(ds.Fields[4].IsNull);
+    ds.Next;
+    Check(ds.Fields[1].AsString = 'c');
+    CheckEqual(ds.Fields[2].AsInteger, 30);
+    CheckEqual(VarType(ds.Fields[3].Value), varInt64);
+    CheckEqual(ds.Fields[3].AsInteger, 123, 'first null, then integer');
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    Check(ds.Fields[1].IsNull);
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    Check(ds.Fields[2].IsNull);
+    CheckEqual(ds.Fields[3].AsInteger, 456);
+    ds.Next;
+    CheckSame(ds.Fields[2].AsFloat, 6.5);
+    ds.Next;
+    CheckSame(ds.Fields[4].AsFloat, 7.1256789);
+    Check(ds.Locate('id', 6, []));
+    CheckEqual(ds.Fields[0].AsInteger, 6);
+    Check(ds.Locate('id;name', VarArrayOf([3, 'c']), []));
+    CheckEqual(ds.RecNo, 3);
+    Check(not ds.Locate('id;name', VarArrayOf([3, 'f']), []));
+    CheckEqual(ds.RecNo, 3);
+  finally
+    ds.Free;
+  end;
+  // the backing array may have more elements than the logical row count
+  ds := VariantsToDataSet(nil, rows, 5, [], []);
+  try
+    CheckEqual(ds.RecordCount, 5);
+    ds.First;
+    CheckEqual(VarType(ds.Fields[2].Value), varInt64);
+    CheckEqual(VarType(ds.Fields[4].Value), varInt64);
+  finally
+    ds.Free;
+  end;
+  // explicit column names/order/types must bypass inference
+  ds := VariantsToDataSet(nil, rows, length(rows), ['n', 'late'],
+    [mormot.db.core.ftInt64, mormot.db.core.ftInt64]);
+  try
+    ds.First;
+    CheckEqual(VarType(ds.Fields[0].Value), varInt64);
+    CheckEqual(ds.Fields[0].AsInteger, 10);
+    Check(ds.Fields[1].IsNull);
+    ds.Next;
+    ds.Next;
+    CheckEqual(ds.Fields[1].AsInteger, 123);
+  finally
+    ds.Free;
+  end;
+  // the positional hint and name fallback must agree on case sensitivity
+  rows[0] := _Json('{"Id":1,"name":"a"}', JSON_FAST + [dvoNameCaseSensitive]);
+  rows[1] := _Json('{"id":2,"name":"b"}', JSON_FAST + [dvoNameCaseSensitive]);
+  rows[2] := _Json('{"name":"c","Id":3}', JSON_FAST + [dvoNameCaseSensitive]);
+  rows[3] := 17; // non-object row
+  ds := VariantsToDataSet(nil, rows, 4, [], []);
+  try
+    ds.First;
+    CheckEqual(ds.Fields[0].AsInteger, 1);
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    ds.Next;
+    CheckEqual(ds.Fields[0].AsInteger, 3);
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    Check(ds.Locate('Id', 3, []));
+    CheckEqual(ds.Fields[0].AsInteger, 3);
+  finally
+    ds.Free;
+  end;
+  rows[0] := 17; // allocated but no logical row
+  ds := TDocVariantArrayDataSet.Create(nil, rows, 0, [], []);
+  try
+    CheckEqual(ds.RecordCount, 0);
+  finally
+    ds.Free;
+  end;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    CheckInvalidCount(-1);
+    CheckInvalidCount(length(rows) + 1);
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+  end;
+end;
 {$endif TEST_DBRAD}
 
 procedure TTestCoreProcess._TDecimal128;
@@ -6645,6 +7362,23 @@ var
   st: string;
   timer: TPrecisionTimer;
   dec: TDecimal128;
+  {$ifndef MONGO_OLDPROTOCOL}
+  cursor: TMongoReplyCursor;
+
+  procedure ReadMongoBatch(const body: RawUtf8);
+  var
+    reply: TMongoReply;
+  begin
+    // OP_MSG consists of the wire header, flags, section kind and BSON body.
+    SetLength(reply, SizeOf(TMongoWireHeader) + 5);
+    FillCharFast(pointer(reply)^, length(reply), 0);
+    reply := reply + Bson(body);
+    PMongoWireHeader(reply)^.MessageLength := length(reply);
+    PMongoWireHeader(reply)^.OpCode := 2013;
+    cursor.Init(nil, reply, 0);
+    cursor.ExtractBatch;
+  end;
+  {$endif MONGO_OLDPROTOCOL}
 
   procedure CheckElemIsBsonArray;
   var
@@ -6686,6 +7420,13 @@ begin
   CheckEqual(ord(bbtEncryptedBsonValue), $06);
   CheckEqual(ord(bbtCompressedBsonColumn), $07);
   CheckEqual(ord(bbtUser), $80);
+  {$ifndef MONGO_OLDPROTOCOL}
+  ReadMongoBatch('{cursor:{id:5200000123,firstBatch:[{qty:2}]},ok:1}');
+  CheckEqual(cursor.DocumentCount, 1);
+  CheckEqual(cursor.CursorID, Int64(5200000123), 'getMore required');
+  ReadMongoBatch('{cursor:{id:0,nextBatch:[{qty:3}]},ok:1}');
+  CheckEqual(cursor.CursorID, 0, 'last batch');
+  {$endif MONGO_OLDPROTOCOL}
   CheckEqual(SizeOf(TBsonObjectID), 12);
   CheckEqual(SizeOf(TBsonVariantData), SizeOf(variant));
   Check(@PBsonVariantData(nil)^.VBlob = @PVarData(nil)^.VAny);
@@ -6765,7 +7506,7 @@ begin
   // see http://bsonspec.org/#/specification
   o := _Json('{"hello": "world"}');
   bsonDat := Bson(TDocVariantData(o));
-  Check(bsonDat = #$16#0#0#0#2'hello'#0#6#0#0#0'world'#0#0);
+  Check(bsonDat = mormot.core.text.HexToBin('160000000268656C6C6F0006000000776F726C640000'));
   b := pointer(bsonDat);
   Check(BsonParseLength(b, $16) = length(bsonDat));
   Check(elem.FromNext(b));
@@ -7115,7 +7856,452 @@ begin
   CheckEqual(u, '{"$numberDecimal":"123.5600"}');
 end;
 
+procedure TTestCoreProcess.TDocVariantDepth;
+const
+  MAX_DEPTH = 501;
+  NO_GUESS = JSON_FAST + [dvoJsonParseDoNotGuessCount];
+  EMBEDDED = NO_GUESS + [dvoJsonObjectParseWithinString];
+var
+  a, o, m, e, prefix, deep: RawUtf8;
+  depth, i, mode: integer;
+  opt: TDocVariantOptions;
+  v: variant;
+
+  procedure CheckTree(Value: PVariant; Levels, RootIndex: integer;
+    EmptyLeaf: boolean);
+  var
+    d: PDocVariantData;
+    i: integer;
+  begin
+    // inspect the parsed tree without invoking the recursive JSON serializer
+    for i := 1 to Levels do
+    begin
+      d := pointer(Value);
+      if CheckFailed(d^.VarType = DocVariantVType, 'nested document') then
+        exit;
+      if EmptyLeaf and (i = Levels) then
+      begin
+        CheckEqual(d^.Count, 0, 'empty leaf');
+        exit;
+      end;
+      if CheckFailed(d^.Count > RootIndex, 'nested value') then
+        exit;
+      if i <> 1 then
+        CheckEqual(d^.Count, 1);
+      Value := pointer(d^.Values);
+      inc(Value, RootIndex);
+      RootIndex := 0;
+    end;
+    Check(Value^ = 1, 'scalar leaf');
+  end;
+
+  procedure CheckDepth(const Json: RawUtf8; Levels: integer;
+    Options: TDocVariantOptions; RootCapacity: integer = 0;
+    RootIndex: integer = 0; EmptyLeaf: boolean = false);
+  var
+    doc: TDocVariantData;
+    tmp: TSynTempBuffer;
+    info: TGetJsonField;
+    value: variant;
+    ok, parsed: boolean;
+    context: string;
+  begin
+    context := Format('depth=%d cap=%d index=%d no-guess=%d embedded=%d',
+      [Levels, RootCapacity, RootIndex, ord(dvoJsonParseDoNotGuessCount in Options),
+       ord(dvoJsonObjectParseWithinString in Options)]);
+    ok := Levels <= MAX_DEPTH;
+    if RootCapacity = 0 then
+      parsed := doc.InitJson(Json, Options)
+    else
+    begin
+      tmp.Init(Json);
+      try
+        parsed := doc.InitJsonInPlace(tmp.buf, Options, nil, RootCapacity) <> nil;
+      finally
+        tmp.Done;
+      end;
+    end;
+    try
+      Check(parsed = ok, 'InitJson / InitJsonInPlace: ' + context);
+      if parsed and ok then
+      begin
+        CheckTree(pointer(@doc), Levels, RootIndex, EmptyLeaf);
+        if RootIndex <> 0 then // large first property aborted the root guess
+          Check(dvoJsonParseDoNotGuessCount in doc.Options, 'prefetch aborted');
+      end
+      else if not parsed then
+      begin
+        CheckEqual(doc.Count, 0, 'failed parse count');
+        CheckEqual(doc.Capacity, 0, 'failed parse capacity');
+        Check(doc.Names = nil, 'failed parse names');
+      end;
+    finally
+      doc.Clear;
+    end;
+    // other public entry point: verify the caller's cursor and delimiter, too
+    tmp.Init(Json + ',42');
+    try
+      info.Json := tmp.buf;
+      info.EndOfObject := '}'; // stale object delimiter must not hide an error
+      JsonToAnyVariant(value, info, @Options);
+      Check((info.Json <> nil) = ok, 'JsonToAnyVariant: ' + context);
+      if info.Json <> nil then
+      begin
+        Check(info.EndOfObject = ',', 'outer delimiter');
+        Check(info.Json^ = '4', 'outer cursor');
+        if ok then
+          CheckTree(@value, Levels, RootIndex, EmptyLeaf);
+      end
+      else
+      begin
+        Check(info.EndOfObject = ' ', 'failed parse delimiter');
+        Check(TVarData(value).VType = varEmpty, 'failed parse variant');
+      end;
+    finally
+      VarClear(value);
+      tmp.Done;
+    end;
+  end;
+
+begin
+  Join(['{"a":"', RawUtf8OfChar('x', 70000), '","b":'], prefix);
+  for depth := MAX_DEPTH - 1 to MAX_DEPTH + 1 do
+  begin
+    Join([RawUtf8OfChar('[', depth), '1',  RawUtf8OfChar(']', depth)], a);
+    Join([RawUtf8OfChar('[', depth), RawUtf8OfChar(']', depth)], e);
+    o := '1';
+    m := '1';
+    for i := 1 to depth do
+    begin
+      o := Join(['{"a":', o, '}']);
+      if odd(i) then
+        m := Join(['[', m, ']'])
+      else
+        m := Join(['{"a":', m, '}']);
+    end;
+    for mode := 0 to 1 do
+    begin
+      opt := JSON_FAST;
+      if mode <> 0 then
+        include(opt, dvoJsonParseDoNotGuessCount);
+      CheckDepth(a, depth, opt);
+      CheckDepth(o, depth, opt);
+      CheckDepth(m, depth, opt);
+      CheckDepth(e, depth, opt, 0, 0, true);
+    end;
+    // an explicit root capacity skips the first capacity guess
+    CheckDepth(a, depth, JSON_FAST, 1);
+    CheckDepth(o, depth, JSON_FAST, 1);
+    // issue #841: the 64KB prefetch abort must not disable the depth limit
+    deep := RawUtf8OfChar('[', depth - 1) + '1' + RawUtf8OfChar(']', depth - 1);
+    CheckDepth(prefix + deep + '}', depth, JSON_FAST, 0, 1);
+    // a JSON document decoded from a string shares the outer depth budget
+    CheckDepth('{"a":"' + deep + '"}', depth, EMBEDDED);
+    CheckDepth('["' + deep + '"]', depth, EMBEDDED);
+    // top-level quoted JSON starts its own budget
+    opt := EMBEDDED;
+    Check(VariantLoadJson(v, '"' + a + '"', @opt) = (depth <= MAX_DEPTH),
+      'quoted root depth');
+    if depth <= MAX_DEPTH then
+      CheckTree(@v, depth, 0, false)
+    else
+      Check(TVarData(v).VType = varEmpty);
+    VarClear(v);
+  end;
+  // the exact reported reproducer (including the outer object = 601 levels)
+  CheckDepth(prefix + RawUtf8OfChar('[', 600) + RawUtf8OfChar(']', 600) + '}',
+    601, JSON_FAST, 0, 1, true);
+  // depth counts open containers, not the total number of containers visited
+  deep := RawUtf8OfChar('[', 500) + '1' + RawUtf8OfChar(']', 500);
+  CheckDepth('[' + deep + ',' + deep + ']', MAX_DEPTH, NO_GUESS);
+  // restore the enclosing cursor after parsing a deeply nested quoted document
+  CheckDepth('{"a":"' + deep + '","b":2}', MAX_DEPTH, EMBEDDED);
+end;
+
+type
+  TDocFlag = (dfFirstFlag, dfSecondFlag, dfThirdFlag);
+  TDocFlags = set of TDocFlag;
+  TDocWideFlag = (
+    df00, df01, df02, df03, df04, df05, df06, df07,
+    df08, df09, df10, df11, df12, df13, df14, df15,
+    df16, df17, df18, df19, df20, df21, df22, df23,
+    df24, df25, df26, df27, df28, df29, df30, df31,
+    df32, df33, df34, df35, df36, df37, df38, df39,
+    df40, df41, df42, df43, df44, df45, df46, df47,
+    df48, df49, df50, df51, df52, df53, df54, df55,
+    df56, df57, df58, df59, df60, df61, df62, df63);
+  TDocWideFlags = set of TDocWideFlag;
+
+function TTestCoreProcess.CompareRow(const V1, V2: variant): PtrInt;
+begin
+  result := VariantCompare(V1, V2);
+end;
+
 procedure TTestCoreProcess._TDocVariant;
+
+  procedure CheckBulkDelete;
+  var
+    doc, copydoc: TDocVariantData;
+    ndx: array[0..2] of integer;
+    i: PtrInt;
+    json: RawUtf8;
+  begin
+    try
+      Check(doc.InitJson('["head",null,{"a":"b"},[1,2],"tail",null]', JSON_FAST));
+      doc.Capacity := 32;
+      copydoc := doc;
+      json := doc.ToJson;
+      ndx[0] := 1;
+      ndx[1] := 1;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0); // duplicate
+      ndx[0] := 3;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0); // unsorted
+      ndx[0] := -1;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0);
+      ndx[0] := 1;
+      ndx[1] := doc.Count;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0);
+      CheckEqual(doc.DeleteSeveral(nil, 0), 0);
+      CheckEqual(doc.DeleteRange(1, MaxInt), 0);
+      CheckEqual(doc.ToJson, json);
+      ndx[0] := 0;
+      ndx[1] := 2;
+      ndx[2] := 5;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 3), 3);
+      CheckEqual(doc.ToJson, '[null,[1,2],"tail"]');
+      CheckEqual(doc.Capacity, 32);
+      CheckEqual(copydoc.ToJson, json);
+      for i := doc.Count to doc.Capacity - 1 do
+        Check(VarIsEmpty(doc.Values[i]));
+      CheckEqual(doc.DeleteRange(1, 2), 2); // tail range
+      CheckEqual(doc.ToJson, '[null]');
+      CheckEqual(doc.DeleteRange(0, 1), 1);
+      CheckEqual(doc.ToJson, '[]');
+      CheckEqual(doc.Capacity, 0);
+      doc.AddItem(42);
+      CheckEqual(doc.ToJson, '[42]');
+      doc.Clear;
+      Check(doc.InitJson('[0,1,2,3,4]', JSON_FAST));
+      ndx[0] := 1;
+      ndx[1] := 2;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 2);
+      CheckEqual(doc.ToJson, '[0,3,4]');
+      copydoc.Clear;
+      copydoc := doc;
+      CheckEqual(doc.DeleteRange(0, 3), 3);
+      CheckEqual(doc.Capacity, 0);
+      CheckEqual(copydoc.ToJson, '[0,3,4]');
+      doc.Clear;
+      copydoc.Clear;
+      Check(doc.InitJson('{"dropA":"x","keep":{"x":1},"DROPb":[2],"tail":3}',
+        JSON_FAST));
+      doc.Capacity := 32;
+      copydoc := doc;
+      json := doc.ToJson;
+      CheckEqual(doc.DeleteByStartName('missing', 0), 0);
+      CheckEqual(doc.DeleteByStartName('drop', 0), 2);
+      CheckEqual(doc.ToJson, '{"keep":{"x":1},"tail":3}');
+      CheckEqual(doc.Capacity, 32);
+      CheckEqual(copydoc.ToJson, json);
+      for i := doc.Count to doc.Capacity - 1 do
+      begin
+        CheckEqual(doc.Names[i], '');
+        Check(VarIsEmpty(doc.Values[i]));
+      end;
+      CheckEqual(doc.DeleteRange(0, 2), 2);
+      CheckEqual(doc.ToJson, '{}');
+      CheckEqual(doc.Capacity, 0);
+      doc.AddValue('new', 42);
+      CheckEqual(doc.ToJson, '{"new":42}');
+      doc.Clear;
+      Check(doc.InitJson('[1,2,1,3,1]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(1), 3);
+      CheckEqual(doc.ToJson, '[2,3]');
+      CheckEqual(doc.DeleteByValue(1), 0);
+      doc.Clear;
+      Check(doc.InitJson('["a","B","A","b"]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue('a', false), 1);
+      CheckEqual(doc.ToJson, '["B","A","b"]');
+      CheckEqual(doc.DeleteByValue('b', true), 2);
+      CheckEqual(doc.ToJson, '["A"]');
+      doc.Clear;
+      Check(doc.InitJson('[null,1,null,2,null]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 3);
+      CheckEqual(doc.ToJson, '[1,2]');
+      CheckEqual(doc.DeleteByValue(Null), 0);
+      doc.Clear;
+      Check(doc.InitJson('{"a":null,"b":1,"c":null}', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 2);
+      CheckEqual(doc.ToJson, '{"b":1}');
+      doc.Clear;
+      Check(doc.InitJson('[null,null]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 2);
+      CheckEqual(doc.Capacity, 0);
+    finally
+      doc.Clear;
+      copydoc.Clear;
+    end;
+  end;
+
+  procedure CheckSharedNames;
+  var
+    doc: TDocVariantData;
+    v1, v2: variant;
+    i: PtrInt;
+
+    procedure CheckCopy(const Expected: RawUtf8);
+    begin
+      CheckEqual(_Safe(v2)^.ToJson, Expected);
+      CheckEqual(_Safe(v1)^.ToJson, '{"p.c":3,"p.a":1,"p.b":2}', 'source');
+      v2 := v1;
+    end;
+
+    procedure CheckInPlace(const Expected: RawUtf8);
+    begin
+      CheckEqual(_Safe(v1)^.ToJson, Expected);
+      CheckEqual(_Safe(v2)^.ToJson, Expected);
+      Check(pointer(_Safe(v1)^.Names) = pointer(_Safe(v2)^.Names), 'names');
+      Check(pointer(_Safe(v1)^.Values) = pointer(_Safe(v2)^.Values), 'values');
+    end;
+
+  begin
+    // a copy by value shares Names[] with its source, but not Values[]
+    v1 := _Json('{"p.c":3,"p.a":1,"p.b":2}');
+    v2 := v1;
+    _Safe(v2)^.SortByName;
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.SortByValue(nil, {reversed=}true);
+    CheckCopy('{"p.c":3,"p.b":2,"p.a":1}');
+    _Safe(v2)^.SortByRow(CompareRow);
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.Reverse;
+    CheckCopy('{"p.b":2,"p.a":1,"p.c":3}');
+    CheckEqual(_Safe(v2)^.Rename(TRawUtf8DynArrayFrom(['p.a']),
+      TRawUtf8DynArrayFrom(['p.d'])), 1);
+    CheckCopy('{"p.c":3,"p.d":1,"p.b":2}');
+    Check(_Safe(v2)^.FlattenAsNestedObject('p'));
+    CheckCopy('{"p":{"c":3,"a":1,"b":2}}');
+    // Values[] may also be shared, but not with the source
+    doc.InitArrayFromObjectValues(v2);
+    _Safe(v2)^.SortByName;
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    doc.Clear;
+    // copies by reference share both, so are modified in-place
+    v1 := _JsonFast('{"p.c":3,"p.a":1,"p.b":2}');
+    v2 := v1;
+    _Safe(v2)^.SortByName;
+    CheckInPlace('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.SortByValue(nil, {reversed=}true);
+    CheckInPlace('{"p.c":3,"p.b":2,"p.a":1}');
+    _Safe(v2)^.Reverse;
+    CheckInPlace('{"p.a":1,"p.b":2,"p.c":3}');
+    CheckEqual(_Safe(v2)^.Rename(TRawUtf8DynArrayFrom(['p.a']),
+      TRawUtf8DynArrayFrom(['p.d'])), 1);
+    CheckInPlace('{"p.d":1,"p.b":2,"p.c":3}');
+    Check(_Safe(v2)^.FlattenAsNestedObject('p'));
+    CheckEqual(_Safe(v2)^.ToJson, '{"p":{"d":1,"b":2,"c":3}}');
+    CheckEqual(_Safe(v1)^.ToJson, '{"p.d":1,"p.b":2,"p.c":3}');
+    // Names[] are also shared between all rows of a resultset
+    Check(doc.InitArrayFromResults(
+      '[{"b":2,"a":1},{"b":4,"a":3},{"b":6,"a":5}]', JSON_FAST));
+    v2 := doc.Values[1]; // by reference
+    _Safe(v2)^.SortByName;
+    CheckEqual(_Safe(v2)^.ToJson, '{"a":3,"b":4}');
+    CheckEqual(doc.ToJson, '[{"b":2,"a":1},{"b":4,"a":3},{"b":6,"a":5}]');
+    for i := 0 to doc.Count - 1 do
+      _Safe(doc.Values[i])^.SortByName;
+    CheckEqual(doc.ToJson, '[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6}]');
+    // insert into a copy, with enough capacity in Names[]
+    doc.Clear;
+    doc.Init(JSON_[mDefault], dvObject);
+    for i := 1 to 5 do
+      doc.AddValue(SmallUInt32Utf8[i], i);
+    Check(doc.Delete('5'));
+    v1 := variant(doc);
+    v2 := v1;
+    CheckEqual(_Safe(v2)^.AddValue('0', 0, {owned=}false, {index=}0), 0);
+    CheckEqual(_Safe(v2)^.ToJson, '{"0":0,"1":1,"2":2,"3":3,"4":4}');
+    CheckEqual(_Safe(v1)^.ToJson, '{"1":1,"2":2,"3":3,"4":4}');
+    // GetNames from a copy should not truncate the Names[] of its source
+    v2 := variant(doc);
+    CheckEqual(RawUtf8ArrayToCsv(_Safe(v2)^.GetNames), '1,2,3,4');
+    if CheckEqual(length(doc.Names), doc.Capacity) then
+      doc.NewItem(pointer(SmallUInt32Utf8[6]), 1)^ := 6;
+    CheckEqual(doc.ToJson, '{"1":1,"2":2,"3":3,"4":4,"6":6}');
+    CheckEqual(_Safe(v2)^.ToJson, '{"1":1,"2":2,"3":3,"4":4}');
+  end;
+
+  procedure CheckSetFromBooleans;
+  var
+    doc: TDocVariantData;
+    inf: PRttiInfo;
+    r: TRttiCustom;
+    enabled, disabled: TDocFlags;
+    wideenabled, widedisabled: TDocWideFlags;
+    json: RawUtf8;
+    bak: boolean;
+
+    procedure ExpectInvalid(const Input: RawUtf8);
+    begin
+      doc.Clear;
+      Check(doc.InitJson(Input, JSON_FAST));
+      json := doc.ToJson;
+      try
+        doc.GetSetFromBooleans(inf, enabled, disabled, true);
+        CheckUtf8(false, 'invalid boolean aliases %', [Input]);
+      except
+        on E: EDocVariant do
+          CheckEqual(doc.ToJson, json, 'validation before deletion');
+      end;
+    end;
+
+  begin
+    inf := TypeInfo(TDocFlags);
+    r := Rtti[inf];
+    Check(r = Rtti.RegisterType(inf), 'Rtti[]');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    try
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      Check(doc.InitJson('{"dfFirstFlag":true,"other":12,"SecondFlag":false}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled), 2);
+      Check(enabled = [dfFirstFlag]);
+      Check(disabled = [dfSecondFlag]);
+      CheckEqual(doc.Count, 3);
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      CheckEqual(doc.ToJson, '{"other":12}');
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 0);
+      Check((enabled = []) and (disabled = []));
+      doc.Clear;
+      r.EnumSetNameChangeCase(scLowerCaseFirst);
+      Check(doc.InitJson('{"firstFlag":false,"thirdFlag":true}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      Check(enabled = [dfThirdFlag]);
+      Check(disabled = [dfFirstFlag]);
+      CheckEqual(doc.ToJson, '{}');
+      doc.Clear;
+      r.EnumSetNameChangeCase(scKebabCase);
+      Check(doc.InitJson('{"first-flag":true,"second-flag":false}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      Check(enabled = [dfFirstFlag]);
+      Check(disabled = [dfSecondFlag]);
+      ExpectInvalid('{"first-flag":true,"second-flag":"false"}');
+      ExpectInvalid('{"first-flag":true,"second-flag":0}');
+      ExpectInvalid('{"first-flag":true,"second-flag":null}');
+      ExpectInvalid('{"first-flag":true,"dfFirstFlag":false}');
+      ExpectInvalid('{"first-flag":true,"first-flag":false}');
+      doc.Clear;
+      Check(doc.InitJson('{"df00":false,"df63":true}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(TypeInfo(TDocWideFlags),
+        wideenabled, widedisabled, true), 2);
+      Check(wideenabled = [df63]);
+      Check(widedisabled = [df00]);
+      CheckEqual(doc.ToJson, '{}');
+    finally
+      r.EnumSetNameChangeCase(scNoTrim);
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      doc.Clear;
+    end;
+  end;
 
   procedure CheckDoc(var Doc: TDocVariantData; ExpectedYear: integer = 1972);
   var
@@ -7561,6 +8747,9 @@ var
   lRefreshed: boolean;
   uu: TRawUtf8DynArray;
 begin
+  CheckSetFromBooleans;
+  CheckBulkDelete;
+  CheckSharedNames;
   Check(GetBoolean('true'));
   Check(GetBoolean('TRue'));
   Check(GetBoolean('yes'));
@@ -8059,6 +9248,7 @@ begin
   check(not Doc.FlattenAsNestedObject('wrong'));
   CheckEqual(Doc.ToJson, '{"p.a1":5,"p.a2":"dfasdfa"}');
   check(Doc.FlattenAsNestedObject('p'));
+  check(Doc.Exists('p'));
   CheckEqual(Doc.ToJson, '{"p":{"a1":5,"a2":"dfasdfa"}}');
   check(not Doc.FlattenAsNestedObject('p'));
   Doc.Clear;
@@ -8316,6 +9506,8 @@ begin
   CheckOle('[1,[2,3],4]', varOleStr);
   CheckOle('{"a":[1,2,3]}', varOleStr);
   CheckOle('{"a":{"b":1}}', varOleStr);
+  // validate some other TDocVariant features
+  TDocVariantDepth;
 end;
 
 // wrapper used to test GetPublishedMethods()
@@ -8498,8 +9690,8 @@ begin
   // emoji testing
   EmojiInit; // setup global variables
   check(EMOJI_UTF8[eNone] = '');
-  checkEqual(BinToHex(EMOJI_UTF8[eGrinning]), 'F09F9880');
-  checkEqual(BinToHex(EMOJI_UTF8[ePray]), 'F09F998F');
+  checkEqualHex(EMOJI_UTF8[eGrinning], 'F09F9880');
+  checkEqualHex(EMOJI_UTF8[ePray], 'F09F998F');
   check(EmojiFromText(Pointer(EMOJI_UTF8[eGrinning]), 4) = eNone);
   check(EmojiFromText(nil, 0) = eNone);
   checkEqual(EmojiToDots('toto'), 'toto');
@@ -9059,6 +10251,15 @@ begin
   value := DeepObjectEncode(@rec, TypeInfo(TSubAB), 'fields[');
   CheckEqual(value, '');
   CheckEqual(UrlEncodeFull('', [], ['=fields', value], OPENAPI_URLENCODER), '');
+  CheckEqual(HeadersEncode([]), '');
+  CheckEqual(HeadersEncode(['a']), '');
+  CheckEqual(HeadersEncode(['a', '1', 'b']), '');
+  CheckEqual(HeadersEncode(['Cookie: id=', '42']), 'Cookie: id=42'#13#10);
+  CheckEqual(HeadersEncode(['a', '1', 'b', 2]), 'a: 1'#13#10'b: 2'#13#10);
+  CheckEqual(HeadersEncode(['a', '', 'b', '2', 'c', '3']), 'b: 2'#13#10'c: 3'#13#10);
+  CheckEqual(HeadersEncode(['a', '1', '', '2', 'c', '3']), 'a: 1'#13#10'c: 3'#13#10);
+  CheckEqual(HeadersEncode(['a', '1', 'b', '', 'c', '3']), 'a: 1'#13#10'c: 3'#13#10);
+  CheckEqual(HeadersEncode(['a', '', 'b', '']), '');
   for i := 1 to 100 do
   begin
     s := RandomIdentifier(i);
@@ -9466,7 +10667,7 @@ end;
 
 procedure TTestCoreProcess.Folders;
 var
-  folder, subfolder: TFileName;
+  folder, subfolder, basefolder: TFileName;
 
   procedure DoOne(opt: TFindFilesOptions; const mask: TFileName);
   var
@@ -9548,13 +10749,24 @@ var
 
 begin
   // create at least two sub-folder levels to validate proper recursive process
+  {$ifdef OSANDROID}
+  basefolder := WorkDir; // the APK native library directory is read-only
+  {$else}
+  basefolder := Executable.ProgramFilePath;
+  {$endif OSANDROID}
   subfolder := EnsureDirectoryExists([
-    Executable.ProgramFilePath, 'data', 'synecc', 'level2']);
+    basefolder, 'data', 'synecc', 'level2']);
   Check(subfolder <> '', 'subfolder');
   Check(FileFromString('non void folder', subfolder + 'test.txt'));
+  // exercise SQLite shard discovery on all platforms
+  Check(FileFromString('shard', subfolder + 'test0000.dbs'));
+  folder := subfolder;
+  DoOne([ffoSortByName], 'test0*.dbs'); // actual InitShards mask
+  CheckEqual(length(FindFiles(folder, 'test0*.dbs')), 1, 'shard scan');
+  Check(DeleteFile(subfolder + 'test0000.dbs'));
   // we can't use Executable.ProgramFilePath because of its live mormot*.log
-  DoFolder(Executable.ProgramFilePath + 'data');
-  DoFolder(Executable.ProgramFilePath + 'log');
+  DoFolder(basefolder + 'data');
+  DoFolder(basefolder + 'log');
   Check(DirectoryDelete(subfolder), subfolder);
 end;
 
@@ -9578,7 +10790,7 @@ type
 
 const
   // golden cases, covering the I/O matrix of spec-yaml-support.md
-  GOLDEN: array[0..36] of TYamlGoldenCase = (
+  GOLDEN: array[0..46] of TYamlGoldenCase = (
     (Name: 'empty-flow-map';
      Yaml: '{}';
      ExpectedJson: '{}'),
@@ -9703,18 +10915,58 @@ const
      Yaml: 'k: |2'#10'      line1'#10'    line2';
      ExpectedJson: '{"k":"    line1\n  line2\n"}'),
     (Name: 'folded-explicit-indent';
-     // ">2" sibling of "|2" for folded style: same indent rule applies and
-     // line-break -> space folding still works. After stripping blockIndent=2,
-     // line1 is "    one" (4 spaces) and line2 is "  two" (2 spaces); folding
-     // injects a single space between them, yielding 3 spaces mid-output.
+     // ">2" sibling of "|2" for folded style: same indent rule applies. After
+     // stripping blockIndent=2, both lines still start with a space, so their
+     // line break is not folded (YAML 1.2 section 8.1.3)
      Yaml: 'k: >2'#10'      one'#10'    two';
-     ExpectedJson: '{"k":"    one   two\n"}'),
+     ExpectedJson: '{"k":"    one\n  two\n"}'),
     (Name: 'explicit-indent-varying-depth';
      // real GitHub REST octocat shape: content lines vary from deeper
      // to shallower but all >= parent+2; auto-detect would truncate at
      // the second line because its indent is less than the first line.
      Yaml: 'v: |2'#10'       A'#10'      B'#10'       C';
      ExpectedJson: '{"v":"     A\n    B\n     C\n"}'),
+    (Name: 'literal-blank-lines';
+     // n blank lines are n+1 line feeds: only a folded block drops the first
+     Yaml: 'k: |'#10'  a'#10#10'  b'#10#10#10'  c'#10#10'j: 1';
+     ExpectedJson: '{"k":"a\n\nb\n\n\nc\n","j":1}'),
+    (Name: 'block-trailing-spaces';
+     // e.g. two trailing spaces are a line break in Markdown
+     Yaml: 'k: |'#10'  a  '#10'  b '#10'j: >-  '#10'  c '#10'  d  '#10'i: 1  ';
+     ExpectedJson: '{"k":"a  \nb \n","j":"c  d  ","i":1}'),
+    (Name: 'literal-leading-blank-line';
+     Yaml: 'k: |'#10' '#10'  a'#10'j: 1';
+     ExpectedJson: '{"k":"\na\n","j":1}'),
+    (Name: 'literal-leading-hash';
+     // inside a block scalar, a # line is some content and not a comment
+     Yaml: 'run: |'#10'  #!/bin/sh'#10'  # first step'#10'  make'#10 +
+           '# comment'#10'text: >-'#10'  # Title'#10#10'  body';
+     ExpectedJson: '{"run":"#!/bin/sh\n# first step\nmake\n",' +
+       '"text":"# Title\nbody"}'),
+    (Name: 'literal-keep-chomp';
+     Yaml: 'k: |+'#10'  a'#10#10#10'j: |+'#10#10'i: 1';
+     ExpectedJson: '{"k":"a\n\n\n","j":"\n","i":1}'),
+    (Name: 'block-spaces-only-line';
+     // spaces after the block indentation are some content
+     Yaml: 'k: |'#10'  a'#10'    '#10'  b'#10' '#10 +
+           'j: >'#10'  c'#10'   '#10'  d';
+     ExpectedJson: '{"k":"a\n  \nb\n","j":"c\n \nd\n"}'),
+    (Name: 'folded-more-indented';
+     Yaml: 'k: >'#10'  usage:'#10'    get'#10'    set'#10'  see'#10'  below';
+     ExpectedJson: '{"k":"usage:\n  get\n  set\nsee below\n"}'),
+    (Name: 'folded-specification';
+     // YAML 1.2 examples 8.10 to 8.12
+     Yaml: 'k: >'#10#10' folded'#10' line'#10#10' next'#10' line'#10 +
+           '   * bullet'#10#10'   * list'#10'   * lines'#10#10 +
+           ' last'#10' line'#10#10'# Comment';
+     ExpectedJson: '{"k":"\nfolded line\nnext line\n  * bullet\n\n' +
+       '  * list\n  * lines\n\nlast line\n"}'),
+    (Name: 'empty-block';
+     Yaml: 'a: | # void'#10'b: >-'#10'c:'#10'  - |'#10'  - 1';
+     ExpectedJson: '{"a":"","b":"","c":["",1]}'),
+    (Name: 'empty-block-at-end';
+     Yaml: 'a: 1'#10'b: |';
+     ExpectedJson: '{"a":1,"b":""}'),
     (Name: 'nested-compact-seq-of-seq';
      // YAML 1.2 compact nested block-seq: "- - X" on one physical line
      // starts a new inner seq at (outer Indent + 2); following lines at
@@ -9742,7 +10994,7 @@ const
      ExpectedJson: '{"k":["it''s","x\"y"]}')
   );
 
-  ERRORS: array[0..21] of TYamlGoldenCase = (
+  ERRORS: array[0..22] of TYamlGoldenCase = (
     (Name: 'quoted-double-json-injection';
      Yaml: 'user: "x","admin":true,"y":"z"';
      ExpectedJson: ''),
@@ -9776,6 +11028,9 @@ const
     (Name: 'explicit-indent-zero';
      // YAML 1.2 §8.1.1.1 forbids 0 as an explicit indent indicator
      Yaml: 'k: |0'#10'  x';
+     ExpectedJson: ''),
+    (Name: 'block-scalar-unexpected-text';
+     Yaml: 'python: >=3.8'#10'os: linux';
      ExpectedJson: ''),
     // Embedded #0 is forbidden anywhere in the YAML input buffer
     (Name: 'nul-float';
@@ -9860,6 +11115,57 @@ begin
 end;
 
 procedure TTestCoreProcess.YamlRoundtrip;
+
+  procedure PlainScalars;
+  const
+    // plain scalars as YAML, and their expected JSON
+    PLAIN: array[0..8, boolean] of RawUtf8 = (
+      ('a: True'#10'b: FALSE'#10'c: [TRUE, False, Trueman, Falsely]',
+       '{"a":true,"b":false,"c":[true,false,"Trueman","Falsely"]}'),
+      ('What''s new: 3 # it''s new'#10'19" rack: don''t # "do"',
+       '{"What''s new":3,"19\" rack":"don''t"}'),
+      ('- user''s name: it''s me'#10'- "a: b" : ''c # d'' # e',
+       '[{"user''s name":"it''s me"},{"a: b":"c # d"}]'),
+      ('- say "hello: world"', '[{"say \"hello":"world\""}]'),
+      ('--- # comment'#10'a: ...'#10'b:'#10'  - ---'#10'  - ...',
+       '{"a":"...","b":["---","..."]}'),
+      // the text may start below its key
+      ('a:'#10'  one'#10'  two'#10'b: 1', '{"a":"one two","b":1}'),
+      ('a:'#10'  "one'#10'  two'#10'  three"'#10'b: 1',
+       '{"a":"one two three","b":1}'),
+      ('- a:'#10'    one, isn''t'#10'    it?'#10'-'#10'  two'#10'  three',
+       '[{"a":"one, isn''t it?"},"two three"]'),
+      ('one'#10'two', '"one two"'));
+    // texts which should be read back as such
+    TEXT: array[0..8] of RawUtf8 = (
+      'True', 'FALSE', 'C:', '^docs:', '...', '---', 'What''s up?', '19" rack',
+      'it''s # not');
+  var
+    i: PtrInt;
+    doc: TDocVariantData;
+    json, yaml: RawUtf8;
+  begin
+    for i := 0 to high(PLAIN) do
+    begin
+      CheckUtf8(TryYamlToJson(PLAIN[i, false], json), PLAIN[i, false]);
+      CheckEqual(json, PLAIN[i, true], PLAIN[i, false]);
+    end;
+    YamlExpectRaise(' for a second document', 'a: 1'#10'--- # next'#10'b: 2');
+    yaml := ' "a # b"  # c';
+    YamlStripLineComment(yaml);
+    CheckEqual(yaml, ' "a # b"');
+    for i := 0 to high(TEXT) do
+    begin
+      doc.InitObject([
+        TEXT[i], TEXT[i],
+        'list',  _ArrFast([TEXT[i], i])], JSON_FAST);
+      yaml := VariantToYaml(variant(doc));
+      CheckUtf8(TryYamlToJson(yaml, json), yaml);
+      CheckEqual(json, doc.ToJson, yaml);
+      doc.Clear;
+    end;
+  end;
+
 var
   i: PtrInt;
   doc1, doc2: TDocVariantData;
@@ -9883,6 +11189,7 @@ begin
     doc1.Clear;
     doc2.Clear;
   end;
+  PlainScalars;
 end;
 
 procedure TTestCoreProcess.YamlErrorCases;
@@ -10039,6 +11346,1420 @@ begin
   Check(fromJson.InitJson(OPENAPI_JSON, OPENAPI_OPT), 'InitJson');
   CheckEqual(fromYaml.ToJson, fromJson.ToJson,
     'OpenAPI-shaped YAML must match JSON equivalent');
+end;
+
+procedure TTestCoreProcess._TOML;
+begin
+  TomlGolden;
+  TomlTypes;
+  TomlErrors;
+  TomlWriter;
+  TomlSettings;
+  TomlConformance;
+end;
+
+type
+  TTomlGoldenCase = record
+    Name: RawUtf8;
+    Toml: RawUtf8;
+    ExpectedJson: RawUtf8;
+  end;
+
+  TTomlErrorCase = record
+    Toml: RawUtf8;
+    Error: RawUtf8;
+    Line: integer;
+  end;
+
+const
+  // the error texts expected in 'TOML error at line %: %' messages
+  TE_UTF8    = 'invalid UTF-8 or #0 in input';
+  TE_CHAR    = 'unexpected control character';
+  TE_KEY     = 'invalid key';
+  TE_VOIDKEY = 'void "" key is not supported';
+  TE_EQUAL   = 'key expects "="';
+  TE_DUPKEY  = 'duplicate key';
+  TE_DUPTAB  = 'table is already defined';
+  TE_TABLE   = 'table header expects "]"';
+  TE_VALUE   = 'invalid value';
+  TE_STRING  = 'invalid or unfinished string';
+  TE_ESCAPE  = 'invalid string escape';
+  TE_NUMBER  = 'invalid number';
+  TE_INT64   = 'integer does not fit in 64-bit';
+  TE_ARRAY   = 'array expects "," or "]"';
+  TE_INLINE  = 'inline table expects "," or "}"';
+  TE_EOL     = 'unexpected text before end of line';
+  TE_NESTING = 'too much nesting';
+
+  // TOML documents, and the JSON of their expected TDocVariant
+  TOML_GOLDEN: array[0..21] of TTomlGoldenCase = (
+    (Name: 'empty';
+     Toml: '';
+     ExpectedJson: '{}'),
+    (Name: 'comments';
+     Toml: '# only a comment'#10#10'   # and another'#9'one';
+     ExpectedJson: '{}'),
+    (Name: 'scalars';
+     Toml: 'title = "TOML"'#10'n = 42'#10'neg = -17'#10'pos = +5'#10 +
+           'ok = true'#10'no = false'#10;
+     ExpectedJson: '{"title":"TOML","n":42,"neg":-17,"pos":5,"ok":true,' +
+       '"no":false}'),
+    (Name: 'integers';
+     Toml: 'hex = 0xDEADbeef'#10'oct = 0o755'#10'bin = 0b1101'#10 +
+           'sep = 1_000_000'#10'zero = -0'#10'max = 9223372036854775807'#10 +
+           'min = -9223372036854775808'#10'hmax = 0x7fff_ffff_ffff_ffff';
+     ExpectedJson: '{"hex":3735928559,"oct":493,"bin":13,"sep":1000000,' +
+       '"zero":0,"max":9223372036854775807,"min":-9223372036854775808,' +
+       '"hmax":9223372036854775807}'),
+    (Name: 'floats';
+     Toml: 'pi = 3.14159'#10'neg = -0.01'#10'one = 1.0'#10'money = 12.5'#10 +
+           'sep = 224_617.445_991_228'#10'exp = 1e3'#10'small = 6.25E-2';
+     ExpectedJson: '{"pi":3.14159,"neg":-0.01,"one":1,"money":12.5,' +
+       '"sep":224617.445991228,"exp":1000,"small":0.0625}'),
+    (Name: 'special-floats';
+     Toml: 'a = inf'#10'b = -inf'#10'c = nan'#10'd = +inf'#10'e = -nan';
+     ExpectedJson: '{"a":"Infinity","b":"-Infinity","c":"NaN",' +
+       '"d":"Infinity","e":"NaN"}'),
+    (Name: 'strings';
+     Toml: 'a = "tab\there"'#10'b = ''C:\Users\x'''#10'c = "q\"q\\"'#10 +
+           'd = "\u0041\x42\U00000043"'#10'e = ""'#10'f = ''''';
+     ExpectedJson: '{"a":"tab\there","b":"C:\\Users\\x","c":"q\"q\\",' +
+       '"d":"ABC","e":"","f":""}'),
+    (Name: 'multiline-strings';
+     Toml: 'a = """'#10'Roses are red'#10'Violets are blue"""'#10 +
+           'b = """\'#10'  The quick \   '#10#10'  brown fox."""'#10 +
+           'c = '''''''#10'no \escape'#10'here'''''''#10 +
+           'd = """two ""quotes"" in"""'#10'e = """"quoted""""'#10 +
+           'f = ''''''''it''s'''''''''#10'g = """'#13#10'cr'#13#10'lf"""';
+     ExpectedJson: '{"a":"Roses are red\nViolets are blue",' +
+       '"b":"The quick brown fox.","c":"no \\escape\nhere",' +
+       '"d":"two \"\"quotes\"\" in","e":"\"quoted\"","f":"''it''s''",' +
+       '"g":"cr\r\nlf"}'),
+    (Name: 'datetimes';
+     Toml: 'odt = 1979-05-27T07:32:00Z'#10 +
+           'off = 1979-05-27 07:32:00.5-07:00'#10'ldt = 1979-05-27t07:32'#10 +
+           'ld = 1979-05-27'#10'lt = 07:32:00.999'#10'ns = 07:32'#10 +
+           'leap = 2024-02-29 # then a comment';
+     ExpectedJson: '{"odt":"1979-05-27T07:32:00Z",' +
+       '"off":"1979-05-27 07:32:00.5-07:00","ldt":"1979-05-27t07:32",' +
+       '"ld":"1979-05-27","lt":"07:32:00.999","ns":"07:32",' +
+       '"leap":"2024-02-29"}'),
+    (Name: 'arrays';
+     Toml: 'a = [1, 2, 3]'#10'b = ["x", ''y'']'#10'c = [[1, 2], ["a"]]'#10 +
+           'd = ['#10'  1, # one'#10'  2,'#10']'#10'e = []'#10 +
+           'f = [1, "mixed", 2.5, 1979-05-27]';
+     ExpectedJson: '{"a":[1,2,3],"b":["x","y"],"c":[[1,2],["a"]],' +
+       '"d":[1,2],"e":[],"f":[1,"mixed",2.5,"1979-05-27"]}'),
+    (Name: 'inline-tables';
+     Toml: 'p = { x = 1, y = 2 }'#10'q = { a.b = 1, a.c = 2 }'#10'r = {}'#10 +
+           's = {'#10'  k = "v", # comment'#10'  n = [ { z = 1 }, {} ],'#10'}';
+     ExpectedJson: '{"p":{"x":1,"y":2},"q":{"a":{"b":1,"c":2}},"r":{},' +
+       '"s":{"k":"v","n":[{"z":1},{}]}}'),
+    (Name: 'tables';
+     Toml: '[server]'#10'host = "a"'#10#10'[server.tls]'#10'on = true'#10 +
+           '[client]';
+     ExpectedJson: '{"server":{"host":"a","tls":{"on":true}},"client":{}}'),
+    (Name: 'dotted-keys';
+     Toml: 'a.b.c = 1'#10'a.b.d = 2'#10'a.e = 3'#10'"q.k" . ''x y'' = 4'#10 +
+           '1234 = "n"'#10'-_ = 5'#10'"\u0041" = 6';
+     ExpectedJson: '{"a":{"b":{"c":1,"d":2},"e":3},"q.k":{"x y":4},' +
+       '"1234":"n","-_":5,"A":6}'),
+    (Name: 'super-table-after';
+     Toml: '[a.b.c]'#10'x = 1'#10'[a]'#10'y = 2'#10'[a.b]'#10'z = 3';
+     ExpectedJson: '{"a":{"b":{"c":{"x":1},"z":3},"y":2}}'),
+    (Name: 'dotted-then-sub-table';
+     Toml: '[fruit]'#10'apple.color = "red"'#10'apple.taste.sweet = true'#10 +
+           '[fruit.apple.texture]'#10'smooth = true';
+     ExpectedJson: '{"fruit":{"apple":{"color":"red","taste":{"sweet":true},' +
+       '"texture":{"smooth":true}}}}'),
+    (Name: 'implicit-then-dotted';
+     Toml: '[a.b.c]'#10'[a]'#10'b.d = 1';
+     ExpectedJson: '{"a":{"b":{"c":{},"d":1}}}'),
+    (Name: 'array-of-tables';
+     Toml: '[[fruit]]'#10'name = "apple"'#10'[fruit.physical]'#10 +
+           'color = "red"'#10'[[fruit.variety]]'#10'name = "red delicious"'#10 +
+           '[[fruit.variety]]'#10'name = "granny smith"'#10'[[fruit]]'#10 +
+           'name = "banana"'#10'[[fruit.variety]]'#10'name = "plantain"';
+     ExpectedJson: '{"fruit":[{"name":"apple","physical":{"color":"red"},' +
+       '"variety":[{"name":"red delicious"},{"name":"granny smith"}]},' +
+       '{"name":"banana","variety":[{"name":"plantain"}]}]}'),
+    (Name: 'void-array-of-tables';
+     Toml: '[[a]]'#10'[[a]]'#10'[[a.b]]'#10'[a.b.c]';
+     ExpectedJson: '{"a":[{},{"b":[{"c":{}}]}]}'),
+    (Name: 'crlf-and-spaces';
+     Toml: '  [ a . "b" ]  # c'#13#10#9'k   =   1   # c'#13#10#13#10'j=2';
+     ExpectedJson: '{"a":{"b":{"k":1,"j":2}}}'),
+    (Name: 'case-sensitive-keys';
+     Toml: 'a = 1'#10'A = 2'#10'[t]'#10'[T]';
+     ExpectedJson: '{"a":1,"A":2,"t":{},"T":{}}'),
+    (Name: 'values-as-keys';
+     Toml: 'true = 1'#10'inf = 2'#10'1979-05-27 = 3'#10'[false]'#10'nan = 4';
+     ExpectedJson: '{"true":1,"inf":2,"1979-05-27":3,"false":{"nan":4}}'),
+    // for simplicity, a date/time is not checked
+    (Name: 'not-validated';
+     Toml: 'd = 2024-02-30'#10't = 24:60';
+     ExpectedJson: '{"d":"2024-02-30","t":"24:60"}'));
+
+  // invalid TOML documents, with their expected error and its line number
+  TOML_ERRORS: array[0..69] of TTomlErrorCase = (
+    (Toml: 'a = 1'#10'a = 2';                Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = 1'#10'a.b = 2';              Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = 1'#10'[a]';                  Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = 1'#10'[a.b]';                Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = 1, b = 2}';             Error: TE_DUPKEY;  Line: 1),
+    (Toml: 'a = {b = 1, b.c = 2}';           Error: TE_DUPKEY;  Line: 1),
+    // an inline table or a static array can't be extended
+    (Toml: 'a = {}'#10'[a]';                 Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = 1}'#10'[a.c]';          Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = 1}'#10'a.c = 2';        Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b.c = 1}'#10'a.b.d = 2';    Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = {c = 1}, b.d = 2}';     Error: TE_DUPKEY;  Line: 1),
+    (Toml: 'a = [1]'#10'[a.b]';              Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = []'#10'[[a]]';               Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = [{}]'#10'[[a]]';             Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = [{}]'#10'[a.b]';             Error: TE_DUPKEY;  Line: 2),
+    // a table is defined once, by its [header] or by dotted keys
+    (Toml: '[a]'#10'[a]';                    Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[a]'#10'x = 1'#10'[b]'#10'[a]';  Error: TE_DUPTAB;  Line: 4),
+    (Toml: '[a.b]'#10'[a]'#10'[a.b]';        Error: TE_DUPTAB;  Line: 3),
+    (Toml: 'a.b = 1'#10'[a]';                Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[a]'#10'b.c = 1'#10'[a.b]';      Error: TE_DUPTAB;  Line: 3),
+    (Toml: '[a.b]'#10'[a]'#10'b.c = 1';      Error: TE_DUPTAB;  Line: 3),
+    (Toml: '[a.b.c]'#10'[a]'#10'b.d = 1'#10'[a.b]'; Error: TE_DUPTAB; Line: 4),
+    (Toml: '[[a]]'#10'[a]';                  Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[a]'#10'[[a]]';                  Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[[a.b]]'#10'[a]'#10'b.c = 1';    Error: TE_DUPTAB;  Line: 3),
+    (Toml: 'a = ';                           Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = x';                          Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = True';                       Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = tru';                        Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = +';                          Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = Inf';                        Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = [1,,2]';                     Error: TE_VALUE;   Line: 1),
+    (Toml: 'a = 01';                         Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 1__0';                       Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 1_';                         Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 1.';                         Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 1.e2';                       Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 1e';                         Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 0x';                         Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 0b_1';                       Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 0o8';                        Error: TE_NUMBER;  Line: 1),
+    (Toml: 'a = 9223372036854775808';        Error: TE_INT64;   Line: 1),
+    (Toml: 'a = -9223372036854775809';       Error: TE_INT64;   Line: 1),
+    (Toml: 'a = 0x8000000000000000';         Error: TE_INT64;   Line: 1),
+    (Toml: 'a = 0o1000000000000000000000';   Error: TE_INT64;   Line: 1),
+    (Toml: 'a = "x';                         Error: TE_STRING;  Line: 1),
+    (Toml: 'a = "x'#10'"';                   Error: TE_STRING;  Line: 1),
+    (Toml: 'a = ''x';                        Error: TE_STRING;  Line: 1),
+    (Toml: 'a = """x""';                     Error: TE_STRING;  Line: 1),
+    (Toml: 'a = """x"""""""';                Error: TE_STRING;  Line: 1),
+    (Toml: 'a = "x'#127'"';                  Error: TE_STRING;  Line: 1),
+    (Toml: 'a = """'#10'x'#13'y"""';         Error: TE_STRING;  Line: 2),
+    (Toml: 'a = "\q"';                       Error: TE_ESCAPE;  Line: 1),
+    (Toml: 'a = "\x4"';                      Error: TE_ESCAPE;  Line: 1),
+    (Toml: 'a = "\uD800"';                   Error: TE_ESCAPE;  Line: 1),
+    (Toml: 'a = "\U00110000"';               Error: TE_ESCAPE;  Line: 1),
+    (Toml: 'a = "x \'#10'y"';                Error: TE_ESCAPE;  Line: 1),
+    (Toml: 'a = """x \ y"""';                Error: TE_ESCAPE;  Line: 1),
+    (Toml: 'a = [1 2]';                      Error: TE_ARRAY;   Line: 1),
+    (Toml: 'a = [1'#10;                      Error: TE_ARRAY;   Line: 2),
+    (Toml: 'a = {b = 1';                     Error: TE_INLINE;  Line: 1),
+    (Toml: 'a = {b = 1 c = 2}';              Error: TE_INLINE;  Line: 1),
+    (Toml: 'a = 1 b = 2';                    Error: TE_EOL;     Line: 1),
+    (Toml: 'a = "x"y';                       Error: TE_EOL;     Line: 1),
+    (Toml: 'a = 1'#13'b = 2';                Error: TE_EOL;     Line: 1),
+    (Toml: 'a = +0x1';                       Error: TE_EOL;     Line: 1),
+    (Toml: 'a = 1979-05-27 x';               Error: TE_EOL;     Line: 1),
+    (Toml: 'x = 1'#10'[a]]';                 Error: TE_EOL;     Line: 2),
+    (Toml: 'a = 1 # x'#127;                  Error: TE_CHAR;    Line: 1),
+    (Toml: 'a = [1, # x'#13']';              Error: TE_CHAR;    Line: 1));
+
+  // each key or header is checked on its own, for its error and line number
+  TOML_KEY_ERRORS: array[0..13] of TTomlErrorCase = (
+    (Toml: '= 1';                            Error: TE_KEY;     Line: 1),
+    (Toml: 'a..b = 1';                       Error: TE_KEY;     Line: 1),
+    (Toml: 'a. = 1';                         Error: TE_KEY;     Line: 1),
+    (Toml: '"""k""" = 1';                    Error: TE_KEY;     Line: 1),
+    (Toml: '[]';                             Error: TE_KEY;     Line: 1),
+    (Toml: 'a = {,}';                        Error: TE_KEY;     Line: 1),
+    (Toml: '"" = 1';                         Error: TE_VOIDKEY; Line: 1),
+    (Toml: 'a.''''.b = 1';                   Error: TE_VOIDKEY; Line: 1),
+    (Toml: '[a.""]';                         Error: TE_VOIDKEY; Line: 1),
+    (Toml: 'a 1';                            Error: TE_EQUAL;   Line: 1),
+    (Toml: 'a'#10'= 1';                      Error: TE_EQUAL;   Line: 1),
+    (Toml: '[a';                             Error: TE_TABLE;   Line: 1),
+    (Toml: '[[a]';                           Error: TE_TABLE;   Line: 1),
+    (Toml: '[[a] ]';                         Error: TE_TABLE;   Line: 1));
+
+// compare two TDocVariant with no regard to the order of their object names
+function TomlSame(const A, B: variant): boolean;
+var
+  da, db: PDocVariantData;
+  i, ndx: PtrInt;
+begin
+  result := false;
+  if not _Safe(A, da) then
+  begin
+    result := not _Safe(B, db) and
+              (VariantSaveJson(A) = VariantSaveJson(B));
+    exit;
+  end;
+  if not _Safe(B, db) or
+     (db^.Kind <> da^.Kind) or
+     (db^.Count <> da^.Count) then
+    exit;
+  for i := 0 to da^.Count - 1 do
+  begin
+    ndx := i;
+    if da^.IsObject then
+      ndx := db^.GetValueIndex(pointer(da^.Names[i]), length(da^.Names[i]),
+        {casesensitive=}true);
+    if (ndx < 0) or
+       not TomlSame(da^.Values[i], db^.Values[ndx]) then
+      exit;
+  end;
+  result := true;
+end;
+
+procedure TTestCoreProcess.TomlGolden;
+var
+  i: PtrInt;
+  doc, doc2: TDocVariantData;
+  u, toml: RawUtf8;
+begin
+  for i := low(TOML_GOLDEN) to high(TOML_GOLDEN) do
+    with TOML_GOLDEN[i] do
+    begin
+      CheckUtf8(TryTomlToVariant(Toml, doc), 'golden %', [Name]);
+      CheckEqual(doc.ToJson, ExpectedJson, Name);
+      CheckEqual(TomlToJson(Toml), ExpectedJson, Name);
+      // our own TOML output should be parsed back as the same content, even
+      // if the values of each object are written before its [tables]
+      u := VariantToToml(variant(doc));
+      TomlToVariant(u, doc2);
+      CheckUtf8(TomlSame(variant(doc), variant(doc2)), 'same %', [Name]);
+      CheckEqual(VariantToToml(variant(doc2)), u, Name);
+      doc.Clear;
+      doc2.Clear;
+    end;
+  Check(not TomlSame(_JsonFast('{"a":1,"b":[2]}'),
+    _JsonFast('{"a":1,"b":[3]}')));
+  Check(TomlSame(_JsonFast('{"a":1,"b":[2]}'), _JsonFast('{"b":[2],"a":1}')));
+  // \x \u \U escapes are stored as UTF-8, and raw UTF-8 is kept as such
+  TomlToVariant('a = "\u00E9\u20AC\U0001F600"', doc);
+  u := doc.U['a'];
+  CheckEqualHex(u, 'C3A9E282ACF09F9880');
+  toml := VariantToToml(variant(doc));
+  CheckEqualHex(toml, '61203D2022C3A9E282ACF09F9880220A');
+  doc.Clear;
+  TomlToVariant(toml, doc);
+  u := doc.U['a'];
+  CheckEqualHex(u, 'C3A9E282ACF09F9880');
+  // \u0000 can't be stored, and is decoded as ? as our JSON parser does
+  CheckEqual(TomlToJson('a = "x\x00y\u0000\U00000000"'), '{"a":"x?y??"}');
+  CheckEqual(TomlToJson('"\u0000" = 1'), '{"?":1}');
+  // a non-ASCII key needs quotes
+  FastSetString(toml, 8);
+  PInt64(toml)^ := $31203d2022a9c322; // "\xC3\xA9" = 1
+  doc.Clear;
+  TomlToVariant(toml, doc);
+  CheckEqual(doc.Count, 1);
+  CheckEqualHex(doc.Names[0], 'C3A9');
+  CheckEqual(VariantToToml(variant(doc)), toml + #10);
+  // any UTF-8 BOM is ignored
+  FastSetString(toml, 8);
+  PInt64(toml)^ := $31203d2061bfbbef; // BOM + a = 1
+  CheckEqual(TomlToJson(toml), '{"a":1}');
+  // JSON_TOML names are case-sensitive, so a and A are two keys
+  doc.Clear;
+  TomlToVariant('a = 1'#10'A = 2', doc);
+  CheckEqual(doc.Count, 2);
+  CheckEqual(doc.I['a'], 1);
+  CheckEqual(doc.I['A'], 2);
+  // the file extension
+  Check(IsTomlFileName('settings.toml'));
+  Check(IsTomlFileName('SETTINGS.TOML'));
+  Check(not IsTomlFileName('settings.yaml'));
+  Check(not IsTomlFileName('toml'));
+end;
+
+procedure TTestCoreProcess.TomlTypes;
+var
+  doc: TDocVariantData;
+
+  function VT(ndx: integer): cardinal;
+  begin
+    result := TVarData(doc.Values[ndx]).VType;
+  end;
+
+begin
+  // a TOML float should stay a float, and an integer an integer
+  TomlToVariant('i = 1'#10'big = 4294967296'#10'f = 1.5'#10'z = 0.0'#10 +
+    'nz = -0.0'#10'e = 1e2'#10'n = 1.5e1'#10'm = 15e-1'#10'd = 3.14159265'#10 +
+    'b = true'#10's = "s"'#10'dt = 1979-05-27'#10'x = inf'#10'h = 0xff'#10 +
+    'a = [1]'#10't = {}'#10'c = false'#10'p = +0e0'#10'q = 0x3b9ac9ff'#10 +
+    'r = 0x3b9aca00', doc);
+  if not CheckEqual(doc.Count, 20) then
+    exit;
+  Check(VT(0) = varInteger, 'i');
+  Check(VT(1) = varInt64, 'big');
+  Check(doc.Values[1] = 4294967296);
+  Check(VT(2) = varCurrency, 'f');
+  Check(VT(3) = varDouble, 'z');
+  CheckEqual(TVarData(doc.Values[3]).VInt64, 0);
+  Check(VT(4) = varDouble, 'nz');
+  CheckEqual(TVarData(doc.Values[4]).VInt64, 0, '-0.0');
+  Check(VT(5) = varDouble, 'e');
+  CheckSame(TVarData(doc.Values[5]).VDouble, 100);
+  Check(VT(6) = varDouble, 'n');
+  CheckSame(TVarData(doc.Values[6]).VDouble, 15);
+  Check(VT(7) = varCurrency, 'm');
+  Check(TVarData(doc.Values[7]).VInt64 = 15000);
+  Check(VT(8) = varDouble, 'd');
+  CheckSame(TVarData(doc.Values[8]).VDouble, 3.14159265);
+  Check(VT(9) = varBoolean, 'b');
+  Check(boolean(doc.Values[9]));
+  Check(VT(10) = varString, 's');
+  Check(VT(11) = varString, 'dt');
+  Check(VT(12) = varDouble, 'x');
+  Check(VT(13) = varInteger, 'h');
+  Check(doc.Values[13] = 255);
+  Check(VT(14) = DocVariantVType, 'a');
+  Check(_Safe(doc.Values[14])^.IsArray);
+  Check(VT(15) = DocVariantVType, 't');
+  Check(_Safe(doc.Values[15])^.IsObject);
+  Check(VT(16) = varBoolean, 'c');
+  Check(not boolean(doc.Values[16]));
+  Check(VT(17) = varDouble, 'p');
+  CheckEqual(TVarData(doc.Values[17]).VInt64, 0);
+  Check(VT(18) = varInteger, 'q');
+  Check(doc.Values[18] = 999999999);
+  Check(VT(19) = varInt64, 'r');
+  Check(doc.Values[19] = 1000000000);
+  CheckEqual(VariantToToml(variant(doc)),
+    'i = 1'#10'big = 4294967296'#10'f = 1.5'#10'z = 0.0'#10'nz = 0.0'#10 +
+    'e = 100.0'#10'n = 15.0'#10'm = 1.5'#10'd = 3.14159265'#10'b = true'#10 +
+    's = "s"'#10'dt = "1979-05-27"'#10'x = inf'#10'h = 255'#10'a = [1]'#10 +
+    'c = false'#10'p = 0.0'#10'q = 999999999'#10'r = 1000000000'#10#10'[t]'#10);
+  // without dvoAllowDoubleValue, a double is stored as text, as with JSON
+  doc.Clear;
+  TomlToVariant('d = 3.141_592_65'#10'f = +1.5'#10'e = 1e2'#10'x = -inf'#10 +
+    'z = 0.0', doc, JSON_FAST);
+  if not CheckEqual(doc.Count, 5) then
+    exit;
+  Check(VT(0) = varString, 'd');
+  CheckEqual(doc.U['d'], '3.14159265');
+  Check(VT(1) = varCurrency, 'f');
+  Check(VT(2) = varString, 'e');
+  CheckEqual(doc.U['e'], '1E2');
+  Check(VT(3) = varDouble, 'x');
+  Check(VT(4) = varString, 'z');
+  CheckEqual(doc.U['z'], '0.0');
+end;
+
+procedure TTestCoreProcess.TomlExpectError(const Toml, Expected: RawUtf8;
+  Line: integer);
+var
+  doc: TDocVariantData;
+  msg, msg2: RawUtf8;
+begin
+  CheckUtf8(not TryTomlToVariant(Toml, doc, JSON_TOML, @msg), 'accepted %',
+    [EscapeToShort(Toml)]);
+  CheckEqual(msg, FormatUtf8('TOML error at line %: %', [Line, Expected]),
+    EscapeToShort(Toml));
+  Check(doc.Kind = dvUndefined);
+  CheckEqual(doc.Count, 0);
+  CheckEqual(TomlToJson(Toml), '');
+  // TomlToVariant() raises an exception with the very same message
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    try
+      TomlToVariant(Toml, doc);
+    except
+      on E: ETomlException do
+        StringToUtf8(E.Message, msg2);
+    end;
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+  end;
+  CheckEqual(msg2, msg);
+  Check(doc.Kind = dvUndefined);
+end;
+
+procedure TTestCoreProcess.TomlErrors;
+var
+  i: PtrInt;
+  u: RawUtf8;
+  doc: TDocVariantData;
+begin
+  for i := low(TOML_ERRORS) to high(TOML_ERRORS) do
+    with TOML_ERRORS[i] do
+      TomlExpectError(Toml, Error, Line);
+  for i := low(TOML_KEY_ERRORS) to high(TOML_KEY_ERRORS) do
+    with TOML_KEY_ERRORS[i] do
+      TomlExpectError(Toml, Error, Line);
+  // invalid UTF-8, #0 and UTF-16 surrogates are refused before any parsing
+  u := 'a = "xyz"';
+  Check(TryTomlToVariant(u, doc));
+  u[6] := AnsiChar($ff);
+  TomlExpectError(u, TE_UTF8, 1);
+  u[6] := #0;
+  TomlExpectError(u, TE_UTF8, 1);
+  u[6] := AnsiChar($ed); // U+D800 as UTF-8
+  u[7] := AnsiChar($a0);
+  u[8] := AnsiChar($80);
+  TomlExpectError(u, TE_UTF8, 1);
+  u[6] := AnsiChar($ed); // U+D7FF is the last one before surrogates
+  u[7] := AnsiChar($9f);
+  u[8] := AnsiChar($bf);
+  Check(TryTomlToVariant(u, doc));
+  u := '# x' + #1;
+  TomlExpectError(u, TE_CHAR, 1);
+  // TOML_MAX_DEPTH arrays or inline tables can be nested, but not one more
+  u := 'a = ' + RawUtf8OfChar('[', TOML_MAX_DEPTH) +
+    RawUtf8OfChar(']', TOML_MAX_DEPTH);
+  Check(TryTomlToVariant(u, doc));
+  CheckEqual(length(doc.ToJson), TOML_MAX_DEPTH * 2 + 6);
+  u := 'a = ' + RawUtf8OfChar('[', TOML_MAX_DEPTH + 1) +
+    RawUtf8OfChar(']', TOML_MAX_DEPTH + 1);
+  TomlExpectError(u, TE_NESTING, 1);
+  u := '1';
+  for i := 1 to TOML_MAX_DEPTH do
+    u := '{a=' + u + '}';
+  Check(TryTomlToVariant('a = ' + u, doc));
+  TomlExpectError('a = [' + u + ']', TE_NESTING, 1);
+  // TOML_MAX_DEPTH is for the whole document: the root table is at level 0,
+  // and any table or array is one level deeper than its parent
+  u := 'a';
+  for i := 2 to TOML_MAX_DEPTH do
+    u := u + '.a'; // TOML_MAX_DEPTH keys
+  Check(TryTomlToVariant('[' + u + ']', doc), 'header');
+  CheckEqual(length(doc.ToJson), TOML_MAX_DEPTH * 6 + 2);
+  TomlExpectError('[' + u + '.a]'#10'b = 1', TE_NESTING, 1);
+  Check(TryTomlToVariant(u + '.a = 1', doc), 'dotted');
+  TomlExpectError(u + '.a.a = 1', TE_NESTING, 1);
+  Check(TryTomlToVariant('[' + u + ']'#10'b = 1', doc));
+  TomlExpectError('[' + u + ']'#10'b = []', TE_NESTING, 2);
+  TomlExpectError('[' + u + ']'#10'b.c = 1', TE_NESTING, 2);
+  Check(TryTomlToVariant('x = {' + u + ' = 1}', doc), 'inline');
+  TomlExpectError('x = {' + u + '.a = 1}', TE_NESTING, 1);
+  // an array of tables uses two levels: the array, then each of its tables
+  delete(u, 1, 2); // TOML_MAX_DEPTH - 1 keys
+  Check(TryTomlToVariant('[[' + u + ']]', doc), 'array of tables');
+  TomlExpectError('[[a.' + u + ']]'#10'b = 1', TE_NESTING, 1);
+  TomlExpectError('[[' + u + ']]'#10'b = {}', TE_NESTING, 2);
+  Check(TryTomlToVariant('[[a]]'#10'[' + u + ']', doc));
+  TomlExpectError('[[a]]'#10'[' + u + '.a]', TE_NESTING, 2);
+  // a number of 251 chars is fine, a longer one is refused
+  u := 'a = 0.' + RawUtf8OfChar('1', 249);
+  Check(TryTomlToVariant(u, doc));
+  CheckSame(doc.D['a'], 1 / 9);
+  u := u + '1';
+  TomlExpectError(u, TE_NUMBER, 1);
+end;
+
+procedure TTestCoreProcess.TomlWriter;
+const
+  REF_JSON = '{"title":"x","n":1,"f":1.5,"d":3.14159265,"b":true,"nul":null,' +
+    '"arr":[1,2],"empty":[],"srv":{"host":"h","port":80,"tls":{"on":true},' +
+    '"none":null},"pts":[{"x":1},{"x":2,"sub":{"k":"v"}}],' +
+    '"mix":[1,{"a":1,"z":null,"b":[{"c":2}]},[2],{}],"odd key":"v","e":{},' +
+    '"deep":{"er":{"k":1}},"last":"value"}';
+  REF_TOML =
+    'title = "x"'#10'n = 1'#10'f = 1.5'#10'd = 3.14159265'#10'b = true'#10 +
+    'arr = [1, 2]'#10'empty = []'#10 +
+    'mix = [1, { a = 1, b = [{ c = 2 }] }, [2], {}]'#10'"odd key" = "v"'#10 +
+    'last = "value"'#10 +
+    #10'[srv]'#10'host = "h"'#10'port = 80'#10 +
+    #10'[srv.tls]'#10'on = true'#10 +
+    #10'[[pts]]'#10'x = 1'#10 +
+    #10'[[pts]]'#10'x = 2'#10 +
+    #10'[pts.sub]'#10'k = "v"'#10 +
+    #10'[e]'#10 +
+    #10'[deep]'#10 +
+    #10'[deep.er]'#10'k = 1'#10;
+  // null members are lost, and each [table] is after the values of its parent
+  REF_BACK = '{"title":"x","n":1,"f":1.5,"d":3.14159265,"b":true,' +
+    '"arr":[1,2],"empty":[],"mix":[1,{"a":1,"b":[{"c":2}]},[2],{}],' +
+    '"odd key":"v","last":"value",' +
+    '"srv":{"host":"h","port":80,"tls":{"on":true}},' +
+    '"pts":[{"x":1},{"x":2,"sub":{"k":"v"}}],"e":{},"deep":{"er":{"k":1}}}';
+var
+  doc: TDocVariantData;
+  u, json: RawUtf8;
+  d: double;
+  s: single;
+  c: currency;
+  {$ifdef HASQWORD} q: QWord; {$endif}
+  i: PtrInt;
+  v: variant;
+
+  procedure ExpectRaise(const Doc: variant; const Msg: RawUtf8);
+  var
+    m: RawUtf8;
+  begin
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      try
+        VariantToToml(Doc);
+      except
+        on E: ETomlException do
+          StringToUtf8(E.Message, m);
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+    end;
+    CheckEqual(m, 'VariantToToml: ' + Msg);
+  end;
+
+begin
+  CheckEqual(JsonToToml(REF_JSON), REF_TOML);
+  CheckEqual(TomlToJson(REF_TOML), REF_BACK);
+  CheckEqual(JsonToToml(REF_BACK), REF_TOML);
+  CheckEqual(VariantToToml(_JsonFastFloat(REF_JSON)), REF_TOML);
+  CheckEqual(JsonToToml('{}'), '');
+  CheckEqual(JsonToToml('{"a":null}'), '');
+  CheckEqual(JsonToToml('{"a":{}}'), '[a]'#10);
+  CheckEqual(JsonToToml('{"a":{"b":null}}'), '[a]'#10);
+  CheckEqual(JsonToToml('{"a":{"b":[1,2]}}'), '[a]'#10'b = [1, 2]'#10);
+  CheckEqual(JsonToToml('{"a":'), '');
+  // an array of objects only is an [[array of tables]], even void ones
+  CheckEqual(JsonToToml('{"a":[{}]}'), '[[a]]'#10);
+  CheckEqual(JsonToToml('{"a":[{"b":1},{}]}'),
+    '[[a]]'#10'b = 1'#10#10'[[a]]'#10);
+  CheckEqual(JsonToToml('{"a":[{"b":[{"c":1}]}],"d":1}'),
+    'd = 1'#10#10'[[a]]'#10#10'[[a.b]]'#10'c = 1'#10);
+  CheckEqual(JsonToToml('{"a":[{"b":1},2]}'), 'a = [{ b = 1 }, 2]'#10);
+  CheckEqual(JsonToToml('{"a":{"b":[{"c":[{}]}]}}'),
+    '[a]'#10#10'[[a.b]]'#10#10'[[a.b.c]]'#10);
+  // what TOML can't store is an error, and not a silently altered document
+  ExpectRaise(_JsonFast('[{"a":1}]'), 'TOML root should be an object');
+  ExpectRaise(12, 'TOML root should be an object');
+  ExpectRaise(v, 'TOML root should be an object');
+  doc.Init(JSON_TOML); // neither an object nor an array yet
+  ExpectRaise(variant(doc), 'TOML root should be an object');
+  ExpectRaise(_JsonFast('{"a":[null]}'),
+    'TOML has no null to store in an array');
+  ExpectRaise(_JsonFast('{"a":1,"b":{"c":[{"d":[[1,null]]}]}}'),
+    'TOML has no null to store in an array');
+  // a [path] of TOML_MAX_DEPTH keys, but not one more
+  json := '1';
+  for i := 0 to TOML_MAX_DEPTH do
+    json := '{"a":' + json + '}';
+  doc.Clear;
+  Check(doc.InitJson(json, JSON_TOML));
+  u := VariantToToml(variant(doc));
+  CheckEqual(TomlToJson(u), json);
+  json := '{"a":' + json + '}';
+  doc.Clear;
+  Check(doc.InitJson(json, JSON_TOML));
+  ExpectRaise(variant(doc), 'too much nesting');
+  // TOML_MAX_DEPTH nested arrays or inline tables, but not one more
+  u := '{"a":' + RawUtf8OfChar('[', TOML_MAX_DEPTH) +
+    RawUtf8OfChar(']', TOML_MAX_DEPTH) + '}';
+  doc.Clear;
+  Check(doc.InitJson(u, JSON_TOML));
+  u := VariantToToml(variant(doc));
+  Check(TryTomlToVariant(u, doc));
+  u := '{"a":' + RawUtf8OfChar('[', TOML_MAX_DEPTH + 1) +
+    RawUtf8OfChar(']', TOML_MAX_DEPTH + 1) + '}';
+  doc.Clear;
+  Check(doc.InitJson(u, JSON_TOML));
+  ExpectRaise(variant(doc), 'too much nesting');
+  // an [[array of tables]] uses two levels, as TomlToVariant() expects
+  json := '{"k":1}';
+  for i := 1 to TOML_MAX_DEPTH shr 1 do
+    json := '{"a":[' + json + ']}';
+  json := '{"b":' + json + '}'; // {"k":1} is at level TOML_MAX_DEPTH
+  doc.Clear;
+  Check(doc.InitJson(json, JSON_TOML));
+  u := VariantToToml(variant(doc));
+  CheckEqual(TomlToJson(u), json);
+  json := '{"c":' + json + '}';
+  doc.Clear;
+  Check(doc.InitJson(json, JSON_TOML));
+  ExpectRaise(variant(doc), 'too much nesting');
+  {$ifdef HASQWORD}
+  // a TOML integer is a signed 64-bit value
+  doc.Clear;
+  doc.Init(JSON_TOML, dvObject);
+  q := High(Int64);
+  doc.AddValue('q', q);
+  CheckEqual(TVarData(doc.Values[0]).VType, varWord64, 'VType');
+  CheckEqual(VariantToToml(variant(doc)), 'q = 9223372036854775807'#10);
+  inc(q);
+  doc.AddValue('r', q);
+  ExpectRaise(variant(doc), 'integer does not fit in signed 64-bit');
+  {$endif HASQWORD}
+  // a TOML float always has a fraction or an exponent
+  doc.Clear;
+  doc.Init(JSON_TOML, dvObject);
+  d := 1;
+  doc.AddValue('one', d);
+  d := -2.5;
+  doc.AddValue('neg', d);
+  d := 1e100;
+  doc.AddValue('huge', d);
+  d := 0.001;
+  doc.AddValue('tiny', d);
+  d := NaN;
+  doc.AddValue('nan', d);
+  d := Infinity;
+  doc.AddValue('inf', d);
+  d := NegInfinity;
+  doc.AddValue('ninf', d);
+  s := 0.5;
+  doc.AddValue('single', s);
+  c := 3;
+  doc.AddValue('cur', c);
+  c := -0.0001;
+  doc.AddValue('small', c);
+  u := VariantToToml(variant(doc));
+  CheckEqual(u, 'one = 1.0'#10'neg = -2.5'#10'huge = 1E100'#10 +
+    'tiny = 0.001'#10'nan = nan'#10'inf = inf'#10'ninf = -inf'#10 +
+    'single = 0.5'#10'cur = 3.0'#10'small = -0.0001'#10);
+  doc.Clear;
+  TomlToVariant(u, doc);
+  CheckEqual(VariantToToml(variant(doc)), u);
+  // strings and keys are escaped as TOML expects, with DEL not as JSON does
+  doc.Clear;
+  doc.Init(JSON_TOML, dvObject);
+  doc.AddValue('s', RawUtf8ToVariant('a"b\c'#10#9#127#1#127));
+  doc.AddValue('bare-Key_1', 1);
+  doc.AddValue('a.b', 2);
+  doc.AddValue('with space', 3);
+  doc.AddValue('q"', 4);
+  doc.AddValue(#127, 5);
+  v := _ObjFast(['x.y', _ObjFast(['k', 6])]);
+  doc.AddValue('t t', v);
+  u := VariantToToml(variant(doc));
+  CheckEqual(u, 's = "a\"b\\c\n\t\u007F\u0001\u007F"'#10'bare-Key_1 = 1'#10 +
+    '"a.b" = 2'#10'"with space" = 3'#10'"q\"" = 4'#10'"\u007F" = 5'#10 +
+    #10'["t t"]'#10#10'["t t"."x.y"]'#10'k = 6'#10);
+  doc.Clear;
+  TomlToVariant(u, doc);
+  CheckEqual(VariantToToml(variant(doc)), u);
+  CheckEqual(doc.U['s'], 'a"b\c'#10#9#127#1#127);
+end;
+
+type
+  // real-world settings, with nested objects, sets and arrays of objects
+  TTomlSettingsTest = class(TSynJsonFileSettings)
+  protected
+    fProxy: THttpProxyServerSettings;
+    fLines: TRawUtf8DynArray;
+  published
+    property Proxy: THttpProxyServerSettings
+      read fProxy;
+    property Lines: TRawUtf8DynArray
+      read fLines;
+  end;
+
+procedure TTestCoreProcess.TomlSettings;
+var
+  a, b: TTomlSettingsTest;
+  fn: TFileName;
+  toml: RawUtf8;
+begin
+  fn := WorkDir + 'test-settings.toml';
+  DeleteFile(fn);
+  a := TTomlSettingsTest.Create;
+  b := TTomlSettingsTest.Create;
+  try
+    // the .toml extension alone selects TOML for a missing file
+    Check(not a.LoadFromFile(fn));
+    Check(fsoWriteToml in a.SettingsOptions);
+    a.Proxy.Server.Port := '809';
+    a.Proxy.Server.Options := [psoReusePort, psoDisableGzip];
+    a.Proxy.AddProxy('http://ftp.debian.org', '/debian');
+    a.Proxy.AddProxy('http://ftp.ubuntu.org', '/ubuntu');
+    AddRawUtf8(a.fLines, 'one=1');
+    Check(a.SaveIfNeeded);
+    toml := RawUtf8FromFile(fn);
+    Check(PosEx('[Proxy.Server.Log]', toml) > 0, 'nested table');
+    Check(PosEx('[[Proxy.Url]]', toml) > 0, 'array of tables');
+    Check(PosEx('Options = ["psoReusePort", "psoDisableGzip"]', toml) > 0,
+      'set as an array of text, with no comment');
+    Check(not a.SaveIfNeeded, 'unchanged');
+    // read back from the file as the same settings, with no rewrite needed
+    Check(b.LoadFromFile(fn));
+    Check(fsoWriteToml in b.SettingsOptions);
+    CheckEqual(b.Proxy.Server.Port, '809');
+    Check(b.Proxy.Server.Options = a.Proxy.Server.Options);
+    CheckEqual(length(b.Proxy.Url), 2);
+    CheckEqual(RawUtf8ArrayToCsv(b.Lines), 'one=1');
+    CheckEqual(ObjectToJson(b), ObjectToJson(a));
+    Check(not b.SaveIfNeeded, 'loaded content is the saved content');
+    b.Proxy.Server.Port := '810';
+    Check(b.SaveIfNeeded);
+    Check(PosEx('Port = "810"', RawUtf8FromFile(fn)) > 0);
+  finally
+    b.Free;
+    a.Free;
+    DeleteFile(fn);
+  end;
+  a := TTomlSettingsTest.Create;
+  try
+    Check(not a.LoadFromTomlText('[Proxy.Server'#10'Port = "811"'));
+    Check(not (fsoWriteToml in a.SettingsOptions), 'invalid TOML');
+    Check(a.LoadFromTomlText('[Proxy.Server]'#10'Port = "811"'));
+    CheckEqual(a.Proxy.Server.Port, '811');
+    Check(fsoWriteToml in a.SettingsOptions);
+  finally
+    a.Free;
+  end;
+end;
+
+type
+  TSettingsFileTest = class(TSynJsonFileSettings)
+  protected
+    fPort: integer;
+    fName: RawUtf8;
+    fRejectLoad: boolean;
+    function AfterLoad(const aText: RawUtf8): boolean; override;
+  published
+    property Port: integer
+      read fPort write fPort;
+    property Name: RawUtf8
+      read fName write fName;
+  end;
+
+  TIniRule = class(TSynPersistent)
+  protected
+    fName: RawUtf8;
+    fInfo: RawUtf8;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property Info: RawUtf8
+      read fInfo write fInfo;
+  end;
+  TIniRuleObjArray = array of TIniRule;
+
+  TIniRoute = class(TSynAutoCreateFields)
+  protected
+    fName: RawUtf8;
+    fFirst: TIniRule;
+    fRules: TIniRuleObjArray;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property First: TIniRule
+      read fFirst;
+    property Rules: TIniRuleObjArray
+      read fRules;
+  end;
+  TIniRouteObjArray = array of TIniRoute;
+
+  TIniRulesTest = class(TSynJsonFileSettings)
+  protected
+    fRules: TIniRuleObjArray;
+  published
+    property Rules: TIniRuleObjArray
+      read fRules;
+  end;
+
+  TIniRoutesTest = class(TIniRulesTest)
+  protected
+    fName: RawUtf8;
+    fRoutes: TIniRouteObjArray;
+    fDefault: TIniRoute;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property Routes: TIniRouteObjArray
+      read fRoutes;
+    property Default: TIniRoute
+      read fDefault;
+  end;
+
+function TSettingsFileTest.AfterLoad(const aText: RawUtf8): boolean;
+begin
+  if fRejectLoad then
+    result := false
+  else
+    result := inherited AfterLoad(aText);
+end;
+
+procedure TTestCoreProcess.SettingsFiles;
+const
+  BADJSON = '{"Port":8080,"Name":"edited by hand}';
+  GOODJSON = '{"Port":8080,"Name":"edited by hand"}';
+  BADYAML = 'Port: 8080'#10'Name: [edited by hand';
+  GOODYAML = 'Port: 8080'#10'Name: edited by hand'#10;
+
+  procedure CheckFile(const Ext: TFileName; const Invalid, Valid: RawUtf8);
+  var
+    a: TSettingsFileTest;
+    fn: TFileName;
+    bom: RawUtf8;
+
+    procedure RejectLoad;
+    var
+      bak: boolean;
+    begin
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        Check(not a.LoadFromFile(fn));
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
+    end;
+
+  begin
+    fn := TemporaryFileName(WorkDir, 'test-settings-load', Ext);
+    a := TSettingsFileTest.Create;
+    try
+      a.Port := 80;
+      if Ext = 'ini' then
+      begin
+        Check(FileFromString('[Other]'#10'Name=keep', fn));
+        RejectLoad; // no [Main] yet
+        Check(a.SaveIfNeeded, 'add missing INI section');
+        CheckEqual(FindIniEntry(RawUtf8FromFile(fn), 'Other', 'Name'), 'keep');
+        Check(a.LoadFromFile(fn));
+        CheckEqual(a.Port, 80);
+        Check(FileFromString('[Other]'#10'Name=keep'#10'[Main'#10'Port=81', fn));
+        RejectLoad;
+        Check(not a.SaveIfNeeded, 'malformed INI header');
+        CheckEqual(StringFromFile(fn), '[Other]'#10'Name=keep'#10'[Main'#10'Port=81');
+        Check(FileFromString('[Name]'#10'a'#10'b'#10'[Main]'#10, fn));
+        a.fRejectLoad := true;
+        RejectLoad;
+        Check(not a.SaveIfNeeded, 'rejected with a void INI section');
+        a.fRejectLoad := false;
+      end;
+      if Ext = 'toml' then
+        a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
+      Check(FileFromString(Invalid, fn));
+      RejectLoad;
+      if Ext = 'toml' then
+        Check(a.SettingsOptions = [fsoWriteToml], 'explicit TOML format');
+      Check(not (fsoDisableSaveIfNeeded in a.SettingsOptions));
+      a.Port := 81;
+      Check(not a.SaveIfNeeded);
+      Check(not a.SaveIfNeeded);
+      CheckEqual(StringFromFile(fn), Invalid, 'keep invalid file');
+      // an application-level validation failure must protect the file too
+      Check(FileFromString(Valid, fn));
+      a.fRejectLoad := true;
+      RejectLoad;
+      Check(not a.SaveIfNeeded);
+      CheckEqual(StringFromFile(fn), Valid, 'keep rejected file');
+      // a successful reload re-enables saving
+      a.fRejectLoad := false;
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 8080);
+      a.Port := 8081;
+      Check(a.SaveIfNeeded);
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 8081);
+      // a subsequent missing file also re-enables saving
+      Check(FileFromString(Invalid, fn));
+      RejectLoad;
+      DeleteFile(fn);
+      RejectLoad;
+      a.Port := 80;
+      Check(a.SaveIfNeeded);
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 80);
+      // an existing empty file must remain writable
+      Check(FileFromString(Invalid, fn));
+      RejectLoad;
+      Check(FileFromString('', fn));
+      if Ext = 'toml' then
+      begin
+        a.fRejectLoad := true;
+        RejectLoad;
+        Check(not a.SaveIfNeeded, 'empty TOML rejected by AfterLoad');
+        CheckEqual(FileSize(fn), 0);
+        a.fRejectLoad := false;
+      end;
+      Check(a.LoadFromFile(fn) = (Ext = 'toml'));
+      a.Port := 82;
+      Check(a.SaveIfNeeded);
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 82);
+      if Ext = 'toml' then
+      begin
+        a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
+        Check(a.LoadFromTomlText('Port = 83'));
+        Check(a.SettingsOptions = [fsoWriteToml]);
+        Check(a.SaveIfNeeded);
+        Check(TomlToJson(RawUtf8FromFile(fn)) <> '');
+      end;
+      // BOM-only non-empty file: do not mistake it for a missing file
+      bom := RawBytes([$ef, $bb, $bf]);
+      Check(FileFromString(bom, fn));
+      RejectLoad;
+      Check(not a.SaveIfNeeded);
+      CheckEqual(StringFromFile(fn), bom);
+    finally
+      a.Free;
+      DeleteFile(fn);
+    end;
+  end;
+
+  procedure CheckIniArrays;
+  var
+    a: TIniRoutesTest;
+    b: TIniRulesTest;
+    fn: TFileName;
+    ini: RawUtf8;
+
+    procedure Load(const Expected: RawUtf8);
+    begin
+      a.Free;
+      a := TIniRoutesTest.Create;
+      Check(a.LoadFromFile(fn));
+      a.Name := TrimRight(a.Name); // as ObjectToIni() with multi-line text
+      CheckEqual(ObjectToJson(a, [woDontStoreVoid]), Expected);
+    end;
+
+    procedure SaveAndLoad(const Expected: RawUtf8);
+    begin
+      Check(a.SaveIfNeeded, 'save');
+      Check(not a.SaveIfNeeded, 'saved');
+      Load(Expected);
+      Check(not a.SaveIfNeeded, 'loaded');
+    end;
+
+    procedure AddRule(var Rules: TIniRuleObjArray; const Name: RawUtf8);
+    var
+      rule: TIniRule;
+    begin
+      rule := TIniRule.Create;
+      rule.Name := Name;
+      ObjArrayAdd(Rules, rule);
+    end;
+
+    procedure AddRoute(const Name: RawUtf8);
+    var
+      route: TIniRoute;
+    begin
+      route := TIniRoute.Create;
+      route.Name := Name;
+      ObjArrayAdd(a.fRoutes, route);
+    end;
+
+    function Entry(const Section, Name: RawUtf8): RawUtf8;
+    begin
+      result := FindIniEntry(RawUtf8FromFile(fn), Section, Name);
+    end;
+
+  begin
+    Rtti.RegisterObjArrays([
+      TypeInfo(TIniRuleObjArray), TIniRule,
+      TypeInfo(TIniRouteObjArray), TIniRoute]);
+    fn := TemporaryFileName(WorkDir, 'test-settings-arrays', 'ini');
+    a := nil;
+    b := nil;
+    try
+      // sections named by hand should be updated, not duplicated
+      Check(FileFromString('[Routes-my.name]'#10'Name=1'#10'[Main]'#10 +
+        '[Routes two]'#10'Name=2'#10'[Routes-notes]'#10'Text=keep'#10 +
+        '[Rules-main]'#10'Name=m'#10'[Default]'#10'Name=def'#10 +
+        '[Default.Rules-x]'#10'; comment'#10'Name=x'#10'Info='#10, fn));
+      Load('{"Rules":[{"Name":"m"}],"Routes":[{"Name":"1"},{"Name":"2"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"x"}]}}');
+      a.Routes[1].Name := '2b';
+      a.Default.Rules[0].Name := 'y';
+      SaveAndLoad('{"Rules":[{"Name":"m"}],' +
+        '"Routes":[{"Name":"1"},{"Name":"2b"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"y"}]}}');
+      CheckEqual(Entry('Routes two', 'Name'), '2b');
+      CheckEqual(GetSectionContent(RawUtf8FromFile(fn), 'Default.Rules-x'),
+        '; comment'#10'Name=y'#10'Info='#10);
+      // the items of a nested array are not items of the main array
+      ObjArrayClear(a.fRules);
+      AddRule(a.Routes[0].fRules, 'r1');
+      AddRule(a.Routes[0].fRules, 'r2');
+      SaveAndLoad(
+        '{"Routes":[{"Name":"1","Rules":[{"Name":"r1"},{"Name":"r2"}]},' +
+        '{"Name":"2b"}],"Default":{"Name":"def","Rules":[{"Name":"y"}]}}');
+      // removed items should not come back, nor their nested items
+      ObjArrayDelete(a.Routes[0].fRules, 0);
+      ObjArrayClear(a.Default.fRules);
+      SaveAndLoad('{"Routes":[{"Name":"1","Rules":[{"Name":"r2"}]},' +
+        '{"Name":"2b"}],"Default":{"Name":"def"}}');
+      ObjArrayDelete(a.fRoutes, 0);
+      AddRule(a.Routes[0].fRules, 'r3');
+      a.Routes[0].First.Name := 'c'#10'd'; // multi-line text in its own section
+      AddRule(a.Default.fRules, 'z');
+      SaveAndLoad('{"Routes":[{"Name":"2b","First":{"Name":"c\nd\n\n"},' +
+        '"Rules":[{"Name":"r3"}]}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      ObjArrayClear(a.fRoutes);
+      SaveAndLoad('{"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      AddRoute('new');
+      SaveAndLoad('{"Routes":[{"Name":"new"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      CheckEqual(Entry('Routes-notes', 'Text'), 'keep');
+      // the nested object has its own Name, even if the main one is multi-line
+      a.Name := 'a'#10'b';
+      SaveAndLoad('{"Name":"a\nb","Routes":[{"Name":"new"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      // [Default.Info] if [Default.First] is stored as First.Name=
+      a.Default.First.Info := 'e'#10'f';
+      Check(FileFromString(ObjectToIni(a, 'Main', [], 0,
+        [ifClassValue, ifMultiLineSections, ifArraySection]), fn));
+      Load('{"Name":"a\nb","Routes":[{"Name":"new"}],"Default":' +
+        '{"Name":"def","First":{"Info":"e\nf\n\n"},"Rules":[{"Name":"z"}]}}');
+      // inlined JSON is replaced by its own sections
+      Check(FileFromString(
+        '[Main]'#10'Routes=[{"Name":"6"},{"Name":"7"}]'#10, fn));
+      Load('{"Routes":[{"Name":"6"},{"Name":"7"}]}');
+      SaveAndLoad('{"Routes":[{"Name":"6"},{"Name":"7"}]}');
+      // keep any section which was not loaded: here [Default] is missing
+      Check(FileFromString('[Main]'#10'[Routes-one]'#10'Name=1'#10 +
+        '[Default.Rules-x]'#10'Name=x'#10'Info='#10, fn));
+      Load('{"Routes":[{"Name":"1"}]}');
+      a.Routes[0].Name := '1b';
+      Check(a.SaveIfNeeded);
+      a.Routes[0].Name := '1c';
+      SaveAndLoad('{"Routes":[{"Name":"1c"}],' +
+        '"Default":{"Rules":[{"Name":"x"}]}}');
+      // [Main] is void when there is only an array with no item
+      DeleteFile(fn);
+      b := TIniRulesTest.Create;
+      Check(not b.LoadFromFile(fn));
+      Check(b.SaveIfNeeded);
+      Check(b.LoadFromFile(fn), 'void');
+      Check(FileFromString(
+        RawUtf8FromFile(fn) + '[Other]'#10'Name=keep'#10, fn));
+      Check(b.LoadFromFile(fn), 'void with other sections');
+      AddRule(b.fRules, 'first');
+      Check(b.SaveIfNeeded);
+      ObjArrayClear(b.fRules);
+      Check(b.LoadFromFile(fn));
+      CheckEqual(ObjectToJson(b, [woDontStoreVoid]),
+        '{"Rules":[{"Name":"first"}]}');
+      CheckEqual(Entry('Other', 'Name'), 'keep');
+      Check(FileFromString('[Main]'#10'unknown=1'#10, fn));
+      Check(not b.LoadFromFile(fn), 'not void');
+    finally
+      b.Free;
+      a.Free;
+      DeleteFile(fn);
+    end;
+    ini := '[a]'#10'[b]'#10'c=1'#10;
+    Check(not DeleteSection(ini, 'a', {header=}false), 'already void');
+    Check(DeleteSection(ini, 'a'), 'void first section');
+    CheckEqual(ini, '[b]'#10'c=1'#10);
+  end;
+
+var
+  s: TSettingsFileTest;
+begin
+  CheckIniArrays;
+  // loading must not overwrite the original file
+  CheckFile('json', BADJSON, GOODJSON);
+  CheckFile('jsonc', BADJSON, GOODJSON);
+  CheckFile('json5', BADJSON, GOODJSON);
+  CheckFile('hjson', BADJSON, GOODJSON);
+  CheckFile('yaml', BADYAML, GOODYAML);
+  CheckFile('yml', BADYAML, GOODYAML);
+  CheckFile('toml', 'Port = 8080'#10'Name = "edited by hand',
+    'Port = 8080'#10'Name = "edited by hand"'#10);
+  CheckFile('ini', '[Main'#10'Port=8080',
+    '[Main]'#10'Port=8080'#10'Name=edited by hand'#10);
+  CheckFile('cfg', BADJSON, GOODJSON); // fallback format detection
+  // a missing value must not take the next setting as its value
+  CheckFile('hjson', 'Port: 8080'#10'Name'#10'Other: 1'#10, GOODJSON);
+  CheckFile('json5', '{Port:8080,Name,Other:1}', GOODJSON);
+  // an invalid content must not be partially loaded
+  s := TSettingsFileTest.Create;
+  try
+    s.Port := 80;
+    Check(not s.LoadFromJsonText('{Port:8080,Name:}'));
+    CheckEqual(s.Port, 80, 'partial load');
+  finally
+    s.Free;
+  end;
+end;
+
+// convert a TOML date/time into its toml-test normalized text and type name
+function TomlTestDate(const Text: RawUtf8; out Kind: RawUtf8): RawUtf8;
+var
+  t, f, e: PtrInt;
+begin
+  FastSetString(result, pointer(Text), length(Text)); // private copy
+  t := 1;
+  if (length(result) >= 10) and
+     (result[5] = '-') then
+    if length(result) = 10 then
+    begin
+      Kind := 'date-local';
+      exit;
+    end
+    else
+    begin
+      result[11] := 'T'; // from t or a space
+      t := 12;
+      Kind := 'datetime-local';
+    end
+  else
+    Kind := 'time-local';
+  if (length(result) < t + 5) or
+     (result[t + 5] <> ':') then
+    insert(':00', result, t + 5); // seconds are optional since TOML 1.1
+  f := t + 8;
+  if (f <= length(result)) and
+     (result[f] = '.') then
+  begin
+    e := f + 1;
+    while (e <= length(result)) and
+          (result[e] in ['0' .. '9']) do
+      inc(e);
+    t := e;
+    while result[t - 1] = '0' do
+      dec(t); // .600 and .6 are the same
+    if result[t - 1] = '.' then
+      dec(t);
+    delete(result, t, e - t);
+    f := t;
+  end;
+  if f > length(result) then
+    exit;
+  Kind := 'datetime';
+  if result[f] = 'z' then
+    result[f] := 'Z';
+end;
+
+// compare the JSON of a toml-test expectation with our own TDocVariant
+function TomlTestMatch(const Expected, Actual: variant): boolean;
+var
+  e, a: PDocVariantData;
+  v: PVarData;
+  i, ndx: PtrInt;
+  typ, val, kind, kind2: RawUtf8;
+  d, x: double;
+  err: integer;
+  tmp: ShortString;
+  fn: TFloatNan;
+begin
+  result := false;
+  if not _Safe(Expected, e) then
+    exit; // toml-test files only have objects and arrays
+  if e^.IsArray then
+  begin
+    if not _Safe(Actual, a) or
+       not a^.IsArray or
+       (a^.Count <> e^.Count) then
+      exit;
+    for i := 0 to e^.Count - 1 do
+      if not TomlTestMatch(e^.Values[i], a^.Values[i]) then
+        exit;
+    result := true;
+    exit;
+  end;
+  if (e^.Count = 2) and
+     (TVarData(e^.Values[0]).VType = varString) and
+     (TVarData(e^.Values[1]).VType = varString) and
+     (e^.Names[0] = 'type') and
+     (e^.Names[1] = 'value') then
+  begin
+    // a value is stored as {"type":"integer","value":"42"}
+    typ := RawUtf8(TVarData(e^.Values[0]).VAny);
+    val := RawUtf8(TVarData(e^.Values[1]).VAny);
+    v := @Actual;
+    while v^.VType = varVariantByRef do
+      v := v^.VPointer;
+    if typ = 'string' then
+      result := (v^.VType = varString) and
+                (RawUtf8(v^.VAny) = val)
+    else if typ = 'integer' then
+      if v^.VType = varInteger then
+        result := Int32ToUtf8(v^.VInteger) = val
+      else
+        result := (v^.VType = varInt64) and
+                  (Int64ToUtf8(v^.VInt64) = val)
+    else if typ = 'bool' then
+      result := (v^.VType = varBoolean) and
+                (val = BOOL_UTF8[v^.VBoolean])
+    else if typ = 'float' then
+    begin
+      if v^.VType = varCurrency then
+        d := v^.VCurrency
+      else if v^.VType = varDouble then
+        d := v^.VDouble
+      else
+        exit;
+      DoubleToShort(@tmp, d);
+      fn := ShortToFloatNan(tmp); // comparing nan may raise EInvalidOp
+      if (val = 'nan') or
+         (val = '+nan') or
+         (val = '-nan') then
+        result := fn = fnNan
+      else if (val = 'inf') or
+              (val = '+inf') then
+        result := fn = fnInf
+      else if val = '-inf' then
+        result := fn = fnNegInf
+      else if fn = fnNumber then
+      begin
+        x := GetExtended(pointer(val), err);
+        result := (err = 0) and
+                  ((d = x) or
+                   (Abs(d - x) <= Abs(x) * 1E-15));
+      end;
+    end
+    else
+      // datetime datetime-local date-local time-local are kept as text
+      result := (v^.VType = varString) and
+                (TomlTestDate(RawUtf8(v^.VAny), kind) =
+                   TomlTestDate(val, kind2)) and
+                (kind = typ) and
+                (kind2 = typ);
+    exit;
+  end;
+  if not _Safe(Actual, a) or
+     not a^.IsObject or
+     (a^.Count <> e^.Count) then
+    exit;
+  for i := 0 to e^.Count - 1 do
+  begin
+    ndx := a^.GetValueIndex(pointer(e^.Names[i]), length(e^.Names[i]),
+      {casesensitive=}true);
+    if (ndx < 0) or
+       not TomlTestMatch(e^.Values[i], a^.Values[ndx]) then
+      exit;
+  end;
+  result := true;
+end;
+
+procedure TTestCoreProcess.TomlConformance;
+const
+  // https://github.com/toml-lang/toml-test at a fixed commit of 2026-10-27
+  TOMLTEST = '96fd088448ec0f4d9f061c730ed7854399c46faf';
+  // invalid/*.toml files which are accepted, since date/time values are only
+  // recognized by their first characters, then stored as text with no check
+  TOMLTEST_ACCEPTED =
+    'datetime/day-zero datetime/feb-29 datetime/feb-30 datetime/hour-over ' +
+    'datetime/mday-over datetime/mday-under datetime/minute-over ' +
+    'datetime/month-over datetime/month-under datetime/no-date-time-sep ' +
+    'datetime/no-leads datetime/no-leads-month datetime/no-leads-with-milli ' +
+    'datetime/no-mins datetime/no-t datetime/offset-minus-minute-1digit ' +
+    'datetime/offset-minus-no-hour-minute ' +
+    'datetime/offset-minus-no-hour-minute-sep ' +
+    'datetime/offset-minus-no-minute ' +
+    'datetime/offset-overflow-hour datetime/offset-overflow-minute ' +
+    'datetime/offset-plus-minute-1digit ' +
+    'datetime/offset-plus-no-hour-minute ' +
+    'datetime/offset-plus-no-hour-minute-sep datetime/offset-plus-no-minute ' +
+    'datetime/second-over datetime/second-trailing-dot ' +
+    'datetime/second-trailing-dotz datetime/time-no-leads ' +
+    'local-date/day-1digit local-date/feb-29 local-date/feb-30 ' +
+    'local-date/mday-over local-date/mday-under local-date/month-over ' +
+    'local-date/month-under local-date/no-leads ' +
+    'local-date/no-leads-with-milli local-date/trailing-t ' +
+    'local-date/with-timezone-offset-01 local-date/with-timezone-offset-02 ' +
+    'local-datetime/feb-29 local-datetime/feb-30 local-datetime/hour-over ' +
+    'local-datetime/mday-over local-datetime/mday-under ' +
+    'local-datetime/minute-over local-datetime/month-over ' +
+    'local-datetime/month-under local-datetime/no-leads ' +
+    'local-datetime/no-leads-with-milli local-datetime/no-mins ' +
+    'local-datetime/no-t local-datetime/second-over ' +
+    'local-datetime/time-no-leads ' +
+    'local-time/hour-over local-time/minute-over local-time/second-over ' +
+    'local-time/time-no-leads-02 local-time/trailing-dot ' +
+    'local-time/trailing-dotdot local-time/with-timezone-offset-01 ' +
+    'local-time/with-timezone-offset-02 ';
+  // valid/*.toml files which are refused, since a TDocVariant has no "" name
+  TOMLTEST_VOIDKEY =
+    'key/dotted-empty key/empty-01 key/empty-02 key/empty-03 key/empty-04 ' +
+    'key/empty-05 table/array-empty-name table/empty-name ';
+var
+  zipdata, bin: RawByteString;
+  zip: TZipRead;
+  tests: TFileName;
+  list, name, toml, toml2, json, msg, accepted, voidkey: RawUtf8;
+  p: PUtf8Char;
+  i: PtrInt;
+  doc, doc2, expected: TDocVariantData;
+  valid, invalid: integer;
+  bak: boolean;
+begin
+  // direct link, since github.com/toml-lang/toml-test/archive is a 302
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    zipdata := DownloadFile('https://codeload.github.com/toml-lang/toml-test/' +
+      'zip/' + TOMLTEST, 'toml-test-96fd088.zip');
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+  end;
+  if zipdata = '' then
+    exit; // no Internet access: the above tests should be enough
+  valid := 0;
+  invalid := 0;
+  zip := TZipRead.Create(pointer(zipdata), length(zipdata));
+  try
+    if not Check(zip.Count > 1000, 'toml-test zip') then
+      exit;
+    // all files are within the same 'toml-test-<commit>' root folder
+    tests := zip.Entry[0].zipName;
+    i := 1;
+    while (i <= length(tests)) and
+          (tests[i] <> '/') and
+          (tests[i] <> '\') do
+      inc(i);
+    SetLength(tests, i);
+    tests := tests + 'tests/';
+    // the reference list of all TOML 1.1.0 files
+    bin := zip.UnZip(tests + 'files-toml-1.1.0');
+    if not Check(bin <> '', 'files-toml-1.1.0') then
+      exit;
+    FastSetString(list, pointer(bin), length(bin));
+    p := pointer(list);
+    while p <> nil do
+    begin
+      name := GetNextLine(p, p);
+      if not EndWith(name, '.TOML') then
+        continue;
+      bin := zip.UnZip(tests + Utf8ToString(name));
+      FastSetString(toml, pointer(bin), length(bin)); // no code page involved
+      if IdemPChar(pointer(name), 'INVALID/') then
+      begin
+        inc(invalid);
+        if TryTomlToVariant(toml, doc) then
+          Append(accepted, [copy(name, 9, length(name) - 13), ' ']);
+        continue;
+      end;
+      inc(valid);
+      if not TryTomlToVariant(toml, doc, JSON_TOML, @msg) then
+      begin
+        if EndWith(msg, 'KEY IS NOT SUPPORTED') then
+          Append(voidkey, [copy(name, 7, length(name) - 11), ' '])
+        else
+          CheckUtf8(false, '% = %', [name, msg]);
+        continue;
+      end;
+      // the expected content is in the .json file of the same name
+      SetLength(name, length(name) - 4);
+      bin := zip.UnZip(tests + Utf8ToString(name) + 'json');
+      FastSetString(json, pointer(bin), length(bin));
+      if not CheckUtf8(expected.InitJson(json, JSON_TOML),
+               'json %', [name]) then
+        continue;
+      CheckUtf8(TomlTestMatch(variant(expected), variant(doc)),
+        'content of %', [name]);
+      // our own TOML output should be read back as the same content
+      toml2 := VariantToToml(variant(doc));
+      if CheckUtf8(TryTomlToVariant(toml2, doc2), 'read back %', [name]) then
+        CheckUtf8(TomlTestMatch(variant(expected), variant(doc2)),
+          'round trip of %', [name]);
+      expected.Clear;
+    end;
+  finally
+    zip.Free;
+  end;
+  CheckEqual(valid, 218, 'valid');
+  CheckEqual(invalid, 502, 'invalid');
+  CheckEqual(accepted, TOMLTEST_ACCEPTED, 'accepted invalid');
+  CheckEqual(voidkey, TOMLTEST_VOIDKEY, 'void key');
 end;
 
 procedure TTestCoreProcess._XML;
@@ -10286,6 +13007,16 @@ begin
     '<a>&#x110000;</a>');
   XmlExpectRaise(xpeUnexpectedEndTag, 'lone end tag',
     '</a>');
+  XmlExpectRaise(xpeWrongEndTag, 'shorter end tag',
+    '<ab></a>');
+  XmlExpectRaise(xpeWrongEndTag, 'longer end tag',
+    '<a></ab>');
+  XmlExpectRaise(xpeWrongEndTag, 'end tag with namespace',
+    '<a></ns:a>');
+  XmlExpectRaise(xpeEofEndTag, 'end tag with attribute',
+    '<a></a b>');
+  XmlExpectRaise(xpeEofEndTag, 'truncated end tag',
+    '<a></a');
   XmlExpectRaise(xpeEofInComment, 'eof in comment',
     '<a><!-- x</a>');
   XmlExpectRaise(xpeEofInCdata, 'eof in cdata',
@@ -10316,10 +13047,11 @@ end;
 procedure TTestCoreProcess.XmlSaxBoundaries;
 var
   p: TXmlParser;
-  deep, u, v, s: RawUtf8;
+  deep, bom, u, v, s: RawUtf8;
   i, n: PtrInt;
   maxcp: RawUtf8;
   buf: array[0..7] of AnsiChar;
+  raw: PUtf8Char;
 
   procedure Scan(var x: TXmlParser; len: PtrInt; const Context: string);
   // consume all tokens of an already Init-ed parser, checking that no
@@ -10582,22 +13314,51 @@ begin
   NoTerm(' ', 'single blank');
   // 3 bytes is the exact length at which Init() checks for a leading UTF-8
   // BOM, and it must not read a 4th byte to do so
+  bom := RawBytes([$ef, $bb, $bf]);
   NoTerm('   ', '3 blanks');
-  NoTerm(#$ef#$bb#$bf, 'BOM only');
-  NoTerm(#$ef#$bb#$bf'<a/>', 'BOM then element');
-  NoTerm(#$ef#$bb, '2 bytes of a BOM');
-  NoTerm(#$ef, '1 byte of a BOM');
+  NoTerm(bom, 'BOM only');
+  NoTerm(Join([bom, '<a/>']), 'BOM then element');
+  SetLength(bom, 2);
+  NoTerm(bom, '2 bytes of a BOM');
+  SetLength(bom, 1);
+  NoTerm(bom, '1 byte of a BOM');
   NoTerm('<a/>'#13#10, 'crlf');
   NoTerm('<a></a><![CDATA[x]]>', 'cdata');
   NoTerm('<a/><!-- c -->', 'comment');
   NoTerm('<a b="c"/>', 'attribute');
   NoTerm('<a>&amp;</a>', 'entity');
   NoTerm(XML1, 'xml1');
+  // 6. end tags are compared in place with the name of the current element
+  ExpectOk('end tag blank', '<a></a >');
+  ExpectOk('end tag lf', '<a></a'#10'>');
+  ExpectOk('end tag namespace', '<ns:a></ns:a>');
+  ExpectOk('end tag stripped', '<ns:a></a>', [xpoStripNamespacePrefix]);
+  ExpectOk('end tag stripped 2', '<a></ns:a>', [xpoStripNamespacePrefix]);
+  NoTerm('<a><bc></bc ></a>', 'end tags');
+  // a truncated end tag shorter than the current element name should not be
+  // compared past the end of the input
+  raw := GetmemDualAccessPagesLock('<abc></a');
+  if Check(raw <> nil, 'GetmemDualAccessPagesLock') then
+  try
+    // also exercise ByteScanIndex() at the protected-page boundary
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('a')), 1);
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('/')), 6);
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('z')), -1);
+    CheckEqual(ByteScanIndex(pointer(raw + 7), 1, ord('a')), 0);
+    p.Init(raw, 8, [xpoNoException]);
+    repeat
+    until p.ParseNext in [xtEof, xtError];
+    Check(p.LastError = xpeEofEndTag, 'truncated end tag');
+  finally
+    GetmemDualAccessPagesUnLock;
+  end;
 end;
 
 procedure TTestCoreProcess.XmlToVariant;
 var
   doc: variant;
+  deep, xml: RawUtf8;
+  i: integer;
 begin
   // plain string value for text-only elements
   CheckEqual(XmlToJson('<a>hello</a>'), '{"a":"hello"}');
@@ -10631,6 +13392,11 @@ begin
   // XML declaration and comments are ignored
   CheckEqual(XmlToJson(XMLUTF8_HEADER + '<a><!-- c --><b>1</b></a>'),
     '{"a":{"b":"1"}}');
+  // whitespace after the root element, e.g. a file ending with a line feed
+  CheckEqual(XmlToJson('<a>1</a>'#10), '{"a":"1"}');
+  CheckEqual(XmlToJson('<a>1</a><!-- c -->'#13#10#9' '), '{"a":"1"}');
+  CheckEqual(XmlToJson('<a>1</a>'#10, [xpoKeepWhiteSpace]),
+    '{"a":"1","#text":"\n"}');
   // namespace prefixes kept by default, stripped on request
   CheckEqual(XmlToJson('<s:e><s:b>x</s:b></s:e>'),
     '{"s:e":{"s:b":"x"}}');
@@ -10717,6 +13483,23 @@ begin
   CheckEqual(JsonToXml('{"a":[]}', '', '', JXO_ENABLED), '');
   CheckEqual(VariantToXml(_Json('{}'), ''), '');
   CheckEqual(JsonToXml('{"a":{"b":{}}}', '', '', JXO_ENABLED), '<a><b></b></a>');
+  // independently bound the recursive JSON-to-XML conversion to 501 containers
+  deep := '1';
+  for i := 1 to 501 do
+    deep := Join(['{"a":', deep, '}']);
+  xml := JsonToXml(deep, '');
+  CheckHash(xml, $189D2B97, 'xml deep');
+  CheckEqual(length(xml), 501 * 7 + 1, '501 objects');
+  CheckEqual(JsonToXml('{"a":' + deep + '}', 'header', '<root>'), '',
+    '502 objects'); // no partial XML, not even a header
+  deep := RawUtf8OfChar('[', 501) + '1' + RawUtf8OfChar(']', 501);
+  CheckEqual(length(JsonToXml(deep, '')), 501 * 7 + 1, '501 arrays');
+  CheckEqual(JsonToXml('[' + deep + ']', 'header'), '', '502 arrays');
+  CheckEqual(JsonToXml('{"a":' + deep + '}', 'header'), '', 'mixed depth');
+  CheckEqual(JsonToXml('{"a":{"#text":' + deep + '}}', 'header', '', JXO_ENABLED),
+    '', 'nested text');
+  CheckEqual(JsonToXml('{"a":{"@skip":[' + deep + ']}}', 'header', '', JXO_ENABLED),
+    '', 'invalid skipped attribute');
   // jxoSelfClosed writes '<name/>' for elements with no text nor sub-element
   CheckEqual(JsonToXml('{"a":""}', '', '', JXO_SHORT), '<a/>');
   CheckEqual(JsonToXml('{"a":null}', '', '', JXO_SHORT), '<a/>');
@@ -10989,17 +13772,6 @@ begin
         Active := -1;
       end;
   end;
-end;
-
-function RawBytes(const Bytes: array of byte): RawUtf8;
-var
-  i: PtrInt;
-  p: PByteArray;
-begin
-  // avoid Delphi re-encoding non-ASCII character literals as UTF-8
-  p := FastSetString(result, length(Bytes));
-  for i := 0 to high(Bytes) do
-    p[i] := Bytes[i];
 end;
 
 procedure TTestCoreProcess._Tables;
@@ -11458,6 +14230,12 @@ var
     OneCsv('"\x41"', '__rowid,value'#10'1,x41'#10);
     OneCsv('"\u0000"', '__rowid,value'#10'1,?'#10);
     OneCsv('{"":1,"a":2}', '__rowid,a'#10'1,2'#10);
+    // unpaired UTF-16 surrogates follow native decoding (#861)
+    OneCsv('"\ud800"', '__rowid,value'#10'1,?'#10);
+    OneCsv('"\udc00"', '__rowid,value'#10'1,?'#10);
+    OneCsv('"\ud800x"', '__rowid,value'#10'1,?x'#10);
+    OneCsv('"\udc00x"', '__rowid,value'#10'1,?x'#10);
+    OneCsv('{"a":"\ud800","b":1}', '__rowid,a,b'#10'1,?,1'#10);
     // repeated names follow the first occurrence used by native field lookup
     OneCsv('{"a":1,"a":2}', '__rowid,a'#10'1,1'#10);
     OneCsv('{"a":1,"\u0061":2}', '__rowid,a'#10'1,1'#10);
@@ -11542,10 +14320,12 @@ var
     FailJson('NaN');
     FailJson('Infinity');
     FailJson('"\u12"');
-    FailJson('"\ud800"');
-    FailJson('"\udc00"');
     FailJson('"'#0'"');
     FailJson('{}'#0);
+    FailJson('"\ud800');
+    FailJson('"\udc00');
+    FailJson('"\ud800\u12"');
+    FailJson('"\ud800\udc0g"');
     FailJson('"' + RawBytes([$c0, $af]) + '"'); // overlong UTF-8
     FailJson('"' + RawBytes([$ed, $a0, $80]) + '"'); // encoded surrogate
     FailJson('"' + RawBytes([$f4, $90, $80, $80]) + '"'); // beyond U+10FFFF
@@ -13163,6 +15943,7 @@ begin
   Run(ZipEncryption, pointer(2), 'zipcrypt2', true, true);
   Run(ZipEncryption, pointer(3), 'zipcrypt3', true, true);
   Run(ZipEncryption, pointer(4), 'zipcrypt4', true, true);
+  Run(Bzip2, self, 'bzip2', true, true);
   Run(_TAlgoCompress, self, 'TAlgoCompress', true, true);
 end;
 
@@ -13221,9 +16002,15 @@ var
       if CheckFailed(Count = aCount, 'count') then
         exit;
       for i := 0 to Count - 1 do
+      begin
+        if Entry[i].dir64 = nil then
+          CheckEqual(Entry[i].dir^.fileInfo.neededVersion, 20, 'neededVersion')
+        else
+          CheckEqual(Entry[i].dir^.fileInfo.neededVersion, 45, 'neededVersion');
         if Check(RetrieveLocalFileHeader(i, local)) then
           Check(CompareMem(@Entry[i].dir^.fileInfo, @local.fileInfo,
             SizeOf(TFileInfo) - SizeOf(Entry[i].dir^.fileInfo.extraLen)));
+      end;
       i := NameToIndex('REP1\ONE.exe');
       Check(i = 0, '0');
       FillcharFast(info, SizeOf(info), 0);
@@ -13255,7 +16042,7 @@ var
       i := NameToIndex('REP1\twO.exe');
       Check(i = 4, 'unzip8');
       Check(UnZip(i) = Data, 'unzip6');
-      tmpFN := WorkDir + 'mormot2zipformat.tmp';
+      tmpFN := TemporaryFileName(WorkDir, 'mormot2zipformat');
       Check(UnZip('REP1\one.exe', tmpFN, true), 'unzipa');
       //Check(StringFromFile(tmpFN) = Data, 'unzipb');
       Check(SameFileContent(DataFile, tmpFN), 'unzipb');
@@ -13466,7 +16253,6 @@ var
     end;
 
   begin
-    fn := WorkDir + 'datadescriptor-consistency.zip';
     for mode := 0 to 11 do
     begin
       hassig := mode and 1 <> 0;
@@ -13602,6 +16388,8 @@ var
         p := W(p, 0, 2);
         archiveSize := p - PAnsiChar(@tmp);
         Verify(TZipRead.Create(@tmp, archiveSize), bad = 0, false);
+        fn := TemporaryFileName(WorkDir,
+          'datadescriptor-consistency', 'zip');
         Check(FileFromBuffer(@tmp, archiveSize, fn));
         try
           Verify(TZipRead.Create(fn, 0, 0, archiveSize - cdoffs),
@@ -13618,6 +16406,7 @@ var
   mem: QWord;
   json, deleted: TStringDynArray;
   minim: TLastHeader; // a void .zip file is just a void last header (22 bytes)
+  last64: PLastHeader64;
 begin
   if not IsDebuggerPresent then
   begin
@@ -13675,11 +16464,10 @@ begin
   for zip64 := false to true do
   begin
     mem := 1 shl 20 * m; // test with and without TZipRead.fSource
-    FN := WorkDir + 'write';
     if zip64 then
-      FN := FN + '64.zip'
+      FN := TemporaryFileName(WorkDir, 'write64', 'zip')
     else
-      FN := FN + '.zip';
+      FN := TemporaryFileName(WorkDir, 'write', 'zip');
     Prepare(TZipWrite.Create(FN));
     test(TZipRead.Create(FN, 0, 0, mem), 4);
     S := TRawByteStringStream.Create;
@@ -13689,6 +16477,13 @@ begin
       Check(GetMimeContentTypeFromMemory(pointer(S.DataString), length(S.DataString)) = mtZip);
       //FileFromString(S.DataString, FN + 'mem');
       test(TZipRead.Create(pointer(S.DataString), length(S.DataString)), 4);
+      if zip64 then
+      begin
+        last64 := pointer(PAnsiChar(pointer(S.DataString)) + length(S.DataString) -
+          SizeOf(TLastHeader) - SizeOf(TLocator64) - SizeOf(TLastHeader64));
+        CheckEqual(last64^.signature, $06064b50, 'zip64 signature');
+        CheckEqual(last64^.neededVersion, 45, 'zip64 neededVersion');
+      end;
     finally
       S.Free;
     end;
@@ -13723,11 +16518,10 @@ begin
     end;
     test(TZipRead.Create(FN2, 0, 0, mem), 5);
     DeleteFile(FN2);
-    FN2 := WorkDir + 'json';
     if zip64 then
-      FN2 := FN2 + '64.zip'
+      FN2 := TemporaryFileName(WorkDir, 'json64', 'zip')
     else
-      FN2 := FN2 + '.zip';
+      FN2 := TemporaryFileName(WorkDir, 'json', 'zip');
     json := nil;
     deleted := nil;
     with TZipWrite.Create(FN2) do
@@ -14044,7 +16838,10 @@ var
     finally
       S.Free;
     end;
-    FileFromString(zip, zipfn);
+    if zipfn <> '' then
+      DeleteFile(zipfn);
+    zipfn := TemporaryFileName(WorkDir, 'zipcrypt', 'zip');
+    Check(FileFromString(zip, zipfn));
     CheckRead(TZipRead.Create(pointer(zip), length(zip)), enc);
     if enc = zeAes256Gcm then
     begin
@@ -14111,6 +16908,8 @@ var
     if enc = zeAes256Gcm then
     begin
       // Exercise CryptAuthenticate() against a file-backed invalid GCM tag.
+      DeleteFile(zipfn);
+      zipfn := TemporaryFileName(WorkDir, 'zipcrypt', 'zip');
       Check(FileFromString(zip, zipfn), 'AE-3 corrupted file');
       z := TZipRead.Create(zipfn, 0, 0, 1024);
       try
@@ -14142,7 +16941,7 @@ var
     expected: integer;
     crc: cardinal;
   begin
-    fn := WorkDir + 'zip-ae-test-input.bin';
+    fn := TemporaryFileName(WorkDir, 'zip-ae-test-input', 'bin');
     s := TRawByteStringStream.Create;
     try
       w := TZipWrite.Create(s);
@@ -14506,7 +17305,7 @@ var
     finally
       source.Free;
     end;
-    filename := WorkDir + 'ae3-compact.zip';
+    filename := TemporaryFileName(WorkDir, 'ae3-compact', 'zip');
     Check(FileFromString(input, filename), 'AES compact fixture');
     try
       writer := TZipWrite.CreateFromIgnore(filename, ['discard.txt']);
@@ -14554,7 +17353,6 @@ var
   end;
 
 begin
-  zipfn := MakeString([WorkDir, 'zipcrypt', PtrInt(Sender), '.zip']);
   TSynLog.Family.ExceptionIgnoreCurrentThread := true;
   try
     case PtrInt(Sender) of // naive-but-efficient-parallelizing-of-the-poor (TM)
@@ -14651,7 +17449,7 @@ begin
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
-  if FileExists(zipfn) then
+  if (zipfn <> '') and FileExists(zipfn) then
     Check(DeleteFile(zipfn));
 end;
 
@@ -14855,6 +17653,7 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
       s2 := algo.Compress(s);
       Check(s2 <> '');
       Check(algo.Decompress(s2) = t);
+      Check(algo.Decompress(s2, aclSafeSlow) = t);
     end;
     s2 := algo.Decompress(algo.Compress(Raw10K));
     checkUtf8(s2 = Raw10k, 'uncompressible%', [algo]);
@@ -14878,6 +17677,7 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
       s2 := algo.Decompress(t, aclNoCrcFast);
       inc(timedecomp, timer.StopInMicroSec);
       Check(s2 = s, algo.ClassName);
+      Check(algo.Decompress(t) = s, algo.ClassName);
       if (log <> '') and
          (s2 <> s) then
         FileFromString(s2, WorkDir + 'bigTest' + algo.ClassName + '.log');
@@ -14896,7 +17696,22 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
 
 var
   i: PtrInt;
+  h: array[0 .. 3] of byte;
 begin
+  // length-aware raw header parsing (never allocate or decode a body)
+  FillChar(h, SizeOf(h), 0);
+  h[0] := 16;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 0), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 1), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 2), 16);
+  h[1] := $80;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 2), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 3), 0);
+  h[2] := 1;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 4), 32784);
+  CheckEqual(AlgoDeflateFast.AlgoDecompressDestLen(nil, 0), 0);
+  h[0] := $80;
+  CheckEqual(AlgoDeflateFast.AlgoDecompressDestLen(@h, 1), 0);
   CheckEqual(AlgoSynLZ.AlgoID, COMPRESS_SYNLZ);
   CheckEqual(AlgoDeflateFast.AlgoID, COMPRESS_DEFLATEFAST);
   Check(AlgoSynLZ.AlgoName = 'synlz');
@@ -14909,6 +17724,300 @@ begin
   // validate all registered compression classes
   for i := 0 to high(SynCompressAlgos) do
     TestAlgo(SynCompressAlgos[i]);
+end;
+
+const
+  // .bz2 samples created by the bzip2 1.0.8 reference command line tool
+  // - bzip2 -1 of 1 'b' + 2 'c' + 3 'd' + ... + 260 'a', i.e. RLE1 runs
+  BZ_RUNS =
+    '425A6831314159265359B1F10F650000577FFFFFFFFFFFFFFFFFFFFFFFFFFFFF' +
+    'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF840023383515812A2A803F4503F' +
+    'D540FD500000001A1A0000000000001880D00000000000340000D34068F50F53' +
+    '468D1EA3F54F50C83D4D0D0F53D4CD4F4D34D2240000068FFFF5555000000000' +
+    '000000000000000C800000000000000000000000000000000400000000000000' +
+    '06800000000000000340000000000000000000000000000000002525500DFA94' +
+    'D07EA81FAA0034036A00000000001EA0000681A000D0681A0681A321A1EA001A' +
+    '1A681EA001A01A69EA001EA1A1A66A6991EA320082B5DA2D96DB75BEE171B95C' +
+    'EE975BB5DEF179BD5EEF97D8182808E5F606080000000000000000040027FAA7' +
+    '6DC34FF3B0D151920F8D1111F14251D02B7747EA4E861F931B22F408D54D5484' +
+    'ED1AA84B1B67FA9413770E5DBD08D14824E927CA12D781CB56B55BBE7787E4D1' +
+    '608300F6A025D73C4672C5AEDFF47C724B101807B500FADB1D036A8588EA797E' +
+    '6B101809EA807DC16520AE50F1317E7935880C032A02F18ACDC1B6DC723B3E99' +
+    '45880C032A0300FF030983DEB8EE3AFA2C40601950189CC69B66FDC2E7F7BD9F' +
+    '55880C032A01FF3FAC6F9389E9B98E78B10140BA40CD6A7710D9DEAB46CE2496' +
+    '100A05D2068F63BFE669A21AB11EED6100A05D406A21B791507D28CF4484AAC4' +
+    '0601950108DE21C42C5B974EE59620300CA80DF723A7DCE0F93D7F2FD49AC201' +
+    '40BA4086E84434E4F9DBB872F56100A05D2073E1E262BA4DA37ECEA516100A05' +
+    'D2043F79AC6765BFCE4245F2C20140BA40896BE861A4747FEDDCAAC20140BA40' +
+    '8A8C62362DC483A78FD6100A05D20366F1CE22FF0E649ECB2C20300CA80751D1' +
+    'EEE364DE4B7EFE0B04528460195011F232529E6792BF9FE34588CD28113A09FA' +
+    '4072EA45876F1EBE7EC99B2040A413748825EF24DEB128FA55FCB336441E0D06' +
+    '8A426131A8875B9BC4DDECB53A0CBE3B0B0375B658EB551A44FE6F2F93800000' +
+    '000000000000000000011B07FC5DC914E14242C7C43D94';
+  // - bzip2 -9 (one block) and -1 (three blocks) of 25000 'abcdefghij'
+  BZ_PATTERN9 =
+    '425A683931415926535995A770510030D381003FF0200091100300A550C26704' +
+    '9417824A0BD12505F09282C09282C89282D09282D89282FC4941704941317724' +
+    '538509095A770510';
+  BZ_PATTERN1 =
+    '425A68313141592653591ED863B500138701003FF0200070400C029543099C54' +
+    '151E550547AA82A3E54151854151954151A54151B54151FAA0A8E2A0A8E98A0A' +
+    'C9329ACB7D86BDC00138700801FF81000382006014AA184CE2A0A8F150547B54' +
+    '151F2A0A8C2A0A8CAA0A8D2A0A8DAA0A8FD505471505474C50564994D67B229F' +
+    'FF0004E2C0400FFC08001A829509A1814AA1826E521518A42A319A42A3450A8C' +
+    '142A3250A8D142A3650A8FCA151C2854745DC914E1424122297960';
+  // - bzip2 -1 of 'hello', bzip2 -9 of 'world' and of no data
+  BZ_HELLO =
+    '425A68313141592653591931653D00000081000244A000219A68334D07338BB9' +
+    '229C28480C98B29E80';
+  BZ_WORLD =
+    '425A683931415926535959CE7BCB000002018004049080200030CD00C1A4C071' +
+    '7724538509059CE7BCB0';
+  BZ_EMPTY =
+    '425A683917724538509000000000';
+
+procedure TTestCoreCompression.Bzip2(Sender: TObject);
+var
+  runs, pattern, bzruns, bz9, bz1, hello, world, empty, s: RawByteString;
+  i, n: PtrInt;
+  dest: TRawByteStringStream;
+  w: TBzip2Writer;
+  bak: boolean;
+
+  // decode all content with Read(Chunk), from memory or from a TTrickleStream
+  function Decode(const Bz: RawByteString; Chunk: integer;
+    Trickle: integer = 0): RawByteString;
+  var
+    r: TBzip2Reader;
+    src: TStream;
+    tmp: RawByteString;
+    n: integer;
+  begin
+    result := '';
+    src := nil;
+    if Trickle = 0 then
+      r := TBzip2Reader.Create(pointer(Bz), length(Bz))
+    else
+    begin
+      src := TTrickleStream.Create(Bz, Trickle);
+      r := TBzip2Reader.Create(src);
+    end;
+    try
+      SetLength(tmp, Chunk);
+      repeat
+        n := r.Read(pointer(tmp)^, Chunk);
+        Append(result, pointer(tmp), n);
+      until n < Chunk; // less than Count bytes only at the end of the input
+      CheckEqual(r.Read(pointer(tmp)^, Chunk), 0, 'eof');
+      CheckEqual(r.Position, length(result), 'position');
+    finally
+      r.Free;
+      src.Free;
+    end;
+  end;
+
+  // invalid input should raise EAlgoCompress, but never return wrong data
+  function Rejected(const Bz, Expected: RawByteString): boolean;
+  begin
+    result := true;
+    try
+      Check(Decode(Bz, 1 shl 20) = Expected, 'wrong data');
+      result := false;
+    except
+      on EAlgoCompress do
+        ; // any other exception (e.g. EAccessViolation) is a failure
+    end;
+  end;
+
+  procedure Corrupt(const Bz, Expected: RawByteString; BitStep: PtrInt);
+  var
+    i, tested, failed: PtrInt;
+    bad: RawByteString;
+  begin
+    // any truncated input is detected, since the stream ends with its CRC
+    for i := 0 to length(Bz) - 1 do
+      Check(Rejected(copy(Bz, 1, i), ''), 'truncated');
+    // flipped bits: only a few bits (e.g. the final padding) may be unused
+    tested := 0;
+    failed := 0;
+    i := 0;
+    while i < length(Bz) * 8 do
+    begin
+      FastSetRawByteString(bad, pointer(Bz), length(Bz));
+      PByteArray(bad)[i shr 3] := PByteArray(bad)[i shr 3] xor (1 shl (i and 7));
+      inc(tested);
+      if Rejected(bad, Expected) then
+        inc(failed);
+      inc(i, BitStep);
+    end;
+    CheckUtf8(failed > tested shr 1, 'rejected=%/%', [failed, tested]);
+  end;
+
+  // TAlgoCompress header + TAlgoCompressWithNoDestLen varuint + .bz2 stream
+  function Frame(const Plain, Bz: RawByteString): RawByteString;
+  var
+    len: array[0 .. 7] of byte;
+    n: PtrInt;
+  begin
+    n := PAnsiChar(ToVarUInt32(length(Plain), @len)) - PAnsiChar(@len);
+    SetLength(result, 9 + n + length(Bz));
+    PCardinal(result)^ := crc32c(0, pointer(Plain), length(Plain));
+    PByteArray(result)[4] := COMPRESS_BZIP2;
+    MoveFast(len, PByteArray(result)[9], n);
+    MoveFast(pointer(Bz)^, PByteArray(result)[9 + n], length(Bz));
+    PCardinal(@PByteArray(result)[5])^ :=
+      crc32c(0, @PByteArray(result)[9], n + length(Bz));
+  end;
+
+begin
+  // expected content of the .bz2 samples
+  SetLength(runs, 33930); // = 1 + 2 + ... + 260
+  n := 0;
+  for i := 1 to 260 do
+  begin
+    FillCharFast(PByteArray(runs)[n], i, ord('a') + i mod 26);
+    inc(n, i);
+  end;
+  CheckEqual(n, length(runs));
+  SetLength(pattern, 250000);
+  for i := 0 to length(pattern) - 1 do
+    PByteArray(pattern)[i] := ord('a') + i mod 10;
+  bzruns := HexToBin(BZ_RUNS);
+  bz9 := HexToBin(BZ_PATTERN9);
+  bz1 := HexToBin(BZ_PATTERN1);
+  hello := HexToBin(BZ_HELLO);
+  world := HexToBin(BZ_WORLD);
+  empty := HexToBin(BZ_EMPTY);
+  // decode by chunks crossing the RLE1 runs, from memory or a slow stream
+  Check(Decode(bzruns, 1 shl 20) = runs, 'runs');
+  Check(Decode(bzruns, 1) = runs, 'runs1');
+  Check(Decode(bzruns, 7, 1) = runs, 'runs7');
+  Check(Decode(bzruns, 255, 3) = runs, 'runs255');
+  Check(Decode(bzruns, 4096, 64) = runs, 'runs4096');
+  Check(Decode(bz9, 1 shl 20) = pattern, 'bz9');
+  Check(Decode(bz1, 1000, 5) = pattern, 'bz1'); // three blocks
+  // concatenated streams, as written e.g. by pbzip2 or in Wikipedia dumps
+  CheckEqual(Decode(hello + world, 3), 'helloworld');
+  CheckEqual(Decode(hello + empty + world, 3, 1), 'helloworld');
+  CheckEqual(Decode(empty, 10), '');
+  CheckEqual(Decode(empty + empty, 10, 1), '');
+  Check(Decode(bz9 + bz1, 1 shl 20) = pattern + pattern, 'bz9bz1');
+  Check(Decode(bz1 + bz9, 65536, 7) = pattern + pattern, 'bz1bz9');
+  // invalid or trailing input
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    Check(Rejected('', ''), 'void');
+    Check(Rejected(hello + 'x', 'hello'), 'garbage');
+    Check(Rejected(hello + #0, 'hello'), 'padding');
+    s := hello;
+    s[4] := '0';
+    Check(Rejected(s, 'hello'), 'BZh0');
+    s := bz9;
+    s[4] := '1'; // a 250000 bytes block is too big for 'BZh1'
+    Check(Rejected(s, pattern), 'BZh1');
+    Check(Rejected(bz9 + s, pattern + pattern), 'BZh9BZh1');
+    s := hello;
+    s[length(s) - 1] := AnsiChar(ord(s[length(s) - 1]) xor 1); // stream CRC
+    Check(Rejected(s, 'hello'), 'stream crc');
+    Corrupt(hello, 'hello', 1);
+    Corrupt(bzruns, runs, 11);
+    Corrupt(bz1, pattern, 37);
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+  end;
+  // TAlgoBzip2 frames, as compressed by libbz2, are decoded in pure pascal
+  CheckEqual(AlgoBzip2.AlgoID, COMPRESS_BZIP2);
+  Check(AlgoBzip2.AlgoName = 'bzip2');
+  s := Frame(runs, bzruns);
+  Check(AlgoBzip2.Decompress(s) = runs, 'frame');
+  Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = runs, 'nocrc');
+  Check(AlgoBzip2.Decompress(s, aclSafeSlow) = runs, 'safe');
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    s := Frame(runs + 'x', bzruns);
+    Check(AlgoBzip2.Decompress(s) = '', 'longer');
+    Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'longer nocrc');
+    s := Frame(runs, bzruns + 'x');
+    Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'trailing nocrc');
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+  end;
+  // compression via libbz2, which is an optional dependency
+  CheckEqual(SizeOf(TBzStream), {$ifdef CPU64} 80 {$else} 48 {$endif});
+  if Bzip2IsAvailable then
+  begin
+    AddConsole('libbz2 %', [libbz2.bzlibVersion]);
+    dest := TRawByteStringStream.Create;
+    try
+      w := TBzip2Writer.Create(dest, 1);
+      try
+        i := 0;
+        while i < length(runs) do
+        begin
+          n := MinPtrInt(1000, length(runs) - i);
+          CheckEqual(w.Write(PByteArray(runs)[i], n), n);
+          inc(i, n);
+        end;
+        w.Finish;
+        CheckUtf8(length(dest.DataString) < 1000, 'size=%',
+          [length(dest.DataString)]);
+        Check(Decode(dest.DataString, 1 shl 20) = runs, 'writer');
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          try
+            w.Write(pointer(runs)^, 1);
+            Check(false, 'write after finish');
+          except
+            on EAlgoCompress do
+              ;
+          end;
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+        end;
+      finally
+        w.Free;
+      end;
+      dest.Clear;
+      w := TBzip2Writer.Create(dest); // -9
+      try
+        w.Write(pointer(pattern)^, length(pattern));
+      finally
+        w.Free; // calls Finish
+      end;
+      Check(Decode(dest.DataString, 1 shl 20) = pattern, 'writer9');
+    finally
+      dest.Free;
+    end;
+    s := AlgoBzip2.Compress(runs);
+    Check(s[5] = AnsiChar(COMPRESS_BZIP2), 'compressed');
+    Check(AlgoBzip2.Decompress(s) = runs, 'compressed');
+    RandomByteString(1000, s);
+    s := AlgoBzip2.Compress(s);
+    Check(s[5] = COMPRESS_STORED, 'incompressible');
+  end
+  else
+  begin
+    s := AlgoBzip2.Compress(runs);
+    Check(s[5] = COMPRESS_STORED, 'no libbz2');
+    Check(AlgoBzip2.Decompress(s) = runs, 'no libbz2');
+    w := nil;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      try
+        w := TBzip2Writer.Create(nil);
+        Check(false, 'no libbz2 writer');
+      except
+        on EAlgoCompress do
+          Check(w = nil);
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
+  end;
 end;
 
 {$ifdef OSWINDOWS}

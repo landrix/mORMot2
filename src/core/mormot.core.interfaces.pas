@@ -114,21 +114,29 @@ type
   /// set of low-level processing options at assembly level
   // - vPassedByReference is included if the parameter is passed as reference
   // (i.e. defined as var/out, or is a record or a reference-counted type result)
+  // - but not for the small const records FPC passes by value on 64-bit POSIX
   // - vIsQword is set for ValueType=imvInt64 over a QWord unsigned 64-bit value
   // - vIsDynArrayString is set for ValueType=imvDynArray of string values
   // - vIsInterfaceJson is set for an interface with custom JSON serializers
   // - vIsOnStack is set when the Value is to be located on stack
   // - vIsHFA is set for Homogeneous Floating-point Aggregate records (at most
   // four continuous floating point members on SYSVABI) - pointless on x86
+  // - vIsHfaSingle is set if the vIsHFA members are single and not double
+  // - vIsFpFirst is set for a reValMixedRegs record if its first 8 bytes are in
+  // the FPRegisterIdent register, and the next bytes in RegisterIdent
   TInterfaceMethodValueAsm = set of (
     vPassedByReference,
     vIsQword,
     vIsDynArrayString,
     vIsInterfaceJson,
     vIsOnStack,
-    vIsHFA);
+    vIsHFA,
+    vIsHfaSingle,
+    vIsFpFirst);
 
   /// define how TInterfaceMethodExecuteRaw.RawExecute should handle a parameter
+  // - reValMixedRegs is a ABISYSVX64 record with one half in RegisterIdent and
+  // the other half in FPRegisterIdent, in the order set by vIsFpFirst
   TInterfaceMethodRawExecute = (
     reValReg,
     reValRegs,
@@ -137,6 +145,7 @@ type
     reRefStack,
     reValFpReg,
     reValFpRegs,
+    reValMixedRegs,
     reNone);
 
   /// a pointer to an interface-based service provider method description
@@ -520,13 +529,21 @@ const
 
 var
   /// default value for TInterfaceFactory.JsonParserOptions - tolerant enough
+  // - any modification should be made BEFORE interface factory initialization
+  // - breaking change in mORMot 2.5: for security reasons, binary serialization
+  // with JSON_BASE64_MAGIC_C marker is disabled so old applications with no
+  // information for records or classes (e.g. prior to Delphi 2010 or FPC stable
+  // with no Rtti.RegisterFromText) may need to add an explicit:
+  // ! exclude(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+  // or - even better - properly call Rtti.RegisterFromText() with custom values
   JSONPARSER_SERVICE: TJsonParserOptions =
     [jpoHandleCustomVariants,
      jpoIgnoreUnknownEnum,
      jpoIgnoreUnknownProperty,
      jpoIgnoreStringType,
      jpoAllowInt64Hex,
-     jpoNullDontReleaseObjectInstance];
+     jpoNullDontReleaseObjectInstance,
+     jpoRejectBinaryMagic];
 
 type
   {$M+}
@@ -577,7 +594,6 @@ type
     fDocVariantOptions: TDocVariantOptions;     // (16-bit)
     fJsonParserOptions: TJsonParserOptions;     // (16-bit)
     fMethodsCount: byte;                        // (8-bit)
-    fAddMethodsLevel: byte;                     // (8-bit)
     fMethodIndexCallbackReleased: ShortInt;     // (8-bit)
     fMethodIndexCurrentFrameCallback: ShortInt; // (8-bit)
     fArgUsed: TInterfaceFactoryPerArgumentDynArray;
@@ -2003,6 +2019,17 @@ const
   FPREG_LAST  = REGD7;
 {$endif ABIA64}
 
+{$ifdef FPC}
+  // FPC follows the POSIX 64-bit ABI for small const records, whereas it uses
+  // a reference on the other systems, as Delphi does for all its targets
+  {$ifdef ABISYSVX64}
+    {$define RECORDBYVALUE}
+  {$endif ABISYSVX64}
+  {$ifdef ABISYSVA64}
+    {$define RECORDBYVALUE}
+  {$endif ABISYSVA64}
+{$endif FPC}
+
   // ordinal values are stored within 64-bit buffer, and records in a RawUtf8
   ARGS_TO_VAR: array[TInterfaceMethodValueType] of TInterfaceMethodValueVar = (
     imvvNone,         // imvNone
@@ -2106,6 +2133,9 @@ type
     ServiceCustomAnswerPoint: PServiceCustomAnswer;
     Value: array[0..MAX_METHOD_ARGS - 1] of pointer;
     I64s:  array[0..MAX_METHOD_ARGS - 1] of Int64; // to store register results
+    {$ifdef ABISYSVX64}
+    Mixed: array[PARAMREG_FIRST .. PARAMREG_LAST] of THash128; // reValMixedRegs
+    {$endif ABISYSVX64}
   end;
 
 type
@@ -2843,11 +2873,12 @@ begin
   ctxt.Info := ArgRtti;
   if ArgRtti.JsonLoad = nil then
     // fallback to raw record RTTI binary unserialization with Base64 encoding
-    ctxt.Valid := ctxt.ParseNext and
-              (ctxt.Value <> nil) and
-              (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
-                V, ctxt.Info.Info, {uri=}false, rkRecordTypes, {withcrc=}false)
+    ctxt.Valid := not (jpoRejectBinaryMagic in ctxt.Options) and
+      ctxt.ParseNext and
+      (ctxt.Value <> nil) and
+      (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
+        V, ctxt.Info.Info, {uri=}false, rkRecordTypes, {withcrc=}false)
   else
     // use direct TRttiJson unserialization
     TRttiJsonLoad(ArgRtti.JsonLoad)(V, ctxt);
@@ -3250,12 +3281,15 @@ procedure TInterfaceMethod.ArgsValuesAsDocVariant(
   const Values: TVariantDynArray; Input: boolean; Options: TDocVariantOptions);
 begin
   case Kind of
-    pdvObject,
+    pdvObject:
+      if Input then
+        Dest.InitObjectFromVariants(ArgsInputName, Values, Options)
+      else
+        Dest.InitObjectFromVariants(ArgsOutputName, Values, Options);
     pdvObjectFixed:
       begin
-        Dest.InitObjectFromVariants(ArgsInputName, Values, Options);
-        if Kind = pdvObjectFixed then
-          ArgsAsDocVariantFix(Dest, Input);
+        Dest.InitArrayFromVariants(Values, Options); // by reference
+        ArgsAsDocVariantFix(Dest, Input); // into a new object: keep Values[]
       end;
     pdvArray:
       Dest.InitArrayFromVariants(Values, Options);
@@ -3447,6 +3481,34 @@ begin
     [self, fFactory.fInterfaceName, ctxt.method^.Uri, msg]);
 end;
 
+{$ifdef RECORDBYVALUE}
+function GetRecordFromRegs(var ctxt: TFakeCallContext;
+  a: PInterfaceMethodArgument): pointer;
+var
+  i: PtrInt;
+begin
+  // some records are not contiguous in the registers, as saved by the stub
+  result := nil;
+  {$ifdef ABIA64}
+  if (a^.FPRegisterIdent = 0) or
+     not (vIsHfaSingle in a^.ValueKindAsm) then
+    exit;
+  // each single is stored in its own 64-bit slot
+  result := @ctxt.Stack^.FPRegs[a^.FPRegisterIdent];
+  for i := 1 to (a^.SizeInStack shr 2) - 1 do
+    PIntegerArray(result)[i] := PIntegerArray(result)[i * 2];
+  {$else}
+  if a^.RawExecute <> reValMixedRegs then
+    exit;
+  result := @ctxt.Mixed[a^.RegisterIdent];
+  i := ord(vIsFpFirst in a^.ValueKindAsm);
+  PInt64Array(result)[i] := PInt64(@ctxt.Stack^.ParamRegs[a^.RegisterIdent])^;
+  PInt64Array(result)[i xor 1] :=
+    PInt64(@ctxt.Stack^.FPRegs[a^.FPRegisterIdent])^;
+  {$endif ABIA64}
+end;
+{$endif RECORDBYVALUE}
+
 procedure TInterfacedObjectFakeRaw.FakeCallGetParamsFromStack(
   var ctxt: TFakeCallContext);
 var
@@ -3470,6 +3532,11 @@ begin
         V := @ctxt.Stack.ECX;
     else
     {$else}
+    {$ifdef RECORDBYVALUE}
+    if a^.ValueType = imvRecord then
+      V := GetRecordFromRegs(ctxt, a);
+    if V = nil then
+    {$endif RECORDBYVALUE}
     {$ifdef HAS_FPREG} // x64, armhf, aarch64
     if a^.FPRegisterIdent > 0 then
       V := @ctxt.Stack.FPRegs[a^.FPRegisterIdent + (FPREG_FIRST - 1)]
@@ -3572,6 +3639,14 @@ begin
   {$ifdef HAS_FPREG} // result float is returned in FP first register
   if ctxt.ResultType in [imvDouble, imvDateTime] then
     PInt64(@stack.FPRegs[FPREG_FIRST])^ := result;
+  {$ifdef FPCPOSIX}
+  {$ifdef CPUX64} // FPC x86-64 SysV expects currency to be in x87 st(0)
+  if ctxt.ResultType = imvCurrency then
+    asm
+      fild    qword ptr [result]
+    end;
+  {$endif CPUX64}
+  {$endif FPCPOSIX}
   {$else}
   {$ifdef ABIINTEL} // x87 ABI expects floats to be in st(0) FPU stack
   case ctxt.ResultType of
@@ -4082,25 +4157,332 @@ begin
   Rtti.RegisterUnsafeSpiType(Types);
 end;
 
-function RecordIsHfa(const Props: TRttiCustomProps): boolean;
+type
+  // the kind of register expected by 8 bytes of a record - mcInteger wins
+  TMemberClass = (
+    mcNone,
+    mcFp,
+    mcInteger);
+
+  // how the members of a record could be stored into registers
+  TRecordClassifier = record
+    FpType: PRttiInfo;  // type of the first floating-point member
+    FpCount: integer;   // number of FpType members
+    NotHfa: boolean;    // has another type of member
+    InMemory: boolean;  // has a member which should not be in a register
+    Half: array[0..1] of TMemberClass;
+  end;
+
+  // the next free registers, when locating the parameters of one method
+  TParamLocator = record
+    Method: PInterfaceMethod;
+    Reg: integer;
+    {$ifdef HAS_FPREG}
+    FpReg: integer; // unused on Win64 x64, where FP registers follow Reg
+    {$endif HAS_FPREG}
+    Rec: TRecordClassifier; // of the current imvRecord
+  end;
+
+procedure ClassifyMember(var rec: TRecordClassifier; info: PRttiInfo;
+  offset: PtrInt);
 var
-  i: PtrInt;
+  fields: TRttiRecordAllFields;
+  p: PRttiRecordAllField;
+  size, count, i: PtrInt;
+  mc: TMemberClass;
 begin
-  result := false;
-  if not (Props.Count in [1 .. 4]) then
-    exit;
-  for i := 0 to Props.Count - 1 do
-    with Props.List[i] do
-      if (Value.Cache.Kind <> rkFloat) or
-         (Value.Cache.RttiFloat <> rfDouble) or
-         (OffsetGet <> i * SizeOf(double)) then
-        exit; // we only support records of packed double/TDateTime fields
-  result := true;
+  size := 0;
+  mc := mcInteger;
+  if info <> nil then // nil if Delphi has not enough RTTI
+    case info^.Kind of
+      rkRecord:
+        begin
+          fields := info^.RecordFieldsLayout;
+          p := pointer(fields);
+          for i := 1 to length(fields) do
+          begin
+            ClassifyMember(rec, p^.TypeInfo, offset + PtrInt(p^.Offset));
+            inc(p);
+          end;
+          exit;
+        end;
+      rkArray:
+        begin
+          info := info^.ArrayItemTypeExtended(count, size);
+          for i := 0 to count - 1 do
+            ClassifyMember(rec, info, offset + i * (size div count));
+          exit;
+        end;
+      rkFloat:
+        begin
+          size := info^.RttiSize;
+          if info^.RttiFloat in [rfSingle, rfDouble] then
+            mc := mcFp
+          else if info^.RttiFloat = rfExtended then
+            size := 0; // x87 value
+        end;
+      rkSet:
+        begin
+          size := info^.RttiSize;
+          if size > 4 then
+            size := 0; // stored by FPC as 32 bytes
+        end;
+      rkSString
+      {$ifdef FPC}, rkObject{$endif}:
+        ; // always in memory
+    else
+      size := info^.RttiSize;
+    end;
+  // check if all members have the very same floating-point type
+  if (mc = mcFp) and
+     ((rec.FpType = nil) or
+      (rec.FpType = info)) then
+  begin
+    rec.FpType := info;
+    inc(rec.FpCount);
+  end
+  else
+    rec.NotHfa := true;
+  // merge the class of the 8 bytes containing this member
+  if (size > 16) or
+     not (byte(size) in [1, 2, 4, 8, 16]) or
+     (offset and (MinPtrInt(size, 8) - 1) <> 0) or // unaligned
+     (offset + size > 16) then
+    rec.InMemory := true
+  else
+    for i := offset shr 3 to (offset + size - 1) shr 3 do
+      if mc > rec.Half[i] then
+        rec.Half[i] := mc;
 end;
+
+procedure ClassifyRecord(var rec: TRecordClassifier;
+  a: PInterfaceMethodArgument);
+begin
+  FillCharFast(rec, SizeOf(rec), 0);
+  if a^.ArgRtti.Size > 4 * SizeOf(double) then
+    exit; // too big for any register
+  ClassifyMember(rec, a^.ArgRtti.Info, 0);
+  if rec.NotHfa or
+     not (rec.FpCount in [1 .. 4]) or
+     (rec.FpType^.RttiSize * rec.FpCount <> a^.ArgRtti.Size) then
+    exit;
+  include(a^.ValueKindAsm, vIsHFA); // e.g. record x, y: double end;
+  if rec.FpType^.RttiFloat = rfSingle then
+    include(a^.ValueKindAsm, vIsHfaSingle);
+end;
+
+{$ifdef RECORDBYVALUE}
+function RecordIsByValue(var rec: TRecordClassifier;
+  a: PInterfaceMethodArgument): boolean;
+begin
+  result := (a^.ValueDirection = imdConst) and
+            (a^.ArgRtti.Kind = rkRecord) and // not for rkArray or rkObject
+            {$ifdef ABIA64}
+            ((a^.ArgRtti.Size <= 16) or
+             (vIsHFA in a^.ValueKindAsm));
+            {$else}
+            (a^.ArgRtti.Size <= 16) and
+            not rec.InMemory;
+            {$endif ABIA64}
+end;
+{$endif RECORDBYVALUE}
+
+procedure ParamToStack(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  a^.InStackOffset := loc.Method^.ArgsSizeInStack;
+  inc(loc.Method^.ArgsSizeInStack, a^.SizeInStack);
+end;
+
+procedure ParamToReg(var loc: TParamLocator; a: PInterfaceMethodArgument;
+  count: integer = 1);
+begin
+  a^.InStackOffset := -1;
+  a^.RegisterIdent := loc.Reg;
+  inc(loc.Reg, count);
+end;
+
+{$ifdef HAS_FPREG}
+function ParamIsFp(a: PInterfaceMethodArgument): boolean;
+begin
+  result := (a^.ValueType in [imvDouble, imvDateTime]) and
+            not (vPassedByReference in a^.ValueKindAsm);
+end;
+
+procedure ParamToFpReg(var reg: integer; a: PInterfaceMethodArgument;
+  count: integer = 1);
+begin
+  a^.InStackOffset := -1;
+  a^.FPRegisterIdent := reg;
+  inc(reg, count);
+end;
+{$endif HAS_FPREG}
+
+// LocateParam() sets the register or the stack position of the next parameter,
+// following the rules of each ABI
+
+{$ifdef ABIX86}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // EAX EDX ECX for 32-bit values only, and no floating-point register
+  if (a^.SizeInStack = POINTERBYTES) and
+     (loc.Reg <= PARAMREG_LAST) then
+    ParamToReg(loc, a)
+  else
+    ParamToStack(loc, a); // offsets are reversed once all sizes are known
+end;
+{$endif ABIX86}
+
+{$ifdef ABIWINX64}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // the first 4 parameters use RCX RDX R8 R9 or XMM0..XMM3, from their position
+  if loc.Reg > PARAMREG_LAST then
+    ParamToStack(loc, a)
+  else if ParamIsFp(a) then
+    ParamToFpReg(loc.Reg, a)
+  else
+    ParamToReg(loc, a);
+end;
+{$endif ABIWINX64}
+
+{$ifdef ABISYSVX64}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+var
+  regs, fpregs: integer; // how many registers are needed
+begin
+  // RDI RSI RDX RCX R8 R9 and XMM0..XMM7 are allocated independently
+  fpregs := ord(ParamIsFp(a));
+  regs := 1 - fpregs;
+  {$ifdef RECORDBYVALUE}
+  if (a^.ValueType = imvRecord) and
+     not (vPassedByReference in a^.ValueKindAsm) then
+  begin
+    fpregs := ord(loc.Rec.Half[0] = mcFp) + ord(loc.Rec.Half[1] = mcFp);
+    regs := 2 - fpregs;
+    if (regs = 1) and
+       (loc.Rec.Half[0] = mcFp) then
+      include(a^.ValueKindAsm, vIsFpFirst);
+  end;
+  {$endif RECORDBYVALUE}
+  if (loc.Reg + regs > PARAMREG_LAST + 1) or
+     (loc.FpReg + fpregs > FPREG_LAST + 1) then
+  begin
+    ParamToStack(loc, a); // a record is never split with the stack
+    exit;
+  end;
+  if regs <> 0 then
+    ParamToReg(loc, a, regs);
+  if fpregs <> 0 then
+    ParamToFpReg(loc.FpReg, a, fpregs);
+end;
+{$endif ABISYSVX64}
+
+{$ifdef ABIA32}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // R0..R3 and D0..D7 are allocated independently
+  if ParamIsFp(a) then
+  begin
+    if loc.FpReg <= FPREG_LAST then
+    begin
+      ParamToFpReg(loc.FpReg, a);
+      exit;
+    end;
+  end
+  else
+  begin
+    // ordinals>POINTERBYTES can also be placed in the normal registers !!
+    if (a^.SizeInStack > POINTERBYTES) and
+       ((loc.Reg and 1) = 0) then
+      inc(loc.Reg); // must be aligned on even boundary, i.e. R0:R1 or R2:R3
+    if loc.Reg <= PARAMREG_LAST then
+    begin
+      ParamToReg(loc, a);
+      if a^.SizeInStack > POINTERBYTES then
+        inc(loc.Reg);
+      exit;
+    end;
+  end;
+  // parameter must be aligned on a SizeInStack boundary
+  if a^.SizeInStack > POINTERBYTES then
+    inc(loc.Method^.ArgsSizeInStack,
+      loc.Method^.ArgsSizeInStack mod cardinal(a^.SizeInStack));
+  ParamToStack(loc, a);
+end;
+{$endif ABIA32}
+
+{$ifdef ABIA64}
+{$ifdef OSDARWINARM}
+procedure ParamToDarwinStack(var loc: TParamLocator;
+  a: PInterfaceMethodArgument);
+begin
+  // the Mac M1 does NOT follow the ARM ABI standard on stack :(
+  // https://developer.apple.com/documentation/xcode/
+  //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
+  // "arguments may consume slots on the stack that are not multiples of 8 bytes"
+  // - but a const variant or record > 16 bytes (not HFA) is passed by
+  // reference, i.e. as a pointer on the stack
+  // - smaller or HFA records are passed by value, with an alignment which is
+  // not part of the RTTI, so are not supported and will raise later
+  if (a^.ValueDirection = imdConst) and
+     (not (vPassedByReference in a^.ValueKindAsm) or
+      ((a^.ValueType = imvRecord) and
+       ((a^.ArgRtti.Size <= 16) or
+        (vIsHFA in a^.ValueKindAsm)))) then
+    a^.SizeInStack := a^.ArgRtti.Size;
+  // - and each argument is aligned to its natural alignment, e.g. an
+  // integer (4 bytes) after a boolean (1 byte), or a pointer after an integer
+  if a^.SizeInStack in [2, 4, 8] then
+    while loc.Method^.ArgsSizeInStack and (cardinal(a^.SizeInStack) - 1) <> 0 do
+      inc(loc.Method^.ArgsSizeInStack);
+  ParamToStack(loc, a);
+end;
+{$endif OSDARWINARM}
+
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+var
+  regs, fpregs: integer; // how many registers are needed
+begin
+  // X0..X7 and D0..D7 are allocated independently, also on Windows
+  fpregs := ord(ParamIsFp(a));
+  regs := 1 - fpregs;
+  {$ifdef RECORDBYVALUE}
+  if (a^.ValueType = imvRecord) and
+     not (vPassedByReference in a^.ValueKindAsm) then
+    if vIsHFA in a^.ValueKindAsm then
+    begin
+      fpregs := loc.Rec.FpCount;
+      regs := 0;
+    end
+    else
+      regs := 2;
+  {$endif RECORDBYVALUE}
+  if loc.Reg + regs > PARAMREG_LAST + 1 then
+    loc.Reg := PARAMREG_LAST + 1 // nothing after a record on the stack
+  else if regs <> 0 then
+  begin
+    ParamToReg(loc, a, regs);
+    exit;
+  end;
+  if loc.FpReg + fpregs > FPREG_LAST + 1 then
+    loc.FpReg := FPREG_LAST + 1
+  else if fpregs <> 0 then
+  begin
+    ParamToFpReg(loc.FpReg, a, fpregs);
+    exit;
+  end;
+  {$ifdef OSDARWINARM}
+  ParamToDarwinStack(loc, a);
+  {$else}
+  ParamToStack(loc, a);
+  {$endif OSDARWINARM}
+end;
+{$endif ABIA64}
 
 constructor TInterfaceFactory.Create(aInterface: PRttiInfo);
 var
-  nm, na, reg: integer;
+  nm, na: integer;
+  loc: TParamLocator;
   a: PInterfaceMethodArgument;
   m: PInterfaceMethod;
   WR: TJsonWriter;
@@ -4108,17 +4490,8 @@ var
   used: array[TInterfaceMethodValueType] of word;
   u: PRawUtf8;
   ErrorMsg: RawUtf8;
-  {$ifdef HAS_FPREG}
-  SizeInFPR: integer; // 0 if not in FPR, or the number of FPR involved
-  {$endif HAS_FPREG}
   {$ifdef ABIX86}
   offs: integer;
-  {$else}
-  {$ifndef ABIWINX64} // not used for the x64 Windows ABI
-  {$ifdef HAS_FPREG}
-  fpreg: integer;
-  {$endif HAS_FPREG}
-  {$endif ABIWINX64}
   {$endif ABIX86}
 begin
   // validate supplied TypeInfo() RTTI input
@@ -4160,7 +4533,7 @@ begin
   begin
     // setup method information
     Join([fInterfaceUri, '.', m^.URI], m^.InterfaceDotMethodName);
-    if m^.HierarchyLevel <> fAddMethodsLevel then
+    if m^.HierarchyLevel <> 0 then
       include(m^.Flags, imfIsInherited);
     m^.ExecutionMethodIndex := nm + RESERVED_VTABLE_SLOTS;
     // first pass to recognize the parameters layout
@@ -4327,11 +4700,10 @@ begin
     SetLength(m^.ArgsName, length(m^.Args));
     u := pointer(m^.ArgsName);
     // prepare stack and register layout
-    reg := PARAMREG_FIRST;
+    loc.Method := m;
+    loc.Reg := PARAMREG_FIRST;
     {$ifdef HAS_FPREG}
-    {$ifndef ABIWINX64} // only the x64 Windows ABI overlaps int and FP indexes
-    fpreg := FPREG_FIRST;
-    {$endif ABIWINX64}
+    loc.FpReg := FPREG_FIRST;
     {$endif HAS_FPREG}
     a := pointer(m^.Args);
     for na := 0 to high(m^.Args) do
@@ -4350,7 +4722,6 @@ begin
       a^.RegisterIdent := 0;
       {$ifdef HAS_FPREG}
       a^.FPRegisterIdent := 0;
-      SizeInFPR := 0;
       {$endif HAS_FPREG}
       a^.IndexVar := m^.ArgsUsedCount[a^.ValueVar];
       inc(m^.ArgsUsedCount[a^.ValueVar]);
@@ -4366,12 +4737,6 @@ begin
         imvInt64:
           if rcfQWord in a^.ArgRtti.Cache.Flags then
             include(a^.ValueKindAsm, vIsQword);
-        {$ifdef HAS_FPREG}
-        imvDouble,
-        imvDateTime:
-          if not (vPassedByReference in a^.ValueKindAsm) then
-            SizeInFPR := 1; // stored in one FP register
-        {$endif HAS_FPREG}
         imvDynArray:
           if (a^.ArgRtti.ArrayRtti <> nil) and
              ((rcfBinary in a^.ArgRtti.ArrayRtti.Flags) or
@@ -4387,7 +4752,7 @@ begin
         imvRecord:
           begin
             if a^.ArgRtti.Size <= POINTERBYTES then
-              // handle records only when passed by ref
+              // handle only records bigger than a pointer
               EInterfaceFactory.RaiseUtf8(
                 '%.Create: % record too small in %.% method % parameter: it ' +
                 'should be at least % bytes (i.e. bigger than a pointer) to be on stack',
@@ -4395,14 +4760,12 @@ begin
                  a^.ParamName^, POINTERBYTES + 1]);
               // to be fair, both ABIWINX64 and ABISYSVX64 could handle those
               // and transmit them within a register
-            if RecordIsHfa(a^.ArgRtti.Props) then
-            begin
-              include(a^.ValueKindAsm, vIsHFA); // e.g. record x, y: double end;
-              {$ifdef HAS_FPREG}
-              SizeInFPR := a^.ArgRtti.Size shr 3; // how many FP registers
-              {$endif HAS_FPREG}
-            end;
-         end;
+            ClassifyRecord(loc.Rec, a);
+            {$ifdef RECORDBYVALUE}
+            if RecordIsByValue(loc.Rec, a) then
+              exclude(a^.ValueKindAsm, vPassedByReference);
+            {$endif RECORDBYVALUE}
+          end;
       end;
       a^.OffsetAsValue := m^.ArgsSizeAsValue;
       inc(m^.ArgsSizeAsValue, a^.ArgRtti.Size);
@@ -4429,102 +4792,26 @@ begin
       else
       {$endif CPU32}
         a^.SizeInStack := POINTERBYTES; // always 8 bytes aligned on 64-bit
-      if
-        {$ifndef ABIA32}
-        // on ARM, ordinals>POINTERBYTES can also be placed in the normal registers !!
-        (a^.SizeInStack <> POINTERBYTES) or
-        {$endif ABIA32}
-        {$ifdef HAS_FPREG}
-        {$ifdef ABIWINX64}
-        (reg > PARAMREG_LAST) // Win64 x64: XMMs overlap regular registers
-        {$else}  // Linux x64, armhf, aarch64 - and aarch64 on Windows
-        ((SizeInFPR = 1) and (fpreg > FPREG_LAST)) or // too many FP registers
-        ((SizeInFPR = 0) and (reg > PARAMREG_LAST))  // too many int registers
-        {$endif ABIWINX64}
-        {$else}
-        (reg > PARAMREG_LAST) // Win32, Linux x86, armel
-        {$endif HAS_FPREG}
-        {$ifdef FPC}
-        or ((a^.ValueType in [imvRecord]) and
-          // trunk i386/x86_64\cpupara.pas: DynArray const is passed as register
-           not (vPassedByReference in a^.ValueKindAsm))
-        {$endif FPC} then
-      begin
-        // this parameter will go on the stack
-        {$ifdef OSDARWINARM}
-        // the Mac M1 does NOT follow the ARM ABI standard on stack :(
-        // https://developer.apple.com/documentation/xcode/
-        //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
-        // "arguments may consume slots on the stack that are not multiples of 8 bytes"
-        if a^.ValueDirection = imdConst then
-          a^.SizeInStack := a^.ArgRtti.Size;
-        {$else}
-        {$ifdef ABIA32}
-        // parameter must be aligned on a SizeInStack boundary
-        if a^.SizeInStack > POINTERBYTES then
-          inc(m^.ArgsSizeInStack, m^.ArgsSizeInStack mod cardinal(a^.SizeInStack));
-        {$endif ABIA32}
-        {$endif OSDARWINARM}
-        a^.InStackOffset := m^.ArgsSizeInStack;
-        inc(m^.ArgsSizeInStack, a^.SizeInStack);
-      end
-      else
-      begin
-        // this parameter will go in a register
-        a^.InStackOffset := -1;
-        {$ifndef ABIX86}
-        {$ifndef DELPHI_AARCH64_RESULT_X8} // X8 is used instead
-        if (m^.ArgsResultIndex >= 0) and
-           (reg = PARAMREG_RESULT) and
-           (m^.Args[m^.ArgsResultIndex].ValueType in ARGS_RESULT_BY_REF) then
-          inc(reg); // this register is reserved for method result pointer
-        {$endif DELPHI_AARCH64_RESULT_X8}
-        {$endif ABIX86}
-        {$ifdef HAS_FPREG}
-        if SizeInFPR = 1 then
-        begin
-          // put in next floating-point register
-          {$ifdef ABIWINX64}
-          a^.FPRegisterIdent := reg; // Win64 x64 ABI: reg and fpreg do overlap
-          inc(reg);
-          {$else}
-          // SysV x64, armhf and aarch64 (POSIX or Windows) have a separate
-          // floating-point register bank with its own index
-          a^.FPRegisterIdent := fpreg;
-          inc(fpreg);
-          {$endif ABIWINX64}
-        end
-        else
-        {$endif HAS_FPREG}
-        begin
-          // put in an integer register
-          {$ifdef ABIA32}
-          // on 32-bit ARM, ordinals>POINTERBYTES are also placed in registers
-          if (a^.SizeInStack > POINTERBYTES) and
-             ((reg and 1) = 0) then
-            inc(reg); // must be aligned on even boundary
-          // check if we have still enough registers, after previous increments
-          if ((PARAMREG_LAST - reg + 1) * POINTERBYTES) < a^.SizeInStack then
-          begin
-            // no space, put on stack
-            a^.InStackOffset := m^.ArgsSizeInStack;
-            inc(m^.ArgsSizeInStack, a^.SizeInStack);
-            // all params following the current one, must also be placed on stack
-            reg := PARAMREG_LAST + 1;
-            inc(a);
-            continue;
-          end;
-          a^.RegisterIdent := reg;
-          if a^.SizeInStack > POINTERBYTES then
-            inc(reg, a^.SizeInStack shr POINTERSHR)
-          else
-            inc(reg);
-          {$else}
-          a^.RegisterIdent := reg;
-          inc(reg);
-          {$endif ABIA32}
-        end;
-      end;
+      {$ifdef RECORDBYVALUE}
+      if (a^.ValueType = imvRecord) and
+         not (vPassedByReference in a^.ValueKindAsm) then
+        a^.SizeInStack := a^.ArgRtti.Size;
+      {$endif RECORDBYVALUE}
+      LocateParam(loc, a);
+      {$ifdef RECORDBYVALUE}
+      {$ifndef OSDARWINARM}
+      while m^.ArgsSizeInStack and 7 <> 0 do
+        inc(m^.ArgsSizeInStack); // e.g. after a 12 bytes record
+      {$endif OSDARWINARM}
+      {$endif RECORDBYVALUE}
+      {$ifndef ABIX86}
+      {$ifndef DELPHI_AARCH64_RESULT_X8} // X8 is used instead
+      if (na = 0) and
+         (m^.ArgsResultIndex >= 0) and
+         (m^.Args[m^.ArgsResultIndex].ValueType in ARGS_RESULT_BY_REF) then
+        inc(loc.Reg); // PARAMREG_RESULT is reserved for method result pointer
+      {$endif DELPHI_AARCH64_RESULT_X8}
+      {$endif ABIX86}
       inc(a);
     end;
     // pre-compute the TInterfaceMethodExecuteRaw.RawExecute expectations
@@ -4533,7 +4820,8 @@ begin
     begin
       {$ifdef HAS_FPREG}
       if a^.FPRegisterIdent > 0 then
-        if (a^.RegisterIdent > 0) or
+        if ((a^.RegisterIdent > 0) and
+            (a^.ValueType <> imvRecord)) or
            (vPassedByReference in a^.ValueKindAsm) then
           EInterfaceFactory.RaiseUtf8('Unexpected I% % Reg=% FPReg=%',
             [m^.InterfaceDotMethodName, a^.ParamName^,
@@ -4558,7 +4846,20 @@ begin
             [m^.InterfaceDotMethodName, a^.ParamName^, a^.ArgTypeName^])
       else // pass by value
         if vIsOnStack in a^.ValueKindAsm then
-          a^.RawExecute := reValStack
+        begin
+          {$ifdef OSDARWINARM}
+          if a^.ValueType = imvRecord then
+            EInterfaceFactory.RaiseUtf8('Unexpected I% %:% record on stack: ' +
+              'use var, or define it as one of the first parameters',
+              [m^.InterfaceDotMethodName, a^.ParamName^, a^.ArgTypeName^]);
+          {$endif OSDARWINARM}
+          a^.RawExecute := reValStack;
+        end
+        {$ifdef RECORDBYVALUE}
+        else if (a^.RegisterIdent > 0) and
+                (a^.FPRegisterIdent > 0) then
+          a^.RawExecute := reValMixedRegs // one half in each kind of register
+        {$endif RECORDBYVALUE}
         else if a^.RegisterIdent > 0 then
           if a^.SizeInStack = POINTERBYTES then
             a^.RawExecute := reValReg   // use a single register
@@ -5009,12 +5310,12 @@ function FakeThunkBase: pointer; cdecl; external ARMOBJ
 {$endif FPC}
 
 {$ifdef NOASMBLOCK}
-var
-  _fakecall: function(stack: PFakeCallStack): Int64 of object;
-
-procedure dofakecall; {$ifdef FPC} public name 'fakecall'; {$endif}
-begin // just redirect to TInterfacedObjectFakeRaw.FakeCall
-  TProcedure(TMethod(_fakecall).Code)();
+// the external x64 stub calls fakecall(Instance, Stack)
+function dofakecall(Instance: TInterfacedObjectFakeRaw;
+  Stack: PFakeCallStack): Int64; cdecl;
+  {$ifdef FPC} public name 'fakecall'; {$endif}
+begin
+  result := Instance.FakeCall(Stack); // FakeCall uses SelfFromInterface
 end;
 
 {$ifdef ISDELPHI}
@@ -6355,14 +6656,14 @@ end;
 function TOnInterfaceStubExecuteParamsVariant.InputAsDocVariant(
   Kind: TInterfaceMethodParamsDocVariantKind; Options: TDocVariantOptions): variant;
 begin
-  VarClear(result{%H-});
+  ZeroClear(@result); // avoid GPF
   fMethod^.ArgsValuesAsDocVariant(Kind, TDocVariantData(result), fInput, true, Options);
 end;
 
 function TOnInterfaceStubExecuteParamsVariant.OutputAsDocVariant(
   Kind: TInterfaceMethodParamsDocVariantKind; Options: TDocVariantOptions): variant;
 begin
-  VarClear(result{%H-});
+  ZeroClear(@result); // avoid GPF
   fMethod^.ArgsValuesAsDocVariant(Kind, TDocVariantData(result), fOutput, false, Options);
 end;
 
@@ -7203,13 +7504,22 @@ asm
    // sp       sp
    // sometimes, the entry-point is not exact ... give some room for errors
    nop
+   {$ifdef OSWINDOWS} .seh_nop {$endif}
    nop
+   {$ifdef OSWINDOWS} .seh_nop {$endif}
    // prolog
    stp  x29, x30, [sp, #-16]!
+   {$ifdef OSWINDOWS} .seh_savefplr_x -16 {$endif}
    mov  x29, sp
-   stp  x19, x19, [sp, #-16]!
+   {$ifdef OSWINDOWS} .seh_setfp {$endif}
+   str  x19, [sp, #-16]!
+   {$ifdef OSWINDOWS} .seh_savereg_x x19, -16 {$endif}
    // make space on stack
    sub	sp, sp, #MAX_EXECSTACK
+   {$ifdef OSWINDOWS}
+   .seh_stackalloc MAX_EXECSTACK
+   .seh_endprologue
+   {$endif OSWINDOWS}
    //and  sp, sp, #-16   // Always align sp.
    mov  x19, Args
    // prepare to copy (push) stack content (if any)
@@ -7506,8 +7816,11 @@ end;
 
 procedure TInterfaceMethodExecuteRaw.AddInterceptors(
   const Hook: TInterfaceMethodExecuteEventDynArray);
+var
+  i: PtrInt;
 begin
-  MultiEventMerge(fOnExecute, Hook);
+  for i := 0 to length(Hook) - 1 do
+    AddInterceptor(Hook[i]); // ignore duplicates, e.g. on a reused instance
 end;
 
 procedure TInterfaceMethodExecuteRaw.BeforeExecute;
@@ -7529,6 +7842,9 @@ var
   pv: PPointer;
   arg: PInterfaceMethodArgument;
   e, i: PtrInt;
+  {$ifdef ABISYSVX64}
+  half: array[0..1] of PInt64;
+  {$endif ABISYSVX64}
   call: TCallMethodArgs;
   Stack: packed array[0 .. MAX_EXECSTACK - 1] of byte;
 begin
@@ -7591,7 +7907,24 @@ begin
         PInt64(@call.FPRegs[arg^.FPRegisterIdent])^ := PInt64(pv^)^;
       reValFpRegs:
         // e.g. HFA on SYSV systems are passed in several FP registers
-        MoveFast(pv^^, call.FPRegs[arg^.FPRegisterIdent], arg^.SizeInStack);
+        {$ifdef ABIA64}
+        if vIsHfaSingle in arg^.ValueKindAsm then
+          for e := 0 to (arg^.SizeInStack shr 2) - 1 do // one per register
+            PInteger(@call.FPRegs[arg^.FPRegisterIdent + e])^ :=
+              PIntegerArray(pv^)[e]
+        else
+        {$endif ABIA64}
+          MoveFast(pv^^, call.FPRegs[arg^.FPRegisterIdent], arg^.SizeInStack);
+      {$ifdef ABISYSVX64}
+      reValMixedRegs:
+        begin
+          e := ord(vIsFpFirst in arg^.ValueKindAsm);
+          half[e] := @call.ParamRegs[arg^.RegisterIdent];
+          half[e xor 1] := @call.FPRegs[arg^.FPRegisterIdent];
+          half[0]^ := PInt64(pv^)^;
+          MoveFast(PInt64Array(pv^)[1], half[1]^, arg^.SizeInStack - 8);
+        end;
+      {$endif ABISYSVX64}
       {$endif HAS_FPREG}
     end;
   end;
@@ -8405,6 +8738,15 @@ begin
         end;
     end;
   end;
+  // set typName
+  if typName = '' then
+    if rtti <> nil then
+      if rcfWithoutRtti in rtti.Flags then // undefined nested fields
+        Make(['T', parentName, InterlockedIncrement(fNestedId)], typName)
+      else
+        typName := rtti.Name
+    else
+      typName := TYPES_LANG[lngDelphi, typ];
   // recognize some specific types
   case typ of
     wRecord:
@@ -8422,15 +8764,6 @@ begin
          (rtti.Kind = rkClass) then
         typ := ClassToWrapperType(rtti.ValueClass); // recognize e.g. wOrm
   end;
-  // set typName/typAsName
-  if typName = '' then
-    if rtti <> nil then
-      if rcfWithoutRtti in rtti.Flags then // undefined nested fields
-        Make(['T', parentName, InterlockedIncrement(fNestedId)], typName)
-      else
-        typName := rtti.Name
-    else
-      typName := TYPES_LANG[lngDelphi, typ];
   typAsName := GetEnumName(TypeInfo(TWrapperType), ord(typ));
   // generate basic context as TDocVariant fields
   result := _ObjFast([
@@ -8982,11 +9315,6 @@ begin
   GlobalInterfaceResolver.Add(TypeInfo(ILockedDocVariant), TLockedDocVariant);
   InterfaceFactoryCache :=
     RegisterGlobalShutdownRelease(TSynObjectListLightLocked.Create);
-  {$ifdef NOASMBLOCK}
-  {$ifdef ABIX64}
-  _fakecall := TInterfacedObjectFakeRaw(nil).FakeCall;
-  {$endif ABIX64}
-  {$endif NOASMBLOCK}
 end;
 
 

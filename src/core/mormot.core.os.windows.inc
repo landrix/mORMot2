@@ -1177,7 +1177,7 @@ var
   fa: WIN32_FILE_ATTRIBUTE_DATA;
 begin
   result := (FileName <> '') and
-            GetFileAttributesInternal(FileName, fa) and
+            GetFileAttributesInternal(FileName, fa, {followlink=}false) and
             (fa.dwFileAttributes and FILE_ATTRIBUTE_REPARSE_POINT <> 0);
 end;
 
@@ -1440,10 +1440,10 @@ begin
 end;
 
 const
-  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2; // devmode
+  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2; // try devmode first
 var
   CreateSymbolicLinkW: function(lpSymlinkFileName, lpTargetFileName: PWideChar;
-    dwFlags: DWord): BOOL; stdcall;
+    dwFlags: DWord): byte; stdcall; // BYTEBOOL, not BOOL
   CreateSymbolicLinkFlags: DWord = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
 
 function FileSymLink(const SymLink, Target: TFileName): boolean;
@@ -1458,13 +1458,17 @@ begin
     exit;
   sw := W32(SymLink, s);
   tw := W32(Target, t);
-  result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags);
-  if result or
-     (CreateSymbolicLinkFlags = 0) or
-     (GetLastError <> ERROR_INVALID_PARAMETER) then
-    exit;
-  CreateSymbolicLinkFlags := 0; // unsupported before Windows version 1703
-  result := CreateSymbolicLinkW(sw, tw, 0);
+  result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags) <> 0;
+  if not result and
+     (CreateSymbolicLinkFlags <> 0) and
+     (GetLastError = ERROR_INVALID_PARAMETER) then
+  begin
+    CreateSymbolicLinkFlags := 0; // fallback
+    result := CreateSymbolicLinkW(sw, tw, 0) <> 0;
+  end;
+  if result and
+     (wsWine in WindowsSpecs) then // some Wine stub always returns true
+    result := FileIsSymLink(SymLink);
 end;
 
 function ValidHandle(Handle: THandle): boolean;
@@ -2390,6 +2394,8 @@ var
   mem: TProcessMemoryCounters;
 begin
   result := false;
+  WorkKB := 0; // even if GetProcessMemoryInfo() fails
+  VirtualKB := 0;
   if not DelayedGetProcessMemoryInfo then
     exit;
   h := OpenProcess(OpenProcessAccess, false, PID);
@@ -2589,8 +2595,11 @@ begin
      result := BCryptGenRandom(nil, Buffer, Len, SYSTEM_PREFERRED_RNG) = NOERROR;
   end;
   if not result then
-    // OS API call failed -> fallback to our TLecuyer gsl_rng_taus2 generator
-    SharedRandom.Fill(pointer(Buffer), Len)
+  begin
+    // OS API failure: non-cryptographic fallback, result remains false
+    FillCharFast(Buffer^, Len, 0);
+    SharedRandom.Fill(pointer(Buffer), Len);
+  end
   else if Len >= SizeOf(SystemEntropy.LiveFeed) then
     crcblock(@SystemEntropy.LiveFeed, pointer(Buffer)); // shuffle live state
 end;
@@ -3278,10 +3287,10 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadOpenValue(root: TWinRegistryRoot; keyname: PWideChar): boolean;
+function TWinRegistry.ReadOpenValue(root: TWinRegistryRoot; const keyname: TWideConst): boolean;
 begin
   key := 0;
-  result := RegOpenKeyExW(_HKEY[root], keyname, 0, KEY_QUERY_VALUE, key) = NO_ERROR;
+  result := RegOpenKeyExW(_HKEY[root], pointer(keyname), 0, KEY_QUERY_VALUE, key) = NO_ERROR;
 end;
 
 function TWinRegistry.ReadReOpen(root: TWinRegistryRoot;
@@ -3311,7 +3320,7 @@ begin
   PByte(kind)^ := rtype;
 end;
 
-function TWinRegistry.ReadTempBuffer(entry: PWideChar; var data: TSynTempBuffer;
+function TWinRegistry.ReadTempBuffer(const entry: TWideConst; var data: TSynTempBuffer;
   allowed: TWinRegistryKinds; kind: PWinRegistryKind): boolean;
 var
   rsize, res, rtype: DWord;
@@ -3322,14 +3331,14 @@ begin
     exit;
   rsize := {%H-}data.Init; // most of the time, a single call is enough
   rtype := 0;
-  res := RegQueryValueExW(key, entry, nil, @rtype, data.buf, @rsize);
+  res := RegQueryValueExW(key, pointer(entry), nil, @rtype, data.buf, @rsize);
   SetWinRegistryKind(@k, rtype);
   if (allowed <> []) and
      not (k in allowed) then
     exit;
   if res <> NO_ERROR then
     if res = ERROR_MORE_DATA then // need more than 4KB of data (unlikely)
-      res := RegQueryValueExW(key, entry, nil, nil, data.Init(rsize), @rsize)
+      res := RegQueryValueExW(key, pointer(entry), nil, nil, data.Init(rsize), @rsize)
     else
       exit; // most probably ERROR_FILE_NOT_FOUND for unknown entry name
   if res = NO_ERROR then
@@ -3345,7 +3354,7 @@ begin
     data.Done;
 end;
 
-function TWinRegistry.ReadString(entry: PWideChar; andtrim: boolean): RawUtf8;
+function TWinRegistry.ReadString(const entry: TWideConst; andtrim: boolean): RawUtf8;
 var
   k: TWinRegistryKind;
   tmp: TSynTempBuffer;
@@ -3360,7 +3369,7 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadStrings(entry: PWideChar; andtrim: boolean): TRawUtf8DynArray;
+function TWinRegistry.ReadStrings(const entry: TWideConst; andtrim: boolean): TRawUtf8DynArray;
 var
   n, l: PtrUInt;
   p: PWideChar;
@@ -3411,7 +3420,7 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadFileName(entry: PWideChar): TFileName;
+function TWinRegistry.ReadFileName(const entry: TWideConst): TFileName;
 var
   tmp: TSynTempBuffer;
 begin
@@ -3422,21 +3431,21 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadData(entry: PWideChar): RawByteString;
+function TWinRegistry.ReadData(const entry: TWideConst): RawByteString;
 var
   rsize: DWord;
 begin
   FastAssignNew(result);
   rsize := 0;
-  if (RegQueryValueExW(key, entry, nil, nil, nil, @rsize) <> NO_ERROR) and
+  if (RegQueryValueExW(key, pointer(entry), nil, nil, nil, @rsize) <> NO_ERROR) and
      (rsize <> 0) then
     exit;
-  if RegQueryValueExW(key, entry, nil, nil,
+  if RegQueryValueExW(key, pointer(entry), nil, nil,
        FastNewRawByteString(result, rsize), @rsize) <> NO_ERROR then
     FastAssignNew(result);
 end;
 
-function TWinRegistry.ReadDword(entry: PWideChar): cardinal;
+function TWinRegistry.ReadDword(const entry: TWideConst): cardinal;
 var
   n, t: DWord; // safer with an explicit n local variable
 begin
@@ -3449,7 +3458,7 @@ begin
     result := 0;
 end;
 
-function TWinRegistry.ReadQword(entry: PWideChar): QWord;
+function TWinRegistry.ReadQword(const entry: TWideConst): QWord;
 var
   q: QWord; // safer with an explicit local variable
 begin
@@ -3459,14 +3468,14 @@ begin
     result := 0;
 end;
 
-function TWinRegistry.ReadBuffer(entry: PWideChar; data: pointer; datalen: DWord;
+function TWinRegistry.ReadBuffer(const entry: TWideConst; data: pointer; datalen: DWord;
   kind: PWinRegistryKind): boolean;
 var
   rtype: DWord;
 begin
   rtype := 0;
   result := (key <> 0) and
-            (RegQueryValueExW(key, entry, nil, @rtype, data, @datalen) = NO_ERROR);
+            (RegQueryValueExW(key, pointer(entry), nil, @rtype, data, @datalen) = NO_ERROR);
   if result then
     SetWinRegistryKind(kind, rtype);
 end;
@@ -3479,7 +3488,7 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadMax(entry: PWideChar; Data: pointer; MaxDataLen: DWord): DWord;
+function TWinRegistry.ReadMax(const entry: TWideConst; Data: pointer; MaxDataLen: DWord): DWord;
 var
   tmp: RawByteString;
 begin
@@ -3492,13 +3501,13 @@ begin
   MoveFast(pointer(tmp)^, Data^, result);
 end;
 
-function TWinRegistry.ReadSize(entry: PWideChar; kind: PWinRegistryKind): integer;
+function TWinRegistry.ReadSize(const entry: TWideConst; kind: PWinRegistryKind): integer;
 var
   n, rtype: cardinal; // safer with an explicit local variable
 begin
   n := 0;
   rtype := 0;
-  if RegQueryValueExW(key, entry, nil, @rtype, nil, @n) = NO_ERROR then
+  if RegQueryValueExW(key, pointer(entry), nil, @rtype, nil, @n) = NO_ERROR then
   begin
     SetWinRegistryKind(kind, rtype);
     result := n;
@@ -3529,6 +3538,37 @@ begin
   end;
   tmp.Done;
 end;
+
+function TWinRegistry.ReadEnumValueNames: TRawUtf8DynArray;
+var
+  count, maxlen, i, len: DWord;
+  tmp: TSynTempBuffer;
+begin
+  result := nil;
+  count := 0;
+  if (RegQueryInfoKeyW(key, nil, nil, nil, nil, nil, nil,
+       @count, @maxlen, nil, nil, nil) <> NO_ERROR) or
+     (count = 0) then
+    exit;
+  SetLength(result, count);
+  inc(maxlen);
+  tmp.Init(maxlen * SizeOf(WideChar));
+  try
+    for i := 0 to count - 1 do
+    begin
+      len := maxlen;
+      if RegEnumValueW(key, i, tmp.buf, len, nil, nil, nil, nil) <> NO_ERROR then
+      begin
+        result := nil;
+        exit;
+      end;
+      Unicode_ToUtf8(tmp.buf, len, result[i]);
+    end;
+  finally
+    tmp.Done;
+  end;
+end;
+
 
 const
   _TokenVirtualizationEnabled = TTokenInformationClass(24); // for oldest Delphi
@@ -3681,7 +3721,7 @@ begin
   end;
 end;
 
-function ReadRegString(Root: TWinRegistryRoot; Path, Value: PWideChar): string;
+function ReadRegString(Root: TWinRegistryRoot; const Path, Value: TWideConst): string;
 var
   reg: TWinRegistry;
 begin
@@ -3690,7 +3730,7 @@ begin
   reg.Close;
 end;
 
-function ReadRegDWord(Root: TWinRegistryRoot; Path, Value: PWideChar): cardinal;
+function ReadRegDWord(Root: TWinRegistryRoot; const Path, Value: TWideConst): cardinal;
 var
   reg: TWinRegistry;
 begin
@@ -4703,7 +4743,7 @@ function GetExitCodeProcess(hProcess: THandle; out lpExitCode: cardinal): BOOL;
   stdcall; external kernel32;
 
 function CreateJobToClose(parentpid: cardinal; const ctxt: ShortString;
-   allowSilentBreakaway: boolean): THandle;
+   allowSilentBreakaway, allowBreakaway: boolean): THandle;
 var
   security: TSecurityAttributes;
   limits: TJobObjectExtendedLimitInformation;
@@ -4722,7 +4762,9 @@ begin
     exit;
   end;
   FillCharFast(limits, SizeOf(limits), 0);
-  flags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE or JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+  flags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if allowBreakaway then
+    flags := flags or JOB_OBJECT_LIMIT_BREAKAWAY_OK;
   if allowSilentBreakaway then // relaxed for children (e.g. ServiceUI.exe)
     flags := flags or JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
   limits.BasicLimitInformation.LimitFlags := flags;
@@ -5146,23 +5188,21 @@ begin
     result := 0;
 end;
 
-// append an argument to a command line, quoted as CommandLineToArgvW() expects
-procedure AppendArg(var line: TRunArg; const arg: TRunArg);
+function WinQuoteCommandArg(const arg: TRunArg; AlwaysQuote: boolean): TRunArg;
 var
   i, bs: PtrInt;
   c: char;
 begin
-  if line <> '' then
-    line := line + ' ';
-  if (arg <> '') and
+  if not AlwaysQuote and
+     (arg <> '') and
      (Pos(' ', arg) = 0) and
      (Pos(#9, arg) = 0) and
      (Pos('"', arg) = 0) then
   begin
-    line := line + arg;
+    result := arg;
     exit;
   end;
-  line := line + '"';
+  result := '"';
   bs := 0;
   for i := 1 to length(arg) do
   begin
@@ -5174,10 +5214,19 @@ begin
     end;
     if c = '"' then
       bs := bs * 2 + 1; // escape the backslashes and the double quote
-    line := line + StringOfChar('\', bs) + c;
+    result := result + StringOfChar('\', bs) + c;
     bs := 0;
   end;
-  line := line + StringOfChar('\', bs * 2) + '"'; // before the final quote
+  result := result + StringOfChar('\', bs * 2) + '"'; // before the final quote
+end;
+
+// append one argument, preserving the existing minimal quoting
+procedure AppendArg(var line: TRunArg; const arg: TRunArg);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  if line <> '' then
+    line := line + ' ';
+  line := line + WinQuoteCommandArg(arg, {AlwaysQuote=}false);
 end;
 
 function TExternalProcess.DoStart(const cmd: TRunArg; const args: array of TRunArg;
@@ -5253,7 +5302,13 @@ begin
   if not CreatePipe(outr, outw, nil, 0) then
     exit;
   if roStdinPipe in options then
-    CreatePipe(inr, inw, nil, 0)
+  begin
+    if fStdinPosition <> 0 then
+      n := 65536 // allow several nonblocking 4 KiB writes per poll
+    else
+      n := 0;
+    CreatePipe(inr, inw, nil, n);
+  end
   else if roStdinNull in options then
     inr := CreateFileW('NUL', GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_WRITE,
       nil, OPEN_EXISTING, 0, 0)
@@ -5265,13 +5320,25 @@ begin
     CreatePipe(errr, errw, nil, 0)
   else if roStderrMerge in options then
     errw := outw
+  else if roStderrNull in options then
+      errw := CreateFileW('NUL', GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE,
+        nil, OPEN_EXISTING, 0, 0)
   else
     errw := DuplicateStdHandle(STD_ERROR_HANDLE);
-  if ((roStdinPipe in options) and
+  flags := PIPE_NOWAIT;
+  if ((fStdinPosition <> 0) and
+      ((inw = 0) or
+       not SetNamedPipeHandleState(inw, flags, nil, nil))) or
+     ((roStdinPipe in options) and
       (inw = 0)) or
+     ((roStdinNull in options) and
+      (inr = 0)) or
      ((roStderrPipe in options) and
-      (errr = 0)) then
+      (errr = 0)) or
+     (errw = INVALID_HANDLE_VALUE) then
   begin
+    if errw = INVALID_HANDLE_VALUE then
+      errw := 0;
     CloseChildHandles;
     CloseValid(inw);
     CloseValid(outr);
@@ -5363,13 +5430,28 @@ begin
   // put the process in its own job, to terminate it with its children
   if roCloseChildren in options then
     fJob := CreateJobToClose(pi.dwProcessId, 'ExternalProcess',
-      {allowSilentBreakaway=}false) // false: children should stay in the job
+      {allowSilentBreakaway=}false, {allowBreakaway=}false)
   else
     fJob := CreateJobObjectA(nil, nil);
   if (fJob <> 0) and
-     not AssignProcessToJobObject(fJob, pi.hProcess) then
-    CloseValid(fJob); // e.g. before Windows 8 in a job with no breakaway
-  ResumeThread(pi.hThread);
+     not AssignJobToProcess(fJob, pi.hProcess, 'ExternalProcess') then
+    CloseValid(fJob);
+  // with roCloseChildren, never resume a child if containment failed
+  created := not ((roCloseChildren in options) and (fJob = 0));
+  if created then
+    created := ResumeThread(pi.hThread) <> cardinal(-1);
+  if not created then
+  begin
+    TerminateProcess(pi.hProcess, 255);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseValid(fJob);
+    CloseValid(inw);
+    CloseValid(outr);
+    CloseValid(errr);
+    CloseValid(fWakeUpRead);
+    exit; // fState is still epsFailed
+  end;
   CloseHandle(pi.hThread);
   fProcess := pi.hProcess;
   fPid := pi.dwProcessId;
@@ -5430,6 +5512,7 @@ function TExternalProcess.DoPump(timeoutms: integer): integer;
 var
   endtix: Int64;
   ms: cardinal;
+  wrote: boolean;
   buf: TBuffer64K;
 
   // anonymous pipes can't be waited for: peek, and read what is available
@@ -5471,17 +5554,25 @@ begin
     if (fStdout = 0) and
        (fStderr = 0) then
     begin
+      if fStdinPosition <> 0 then
+        EndStdinContent;
       SetFlag(fOutputEof);
       if result = 0 then
         result := -1;
       exit;
     end;
+    wrote := (fStdinPosition <> 0) and PumpStdin;
     if (result > 0) or
        IsSet(fTerminated) or
        (timeoutms = 0) or
        ((endtix <> 0) and
         (GetTickCount64 >= endtix)) then
       exit;
+    if wrote then
+    begin
+      ms := 1;
+      continue;
+    end;
     if fWakeUpRead <> 0 then
       WaitForSingleObject(fWakeUpRead, ms) // DoWakeUp
     else
@@ -5489,6 +5580,16 @@ begin
     if ms < 16 then
       ms := ms shl 1; // poll up to every 16 ms when idle
   until false;
+end;
+
+function TExternalProcess.DoWriteSome(p: pointer; len: integer): integer;
+var
+  n: cardinal;
+begin
+  if WriteFile(fStdin, p^, len, n, nil) then
+    result := n
+  else
+    result := -1;
 end;
 
 function TExternalProcess.DoWrite(p: pointer; len: PtrInt): boolean;
@@ -5644,7 +5745,7 @@ begin
     RedirectCode(@MoveFast, @System.Move);
     {$endif ISDELPHI}
     RedirectCode(@SynLZdecompress1, @SynLZdecompress1Pas); // bypass SSE2 code
-    RedirectCode(@ByteScanIndex,    @ByteScanIndexPas);
+    ByteScanIndex := @ByteScanIndexPas;
     RedirectCode(@IntegerScanIndex, @IntegerScanIndexPas);
     RedirectCode(@WordScanIndex,    @WordScanIndexPas);
     // note: FillCharFast is handled by mormot.core.base via ERMSB, but some
@@ -5818,9 +5919,9 @@ begin
   end;
   if (OSVersion in [wEleven, wEleven_64]) or
      (OSVersion >= wServer2022_64) then
-    // TLS 1.3 is officially supported starting in Windows 11 and Server 2022.
-    // Enabling TLS 1.3 on earlier versions of Windows is possible through the
-    // registry, but is explictly documented as unsafe by Microsoft.
+    // TLS 1.3 is officially supported starting in Windows 11 and Server 2022:
+    // enabling TLS 1.3 on earlier versions of Windows is possible through the
+    // registry, but is explictly documented as unsafe by Microsoft
     include(WindowsSpecs, wsTls13);
   h := GetModuleHandle(ntdll); // late binding over unstable / altered API
   if h > 0 then

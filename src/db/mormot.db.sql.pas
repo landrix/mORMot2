@@ -235,6 +235,7 @@ type
     // - for TSqlDBFirebirdStatement: used to store XSQLVAR.sqltype
     // - for TSqlDBDatasetStatement: indicates the TField class type, i.e.
     // 0=TField, 1=TLargeIntField, 2=TWideStringField
+    // - for TSqlDBProxyStatement: used to store the transmitted column type
     ColumnValueDBType: smallint;
     /// driver-specific encoding information
     // - for mormot.db.sql.oracle: used to store the ftUtf8 column encoding, i.e.
@@ -904,7 +905,7 @@ type
     /// create a TDocVariant custom variant containing all columns values
     // - will create a "fast" TDocVariant object instance with all fields
     // - see also FetchAllToDocVariantArray() method
-    procedure RowDocVariant(out aDocument: variant;
+    procedure RowDocVariant(var aDocument: variant;
       aOptions: TDocVariantOptions = JSON_FAST);
     /// return the associated statement instance
     function Instance: TSqlDBStatement;
@@ -1039,6 +1040,7 @@ type
     /// bind an array of fields from an existing SQL statement
     // - can be used e.g. after ColumnsToSqlInsert() method call for fast data
     // conversion between tables
+    // - Fields[]=ftUnknown will use the type of the current Rows value
     procedure BindFromRows(const Fields: TSqlDBFieldTypeDynArray; Rows: TSqlDBStatement);
     /// bind a special CURSOR parameter to be returned as a mormot.db.sql result set
     // - Cursors are not handled internally by mORMot, but some databases (e.g.
@@ -1067,12 +1069,12 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer; const Values: array of Int64); overload;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64);
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer; const Values: array of double); overload;
+    procedure BindArrayDouble(Param: integer; const Values: array of double);
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - values are stored as in SQL (i.e. 'YYYY-MM-DD hh:mm:ss')
@@ -1277,7 +1279,8 @@ type
     cpfDeleteConnectionInOwnThread,
     cpfArrayParamsAsBinary,
     cpfSQliteUseMormotCollations,
-    cpfProxyHandleConnection);
+    cpfProxyHandleConnection,
+    cpfPreserveRowColumnTypes);
   /// store TSqlDBConnectionProperties internal flags
   // - exposed as boolean properties for mORMot 1 and existing code compatibility
   TSqlDBConnectionPropertiesFlags = set of TSqlDBConnectionPropertiesFlag;
@@ -1742,7 +1745,7 @@ type
     // published property
     // - return e.g. property type information as:
     // ! 'Name: RawUtf8 read fName write fName index 20;';
-    class function GetFieldORMDefinition(const Column: TSqlDBColumnDefine): RawUtf8;
+    class function GetFieldOrmDefinition(const Column: TSqlDBColumnDefine): RawUtf8;
     /// check if the supplied text word is not a keyword for a given database engine
     class function IsSqlKeyword(aDB: TSqlDBDefinition; aWord: RawUtf8): boolean;
       overload; virtual;
@@ -1965,6 +1968,16 @@ type
     // - only set for TSqlDBPostgresConnectionProperties by now
     property NoBlobBindArray: boolean
       index cpfNoBlobBindArray read GetFlag write SetFlag;
+    /// let FetchAllToBinary() store each SQLite3 value with its own type
+    // - a SQLite3 expression has no column type: by default, the type of its
+    // first row is used for all rows, so 19.95 is truncated to 19 after a 7
+    // - set to TRUE to preserve all values, e.g. for ToDataSet() or TSqlDataSet
+    // - also applies to a column with a declared type if a row was already
+    // fetched, e.g. to the columns following an expression
+    // - with mormot.db.proxy, it should be set on the client side: the option of
+    // the server is not used, and older servers ignore the one of the client
+    property PreserveRowColumnTypes: boolean
+      index cpfPreserveRowColumnTypes read GetFlag write SetFlag;
     {$ifndef UNICODE}
     /// set to true to force all variant conversion to WideString instead of
     // the default faster AnsiString, for pre-Unicode version of Delphi
@@ -2054,6 +2067,15 @@ type
     // - this default implementation will release all cached statements: so it
     // should be called in overridden methods BEFORE actual disconnection
     procedure Disconnect; virtual;
+    /// release all statements of the NewStatementPrepared() cache
+    // - statements still in use are not freed: they will be released with
+    // their last ISqlDBStatement reference, but won't be reused any more
+    // - is called by NewStatementPrepared() when the connection was lost without
+    // any Disconnect, e.g. TSqlDBZeosConnection after a "server has gone away":
+    // the cached statements belong to the broken connection and should not be
+    // reused once NewStatement or Connect reopened this same instance
+    // - returns the number of statements removed from the cache
+    function ClearStatementCache: integer; virtual;
     /// return TRUE if Connect has been already successfully called
     function IsConnected: boolean; virtual; abstract;
     /// initialize a new SQL query statement for the given connection
@@ -2095,7 +2117,7 @@ type
     // - the corresponding table will be created within the current connection,
     // if it does not exist
     // - if the column types are not set, they will be identified from the
-    // first row of data
+    // first row of data - but SQLite3 will bind each value with its own type
     // - INSERTs will be nested within a transaction if WithinTransaction is TRUE
     // - will raise an Exception in case of error
     function NewTableFromRows(const TableName: RawUtf8; Rows: TSqlDBStatement;
@@ -2181,7 +2203,8 @@ type
     dsfExpectResults,
     dsfForceBlobAsNull,
     dsfForceDateWithMS,
-    dsfShouldLogSQL);
+    dsfShouldLogSQL,
+    dsfPreserveRowColumnTypes);
   /// store TSqlDBStatement internal flags
   // - exposed as boolean properties for mORMot 1 and existing code compatibility
   TSqlDBStatementFlags = set of TSqlDBStatementFlag;
@@ -2331,6 +2354,7 @@ type
     /// bind an array of fields from an existing SQL statement
     // - can be used e.g. after ColumnsToSqlInsert() method call for fast data
     // conversion between tables
+    // - Fields[]=ftUnknown will use the type of the current Rows value
     procedure BindFromRows(
       const Fields: TSqlDBFieldTypeDynArray; Rows: TSqlDBStatement);
     /// bind a special CURSOR parameter to be returned as a mormot.db.sql result set
@@ -2362,13 +2386,12 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; virtual;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); virtual;
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer;
+    procedure BindArrayDouble(Param: integer;
       const Values: array of double); overload; virtual;
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
@@ -2649,7 +2672,7 @@ type
     /// create a TDocVariant custom variant containing all columns values
     // - will create a "fast" TDocVariant object instance with all fields
     // - see also FetchAllToDocVariantArray() method
-    procedure RowDocVariant(out aDocument: variant;
+    procedure RowDocVariant(var aDocument: variant;
       aOptions: TDocVariantOptions = JSON_FAST); virtual;
     /// return a special CURSOR Column content as a mormot.db.sql result set
     // - Cursors are not handled internally by mORMot, but some databases (e.g.
@@ -2670,8 +2693,7 @@ type
     procedure ColumnsToJson(WR: TResultsWriter); virtual;
     /// compute the SQL INSERT statement corresponding to this columns row
     // - and populate the Fields[] array with columns information (type and name)
-    // - if the current column value is NULL, will return ftNull: it is up to the
-    // caller to set the proper field type
+    // - if the current column value is NULL, its type will be set to ftBlob
     // - the SQL statement is prepared with bound parameters, e.g.
     // $ insert into TableName (Col1,Col2) values (?,N)
     // - used e.g. to convert some data on the fly from one database to another,
@@ -2702,6 +2724,7 @@ type
     // variable (from SysUtils) to reflect the current system definition (some
     // country use ',' as decimal separator, for instance our "douce France")
     // - AddBOM will add a UTF-8 Byte Order Mark at the beginning of the content
+    // - if Tab=FALSE, texts will be "quoted" with "" as inner quote (RFC 4180)
     // - BLOB fields will be appended as "blob" with no data
     // - returns the number of row data returned
     function FetchAllToCsvValues(Dest: TStream; Tab: boolean;
@@ -2752,6 +2775,10 @@ type
     // - used internally by the implementation units, e.g. for errors logging
     property SqlCurrent: RawUtf8
       read GetSqlCurrent;
+    /// let FetchAllToBinary() store each SQLite3 value with its own type
+    // - set from TSqlDBConnectionProperties.PreserveRowColumnTypes by default
+    property PreserveRowColumnTypes: boolean
+      index dsfPreserveRowColumnTypes read GetFlag write SetFlag;
   published
     /// the prepared SQL statement, as supplied to Prepare() method
     property Sql: RawUtf8
@@ -2988,15 +3015,14 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will call BindArray() after conversion into
     // RawUtf8 items, stored in TSqlDBParam.VArray
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; override;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); override;
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
     // - this default implementation will call BindArray() after conversion into
     // RawUtf8 items, stored in TSqlDBParam.VArray
-    procedure BindArray(Param: integer;
+    procedure BindArrayDouble(Param: integer;
       const Values: array of double); overload; override;
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
@@ -3408,19 +3434,18 @@ begin
   begin
     if not p.ParseNextAny then
       exit; // input parsing error
-    case ParamType of
-      ftUtf8: // SQL single-quoted string
-        QuotedStr(p.Value, p.ValueLen, '''', Values[i]);
-      ftDate: // normalize
-        DateTimeToIso8601Var(Iso8601ToDateTimePUtf8Char(p.Value, p.ValueLen),
-          {expanded=}true, DateMS, TimeSeparator, '''', Values[i]);
+    if p.Value = nil then
+      Values[i] := NULL_STR_VAR // null for any ParamType
     else
-      if (p.Value = '') and
-         not p.WasString then
-        Values[i] := NULL_STR_VAR
+      case ParamType of
+        ftUtf8: // SQL single-quoted string
+          QuotedStr(p.Value, p.ValueLen, '''', Values[i]);
+        ftDate: // normalize
+          DateTimeToIso8601Var(Iso8601ToDateTimePUtf8Char(p.Value, p.ValueLen),
+            {expanded=}true, DateMS, TimeSeparator, '''', Values[i]);
       else
         FastSetString(Values[i], p.Value, p.ValueLen);
-    end;
+      end;
   end;
   result := true;
 end;
@@ -3979,7 +4004,7 @@ begin
     AppendShortToUtf8(' *', result);
 end;
 
-class function TSqlDBConnectionProperties.GetFieldORMDefinition(
+class function TSqlDBConnectionProperties.GetFieldOrmDefinition(
   const Column: TSqlDBColumnDefine): RawUtf8;
 begin
   // 'Name: RawUtf8 index 20 read fName write fName;';
@@ -6041,7 +6066,7 @@ begin
       else
         Bind(Param, 0, IO);
     varByte:
-      Bind(Param, vd.VInteger, IO);
+      Bind(Param, vd.VByte, IO);
     varSmallint:
       Bind(Param, vd.VSmallInt, IO);
     varShortInt:
@@ -6116,7 +6141,7 @@ begin
       [self, Param, ToText(ParamType)^]);
 end;
 
-procedure TSqlDBStatement.BindArray(Param: integer; const Values: array of Int64);
+procedure TSqlDBStatement.BindArrayInt(Param: integer; const Values: array of Int64);
 begin
   BindArray(Param, ftInt64, nil, 0); // will raise an exception (Values=nil)
 end;
@@ -6126,7 +6151,7 @@ begin
   BindArray(Param, ftUtf8, nil, 0); // will raise an exception (Values=nil)
 end;
 
-procedure TSqlDBStatement.BindArray(Param: integer; const Values: array of double);
+procedure TSqlDBStatement.BindArrayDouble(Param: integer; const Values: array of double);
 begin
   BindArray(Param, ftDouble, nil, 0); // will raise an exception (Values=nil)
 end;
@@ -6187,7 +6212,10 @@ begin
   fConnection := aConnection;
   SetFlag(dsfStripSemicolon, true);
   if aConnection <> nil then
+  begin
     fDbms := aConnection.fProperties.GetDbms;
+    PreserveRowColumnTypes := aConnection.fProperties.PreserveRowColumnTypes;
+  end;
 end;
 
 function TSqlDBStatement.ColumnCount: integer;
@@ -6492,7 +6520,8 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddFieldName(ColumnName(col)); // add '"ColumnName":'
+    W.AddJsonString(ColumnName(col)); // add '"ColumnName":'
+    W.AddDirect(':');
     ColumnToJson(col, W);
     W.AddComma;
   end;
@@ -6597,13 +6626,12 @@ begin
     // add CSV header
     for F := 0 to FMax do
     begin
+      tmp := ColumnName(F);
       if not Tab then
-        W.AddDirect('"');
-      W.AddString(ColumnName(F));
-      if Tab then
-        W.AddDirect(#9)
+        W.AddQuotedStr(pointer(tmp), length(tmp), '"')
       else
-        W.AddDirect('"', CommaSep);
+        W.AddNoJsonEscape(pointer(tmp), length(tmp));
+      W.AddDirect(CommaSep);
     end;
     W.CancelLastChar;
     W.AddCR;
@@ -6635,11 +6663,7 @@ begin
             end;
           ftUtf8:
             if not Tab then
-            begin
-              W.Add('"');
-              W.AddJsonEscape(V.VText);
-              W.AddDirect('"');
-            end
+              W.AddQuotedStr(V.VText, StrLen(V.VText), '"')
             else
               W.AddNoJsonEscape(V.VText, StrLen(V.VText));
           ftBlob:
@@ -6768,6 +6792,10 @@ begin
            (currentRow = 0) and
            Step then
           ft := ColumnType(f, @fieldsize); // e.g. SQLite3 -> fetch and guess
+        if (currentRow > 0) and
+           (fDbms = dSQLite) and
+           (dsfPreserveRowColumnTypes in fFlags) then
+          ft := ftUnknown; // this was only the type of the current row
         coltypes[f] := ft;
         W.Write1(ord(ft));
         W.WriteVarUInt32(fieldsize);
@@ -7232,7 +7260,7 @@ begin
   TSynVarData(result).VAny  := self;
 end;
 
-procedure TSqlDBStatement.RowDocVariant(out aDocument: variant;
+procedure TSqlDBStatement.RowDocVariant(var aDocument: variant;
   aOptions: TDocVariantOptions);
 var
   n, F: PtrInt;
@@ -7247,6 +7275,7 @@ begin
     names[F] := ColumnName(F);
     ColumnToVariant(F, values[F], {forceutf8=}true);
   end;
+  VarClear(aDocument); // "out variant" may be buggy on some compilers
   TDocVariantData(aDocument).InitObjectFromVariants(names, values, aOptions);
 end;
 
@@ -7337,15 +7366,20 @@ procedure TSqlDBStatement.BindFromRows(const Fields: TSqlDBFieldTypeDynArray;
   Rows: TSqlDBStatement);
 var
   F: integer;
+  ft: TSqlDBFieldType;
 begin
   if (self <> nil) and
      (Fields <> nil) and
      (Rows <> nil) then
     for F := 0 to high(Fields) do
+    begin
+      ft := Fields[F];
+      if ft = ftUnknown then
+        ft := Rows.ColumnType(F); // per-row column type (SQLite3 only)
       if Rows.ColumnNull(F) then
         BindNull(F + 1)
       else
-        case Fields[F] of
+        case ft of
           ftNull:
             BindNull(F + 1);
           ftInt64:
@@ -7361,6 +7395,7 @@ begin
           ftBlob:
             BindBlob(F + 1, Rows.ColumnBlob(F));
         end;
+    end;
 end;
 
 procedure TSqlDBStatement.BindCursor(Param: integer);
@@ -7469,13 +7504,53 @@ begin
   end;
   if InTransaction then
   try
-    if RollbackOnDisconnect then
+    if RollbackOnDisconnect and
+       IsConnected then       // cannot rollback a broken connection
     begin
       fTransactionCount := 1; // flush transaction nesting level
       Rollback;
     end;
   finally
-    fTransactionCount := 0; // flush transaction nesting level
+    fTransactionCount := 0;   // flush transaction nesting level
+  end;
+end;
+
+function TSqlDBConnection.ClearStatementCache: integer;
+var
+  cache: TRawUtf8List;
+  obj: PPointerArray;
+  stmt: TSqlDBStatement;
+  i: PtrInt;
+begin
+  result := 0;
+  if fCache = nil then
+    exit;
+  InternalProcess(speActive);
+  fCacheSafe.Lock; // protect fCache access
+  try
+    cache := fCache;
+    fCache := nil; // the next NewStatementPrepared() will create a new list
+    fCacheLast := '';
+    fCacheLastIndex := 0;
+  finally
+    fCacheSafe.UnLock;
+    InternalProcess(speNonActive);
+  end;
+  if cache = nil then
+    exit;
+  try
+    cache.Flags := cache.Flags - [fObjectsOwned]; // follow the RefCount
+    obj := cache.ObjectPtr;
+    if obj <> nil then
+      for i := 0 to cache.Count - 1 do
+      begin
+        stmt := obj[i];
+        exclude(stmt.fCache, scOnClient);
+        stmt._Release; // owned by the cache: freed now unless still in use
+        inc(result);
+      end;
+  finally
+    cache.Free;
   end;
 end;
 
@@ -7590,6 +7665,7 @@ var
         if iscacheable then
           include(stmt.fCache, scPossible);
         stmt.Prepare(aSql, ExpectResults);
+        result := stmt; // acquire our reference before publishing to the cache
         if tocache then
         begin
           fCacheSafe.Lock; // protect fCache access
@@ -7612,7 +7688,6 @@ var
             fCacheSafe.UnLock;
           end;
         end;
-        result := stmt;
       finally
         InternalProcess(speNonActive);
       end;
@@ -7628,7 +7703,8 @@ var
           SynDBLog.Add.LogLines(sllSQL, pointer(cachedsql), self, '--');
         end;
         {$endif SYNDB_SILENCE}
-        stmt.Free;
+        if result = nil then
+          stmt.Free; // no interface reference acquired if Prepare failed
         result := nil;
         ExceptionUtf8(E, fErrorMessage);
         fErrorException := PPointer(E)^;
@@ -7644,6 +7720,12 @@ begin
   fErrorException := nil;
   if length(aSql) < 5 then
     exit;
+  // statements prepared on a lost connection are invalid: e.g. Zeos clears
+  // their bound parameters positions, so "select ... where id=?" executed
+  // as "1select ... where id=?" once NewStatement reopened this instance
+  if (fCache <> nil) and
+     not IsConnected then
+    ClearStatementCache;
   // first check if could be retrieved from cache
   cachedsql := aSql;
   stmt := nil;
@@ -7718,6 +7800,8 @@ begin
   if result <> nil then
   begin
     stmt.Reset; // process outside the lock
+    // may have been changed since this statement was cached
+    stmt.PreserveRowColumnTypes := fProperties.PreserveRowColumnTypes;
     exit;       // return the cached statement
   end;
   // not in cache (or not cacheable) -> prepare now
@@ -7799,14 +7883,10 @@ function TSqlDBConnection.NewTableFromRows(const TableName: RawUtf8;
     begin
       SetLength(ColumnForcedTypes, n);
       for i := 0 to n - 1 do
-        case fields[i].DBType of
-          ftUnknown:
-            ColumnForcedTypes[i] := ftInt64;
-          ftNull:
-            ColumnForcedTypes[i] := ftBlob; // assume NULL is a BLOB
+        if Properties.Dbms = dSQLite then
+          ColumnForcedTypes[i] := ftUnknown // each value has its own type
         else
           ColumnForcedTypes[i] := fields[i].DBType;
-        end;
     end;
     if not Properties.TableExists(TableName) then
       Properties.ExecuteNoResult(
@@ -8305,7 +8385,7 @@ begin
       end;
 end;
 
-procedure TSqlDBStatementWithParams.BindArray(Param: integer;
+procedure TSqlDBStatementWithParams.BindArrayDouble(Param: integer;
   const Values: array of double);
 var
   i: PtrInt;
@@ -8315,7 +8395,7 @@ begin
       DoubleToStr(Values[i], VArray[i]);
 end;
 
-procedure TSqlDBStatementWithParams.BindArray(Param: integer;
+procedure TSqlDBStatementWithParams.BindArrayInt(Param: integer;
   const Values: array of Int64);
 var
   i: PtrInt;
@@ -8551,7 +8631,8 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddFieldName(fColumns[col].ColumnName); // add '"ColumnName":'
+    W.AddJsonString(fColumns[col].ColumnName); // add '"ColumnName":'
+    W.AddDirect(':');
     ColumnToJson(col, W);
     W.AddComma;
   end;
@@ -8577,7 +8658,10 @@ begin
   else
   begin
     result := PDynArray(@fColumn)^.NewPtr;
-    result^.ColumnName := ColName;
+    if ColName <> '' then
+      result^.ColumnName := ColName
+    else // e.g. SELECT count(*) FROM T on MSSQL via ODBC
+      Make(['col_', fColumnCount], result^.ColumnName);
   end;
 end;
 

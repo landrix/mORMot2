@@ -10385,7 +10385,7 @@ var
       if not GetJpegSize(result.Memory, result.Size, jw, jh, jbits) then
         jbits := 24;
       if jbits = 32 then
-        EPdfInvalidValue.RaiseUtf8('TPdfImage.Create: CMYK JPEG not supported', []);
+        EPdfInvalidValue.RaiseUtf8('%.Create: CMYK JPEG not supported', [self]);
     except
       result.Free;
       raise;
@@ -12460,9 +12460,18 @@ begin
       bmp.PixelFormat := pf24bit;
     bmp.Width := ws;
     bmp.Height := hs;
+    {$ifdef FPC}
+    // LCL maps StretchDIBits() to its widgetset stub and caches RawImage
+    // separately from the GDI bitmap handle: use Win32 then drop that cache
+    Windows.StretchDIBits(bmp.Canvas.Handle, 0, 0, ws, hs, Trunc(xs + ox),
+      Trunc(ys + oy), Trunc(ws * fx), Trunc(hs * fy),
+      bits, Windows.PBitmapInfo(Bmi)^, usage, dwRop);
+    bmp.Canvas.Changed;
+    {$else}
     StretchDIBits(bmp.Canvas.Handle, 0, 0, ws, hs, Trunc(xs + ox),
       Trunc(ys + oy), Trunc(ws * fx), Trunc(hs * fy),
       bits, Bmi^, usage, dwRop);
+    {$endif FPC}
     if transparent <> $FFFFFFFF then
     begin
       if integer(transparent) < 0 then
@@ -13752,7 +13761,8 @@ begin
           if tmp[i] = ' ' then
             inc(nspace);
         if (po = tpSetTextJustification) and
-           ((nspace = 0) or (({%H-}w - mw) < nspace)) then
+           ((nspace = 0) or
+            (({%H-}w - mw) < nspace)) then
           po := tpKerningFromAveragePosition;
         if (po = tpExactTextCharacterPositining) and
            (Font.spec.angle <> 0) then

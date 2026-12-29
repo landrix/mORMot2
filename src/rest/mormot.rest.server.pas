@@ -274,6 +274,7 @@ type
     procedure OrmGetConvertOutBodyAsPlainJson(const FieldsCsv: RawUtf8;
       Options: TOrmWriterOptions);
     function StatusCodeToText(Code: cardinal): PRawUtf8; override;
+    procedure ExceptionErrorJson(E: Exception; var Json: RawUtf8); override;
     /// register the interface-based SOA URIs to Server.Router multiplexer
     // - abstract implementation which is to be overridden
     class procedure UriComputeRoutes(Router: TRestRouter; Server: TRestServer); virtual;
@@ -1244,7 +1245,7 @@ type
     /// initialize the RESTful authentication method and its TAesSignature instance
     constructor Create(aServer: TRestServer); override;
     /// will check the caller signature
-    // - retrieve the session ID from "Cookie: ModelRoot=..." HTTP header
+    // - retrieve the session ID from the ModelRoot cookie, respecting rsoCookieSecure
     // - method execution is protected by TRestServer.Sessions.ReadOnlyLock
     function RetrieveSession(Ctxt: TRestServerUriContext): TAuthSession; override;
     /// compute a cookie as expected by RetrieveSession()
@@ -1608,8 +1609,9 @@ type
   // (i.e. in-process, HTTPS, or encrypted WebSockets) - with the only exception
   // of the Timestamp method-based service (for monitoring purposes) - note that
   // this option doesn't make sense behind a proxy, just with a true HTTPS server
-  // - by default, cookies will contain only 'Path=/Model.Root', but
-  // '; Path=/' may be also added setting rsoCookieIncludeRootPath
+  // - by default, cookies will contain only 'Path=/Model.Root', except for
+  // explicit '__Host-' cookies which use 'Path=/'; '; Path=/' may also be
+  // added setting rsoCookieIncludeRootPath
   // - you can disable the 'HttpOnly' flag via rsoCookieHttpOnlyFlagDisable
   // - TRestServerUriContext.AuthenticationBearerToken will return the
   // ?authenticationbearer=... URI parameter value alternatively to the HTTP
@@ -1630,7 +1632,10 @@ type
   // this could be a good option if you don't trust your clients
   // - rsoSessionInConnectionOpaque uses LowLevelConnectionOpaque^.ValueInternal
   // to store the current TAuthSession - could be used with a lot of sessions
-  // - rsoCookieSecure will add the "Secure" directive in the cookie content
+  // - rsoCookieSecure will enforce the "__Secure-" cookie name prefix and
+  // "Secure" attribute, unless an explicit "__Secure-" or "__Host-" name is
+  // supplied; incoming cookies are looked up using the corresponding exact
+  // prefixed name, without fallback
   // - rsoNoUnknownUserResponse returns "Invalid password" instead of "Unknown
   // User" message to avoid client fuzzing about valid User names
   // - rsoPerConnectionNonce will generate a server nonce specific to each
@@ -1640,6 +1645,8 @@ type
   // - rsoAuthenticationBearerHeader let /auth return a "bearer":"xxx" value to
   // be sent with each request as 'Authentication: Bearer xxx' in addition to
   // the regular URI-signing feature - using safe and efficient TAesSignature
+  // - rsoDebugError will include detailed exception JSON in error responses
+  // for debugging purposes - may disclose sensitive information to clients
   TRestServerOption = (
     rsoNoAjaxJson,
     rsoGetAsJsonNotAsString,
@@ -1663,7 +1670,8 @@ type
     rsoCookieSecure,
     rsoNoUnknownUserResponse,
     rsoPerConnectionNonce,
-    rsoAuthenticationBearerHeader);
+    rsoAuthenticationBearerHeader,
+    rsoDebugError);
 
   /// allow to customize the TRestServer process via its Options property
   TRestServerOptions = set of TRestServerOption;
@@ -1848,6 +1856,8 @@ type
     fServiceReleaseTimeoutMicrosec: integer;
     fOnNotifyCallback: TOnRestServerClientCallback;
     fAuthenticationBearerHeader: PAesSignature;
+    fAuthFakeMcf: TModularCryptFormat;
+    fAuthFakeMcfMutualAuth: boolean;
     procedure SetNoAjaxJson(const Value: boolean);
     function GetNoAjaxJson: boolean;
       {$ifdef HASINLINE}inline;{$endif}
@@ -1969,6 +1979,7 @@ type
     /// event to customize the information returned by root/timestamp/info
     // - called by TRestServer.InternalInfo method
     // - you can add some application-level information for monitoring
+    // - recent exception history is not included by default for security
     OnInternalInfo: TOnInternalInfo;
     /// event trigerred when Uri() is called, and at least 128 ms is elapsed
     // - could be used to execute some additional process after a period of time
@@ -2440,6 +2451,17 @@ type
     // - e.g. if HTTP_SUCCESS with no body should be translated into HTTP_NOCONTENT
     property Options: TRestServerOptions
       read fOptions write SetOptions;
+    /// fake MCF algorithm for rsoNoUnknownUserResponse - set at startup
+    // - mcfInvalid/mcfUnknown (default) selects a pseudo-random MCF format
+    // - for homogeneous accounts, specify their actual MCF algorithm instead
+    // - explicit mcfArgon2id works even with no local Argon2id KDF (SCRAM keys)
+    property AuthFakeMcf: TModularCryptFormat
+      read fAuthFakeMcf write fAuthFakeMcf;
+    /// use a '#' rather than '$' fake MCF prefix for SCRAM-like accounts
+    // - set along with AuthFakeMcf to match your stored credentials
+    // - mixed algorithms/parameters or prefixes can still disclose user existence
+    property AuthFakeMcfMutualAuth: boolean
+      read fAuthFakeMcfMutualAuth write fAuthFakeMcfMutualAuth;
     /// set to true if the server will handle per-user authentication and
     // access right management
     // - i.e. if the associated TOrmModel contains TAuthUser and
@@ -2574,6 +2596,14 @@ const
   SERVERDEFAULTMONITORLEVELS: TRestServerMonitorLevels =
     [mlUri, mlTables, mlMethods, mlInterfaces, mlSQLite3];
 
+var
+  /// the default TRestServer.Options set by TRestServer.Create
+  // - breaking change: since mORMot 2.5, weak remote ORM access is disabled,
+  // so to re-enable the previous unsafe behavior, set before TRestServer.Create:
+  // ! exclude(RestServerOptionsDefault, rsoNoTableURI);
+  RestServerOptionsDefault: TRestServerOptions = [
+    rsoNoTableURI];
+
 
 function ToText(res: TOnAuthenticationFailedReason): PShortString; overload;
 function ToText(n: TRestNode): PShortString; overload;
@@ -2702,6 +2732,7 @@ type
   // - rsoEnableLogging enable an associated THttpServerGeneric.Logger instance
   // - rsoTelemetryCsv and rsoTelemetryJson will enable CSV or JSON consolidated
   // per-minute metrics logging via an associated THttpServerGeneric.Analyzer
+  // - rsoHttpDebugError will enable hsoDebugError at HTTP server level
   TRestHttpServerOption = (
     rsoOnlyJsonRequests,
     rsoOnlyValidUtf8,
@@ -2717,7 +2748,8 @@ type
     rsoBan40xIP,
     rsoEnableLogging,
     rsoTelemetryCsv,
-    rsoTelemetryJson);
+    rsoTelemetryJson,
+    rsoHttpDebugError);
 
   /// how to customize TRestHttpServer process
   TRestHttpServerOptions = set of TRestHttpServerOption;
@@ -2901,6 +2933,10 @@ begin
     aCall.InBodyType(fInputContentType, {guessjsonifnone=}false);
   fPlainUrl := pointer(aCall.Url);
   fServer := aServer;
+  fInputCookiesParsed := [];
+  if (aServer <> nil) and
+     (rsoCookieSecure in aServer.fOptions) then
+    include(fInputCookiesParsed, icpSecure);
   fThreadServer := PerThreadRunningContextAddress; // threadvar access once
   fThreadServer^.Request := self;
   fMethodIndex := -1;
@@ -2924,11 +2960,20 @@ begin
 // https://developer.mozilla.org/en-US/docs/Web/Security/Practical_implementation_guides/Cookies
   inherited SetOutSetCookie(aOutSetCookie);
   if StrPosI('; PATH=', pointer(fOutSetCookie)) = nil then
-    fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
-      HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
-  if (rsoCookieSecure in Server.fOptions) and
-     (StrPosI('; SECURE', pointer(fOutSetCookie)) = nil) then
-    fOutSetCookie := FormatUtf8('__Secure-%; Secure', [fOutSetCookie]);
+    if StartWithExact(fOutSetCookie, '__Host-') then
+      Append(fOutSetCookie, ['; Path=/',
+        HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]])
+    else
+      fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
+        HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
+  if icpSecure in fInputCookiesParsed then // = rsoCookieSecure
+  begin
+    if not (StartWithExact(fOutSetCookie, '__Secure-') or
+            StartWithExact(fOutSetCookie, '__Host-')) then
+      Prepend(fOutSetCookie, ['__Secure-']);
+    if StrPosI('; SECURE', pointer(fOutSetCookie)) = nil then
+      Append(fOutSetCookie, '; Secure');
+  end;
 end;
 
 procedure TRestServerUriContext.OutHeadFromCookie;
@@ -3175,11 +3220,15 @@ begin
         // special behavior to handle transactions at writing
         endtix := TickCount64 + ms;
         while true do
-          if exec.Safe^.TryLockMS(ms, @fServer.fShutdownRequested, fTix64) then
+        begin
+          if not exec.Safe^.TryLockMS(ms,
+              @fServer.fShutdownRequested, fTix64) then
+          begin
+            TimeOut;
+            exit;
+          end;
           try
-            current := TRestOrm(fServer.fOrmInstance).TransactionActiveSession;
-            if (current = 0) or
-               (current = Session) then
+            if TRestOrm(fServer.fOrmInstance).TransactionCanWrite(Session, current) then
             begin
               // avoiding transaction mixups
               if exec.Mode = amLocked then
@@ -3191,20 +3240,19 @@ begin
             end;
             // if we reached here, there is a transaction on another session
             fTix64 := GetTickCount64; // update TickCount64 cache
-            ms := endtix - fTix64;
-            if ms <= 0 then
+            if (fTix64 >= endtix) or
+               fServer.fShutdownRequested then
             begin
               TimeOut; // we were not able to acquire the transaction
               exit;
             end;
+            ms := endtix - fTix64;
           finally
             exec.Safe^.UnLock;
-          end
-        else
-          begin
-            TimeOut;
-            exit;
           end;
+          // wait outside the write mutex, so the owner can commit/rollback
+          TRestOrm(fServer.fOrmInstance).WaitForTransactionChange(current, ms);
+        end;
         method := ExecuteOrmWrite;
       end;
   else
@@ -3571,8 +3619,7 @@ begin
   end;
   if TServiceFactoryServer(Service).ResultAsXMLObjectIfAcceptOnlyXML and
      FindNameValue(Call^.InHead, 'ACCEPT:', fTemp) and
-     (IdemPChar(pointer(fTemp), 'APPLICATION/XML') or
-      IdemPChar(pointer(fTemp), 'TEXT/XML')) then
+     (IdemPCharSep(pointer(fTemp), 'APPLICATION/XML|TEXT/XML|') >= 0) then
     ForceServiceResultAsXMLObject := true;
   try
     InternalExecuteSoaByInterfaceComputeResult;
@@ -3590,7 +3637,7 @@ begin
     // replace application/json by text/xml
     delete(fCall^.OutHead, length(HEADER_CONTENT_TYPE) + 1, length(JSON_CONTENT_TYPE));
     insert(XML_CONTENT_TYPE, fCall^.OutHead, length(HEADER_CONTENT_TYPE) + 1);
-    JsonBufferToXML(pointer(fCall^.OutBody), XMLUTF8_HEADER,
+    JsonBufferToXml(pointer(fCall^.OutBody), XMLUTF8_HEADER,
       ForceServiceResultAsXMLObjectNameSpace, fTemp);
     fCall^.OutBody := fTemp;
   end;
@@ -3662,7 +3709,7 @@ end;
 procedure TRestServerUriContext.OrmGetNoTable(params: PUtf8Char);
 var
   sqlfields, sql: RawUtf8;
-  sqlisselect: boolean;
+  sqlisselect, strict: boolean;
   tableindexes: TIntegerDynArray;
   opt: TOrmWriterOptions;
   i: PtrInt;
@@ -3693,8 +3740,26 @@ begin
   fStaticOrm := nil;
   if sqlisselect then
   begin
-    tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
-    if tableindexes = nil then
+    if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
+    begin
+      strict := not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute);
+      if strict and
+         not IsSimpleSqlSelect(pointer(sql)) then
+      begin
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
+      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql, strict);
+      if strict and
+         (tableindexes = nil) and
+         (PosSelectTable(pointer(sql)) <> nil) then
+      begin
+        // An unknown/ambiguous FROM is not a SELECT without a table.
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
+    end;
+    if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
       // check permission for SELECT without any known table
       if not (reSqlSelectWithoutTable in
@@ -3822,6 +3887,24 @@ var
   opt: TOrmWriterOptions;
   P: PUtf8Char;
   i, j, L: PtrInt;
+
+  function CheckSql: boolean;
+  var
+    ndx: TIntegerDynArray;
+  begin
+    result := reSql in fCall^.RestAccessRights^.AllowRemoteExecute;
+    if result then
+      exit;
+    if IsSimpleSqlSelect(pointer(sql)) then
+    begin
+      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql, {strict=}true);
+      result := (length(ndx) = 1) and
+                (ndx[0] = TableIndex);
+    end;
+    if not result then
+      fCall^.OutStatus := HTTP_NOTALLOWED;
+  end;
+
 begin
   // GET ModelRoot/TableName with 'select=..&where=' or YUI paging
   totalrowcount := 0;
@@ -3878,6 +3961,8 @@ begin
         end;
         Server.fModel.TableProps[TableIndex].SqlFromSelectWhere(
           'Count(*)', wherecount, sql);
+        if not CheckSql then
+          exit;
         resultlist := TRestOrmServer(Server.fOrmInstance).
           ExecuteList([Table], sql);
         if resultlist <> nil then
@@ -3895,6 +3980,8 @@ begin
   // execute the select/where request on this table
   Server.fModel.TableProps[TableIndex].SqlFromSelectWhere(
     select, TrimU(where), sql);
+  if not CheckSql then
+    exit;
   fCall^.OutBody := TRestOrmServer(Server.fOrmInstance).
     InternalListRawUtf8(TableIndex, sql);
   if fCall^.OutBody = '' then
@@ -4269,13 +4356,13 @@ begin
     else
     begin
       // regular name=value pair, to be decoded into Input[]
-      if n >= max then
+      if n >= MAX_INPUT * 2 then
+        EParsingException.RaiseUtf8(
+          'Security Policy: Accept up to % parameters for %.FillInput',
+          [MAX_INPUT, self]);
+      if n + 1 >= max then
       begin
-        if n >= MAX_INPUT * 2 then
-          EParsingException.RaiseUtf8(
-            'Security Policy: Accept up to % parameters for %.FillInput',
-            [MAX_INPUT, self]);
-        inc(max, NextGrow(max));
+        max := NextGrow(max);
         SetLength(fInput, max);
       end;
       P := UrlDecodeNextNameValue(P, fInput[n], fInput[n + 1]);
@@ -4587,6 +4674,15 @@ begin
     result := inherited StatusCodeToText(Code) // standard English
   else
     result := fServer.StatusCodeToText(Code); // may be overriden
+end;
+
+procedure TRestServerUriContext.ExceptionErrorJson(E: Exception; var Json: RawUtf8);
+begin
+  if (fServer <> nil) and
+     (rsoDebugError in fServer.Options) then
+    inherited ExceptionErrorJson(E, Json) // verbose unsafe message as opt-in
+  else
+    Json := '{}';                         // default safe returned message
 end;
 
 class procedure TRestServerUriContext.UriComputeRoutes(
@@ -5639,7 +5735,7 @@ begin
   result := nil;
   if fServer.AuthenticationBearerHeader = nil then
     exit; // paranoid
-  c := Ctxt.InputCookies^.FindCookie(fServer.Model.Root);
+  c := Ctxt.InCookieSearch(fServer.Model.Root);
   if c = nil then
     exit; // no cookie
   Ctxt.fSession := fServer.AuthenticationBearerHeader^.
@@ -5801,7 +5897,7 @@ begin
     else
     begin
       // client is browser and should use HTTP headers to send auth data
-      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION: ', data);
+      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION:', data);
       if data = '' then
       begin
         // no auth data sent, reply with supported auth method(s)
@@ -6437,8 +6533,9 @@ begin
   fPublishedMethodAuthIndex := -1;
   fPublishedMethodBatchIndex := -1;
   // setup default mORMot authentication schemes (if specified)
+  fOptions := RestServerOptionsDefault; // roNoTableURI (no remote ORM) by default
   if fModel.TablesMax < 0 then // before AuthenticationRegister() User+Group add
-    fOptions := [rsoNoTableURI, rsoNoInternalState]; // no table/state to send
+    fOptions := fOptions + [rsoNoTableURI, rsoNoInternalState];
   if aHandleUserAuthentication then
   begin
     AuthenticationRegister(TRestServerAuthenticationDefault);
@@ -6465,9 +6562,8 @@ begin
   ServiceMethodRegisterPublishedMethods('', self);
   fPublishedMethodTimestampIndex := ServiceMethodRegister(
     'timestamp', Timestamp, true, [mGET]);
-  if not (rsoNoTableURI in fOptions) then
-    fPublishedMethodBatchIndex := ServiceMethodRegister(
-      'batch', Batch, false, [mPUT, mPOST]);
+  fPublishedMethodBatchIndex := ServiceMethodRegister(
+    'batch', Batch, false, [mPUT, mPOST]);
   ServiceMethodRegister(
     'cacheflush', CacheFlush, false, [mGET, mPOST]); // for ORM and callbacks
   fPublishedMethodStatIndex := ServiceMethodRegister(
@@ -6911,6 +7007,9 @@ var
   {$ifdef OSWINDOWS}
   mem: RawUtf8;
   {$endif OSWINDOWS}
+  {$ifdef OSLINUXANDROID}
+  cpu, mem: RawUtf8;
+  {$endif OSLINUXANDROID}
 begin
   // called by root/Timestamp/Info REST method
   now.Value := GetServerTimestamp(Ctxt.TickCount64);
@@ -6927,8 +7026,13 @@ begin
     'load',      RetrieveLoadAvg,
     {$endif OSWINDOWS}
     'memused',   GetMemoryInfoText,
-    'diskfree',  GetDiskPartitionsVariant,
-    'exception', GetLastExceptions(10)]);
+    'diskfree',  GetDiskPartitionsVariant]);
+  {$ifdef OSLINUXANDROID}
+  // preserve loadavg and only expose history when SystemUseTrack() has samples
+  cpu := TSystemUse.CurrentHistoryText(0, 15, @mem);
+  if mem <> '' then
+    Info.AddNameValuesToObject(['cpuhist', cpu, 'memhist', mem]);
+  {$endif OSLINUXANDROID}
   Stats.Lock; // TLightLock
   try
     Info.AddNameValuesToObject([
@@ -6942,7 +7046,7 @@ begin
     Stats.Unlock;
   end;
   if Assigned(OnInternalInfo) then
-    OnInternalInfo(Ctxt, Info);
+    OnInternalInfo(Ctxt, Info); // e.g. to include GetLastExceptions(10)
 end;
 
 procedure TRestServer.InternalStat(Ctxt: TRestServerUriContext; W: TJsonWriter);
@@ -7112,7 +7216,7 @@ begin
      Assigned(event) then
     ERestException.RaiseUtf8(
       '%.OnNotifyCallback(%) set twice: only a single WS server can be assigned',
-      [self, ClassNameShort(TObject(TMethod(event).Data))^]);
+      [self, PClass(TMethod(event).Data)^]);
   fOnNotifyCallback := event;
 end;
 
@@ -7220,6 +7324,9 @@ begin
     // method-based services
     for j := 0 to high(fPublishedMethod) do
     begin
+      if (j = fPublishedMethodBatchIndex) and
+         (rsoNoTableURI in fOptions) then
+        continue; // no remote ORM access
       sm := @fPublishedMethod[j];
       n := sm^.Name;
       if n[1] = '_' then
@@ -7283,7 +7390,12 @@ begin
         usr.Free;
       end
     else if rsoNoUnknownUserResponse in fOptions then
-      modular := ModularCryptFakeInfo(UserName); // avoid client fuzzing
+    begin
+      modular := ModularCryptFakeInfo(UserName, fAuthFakeMcf); // avoid client fuzzing
+      if fAuthFakeMcfMutualAuth and
+         (modular <> '') then
+        modular[1] := '#';
+    end;
     if modular <> '' then
       Join(['{"result":"', nonce, '","mcf":"', modular, '"}'], response);
   end;
@@ -8185,7 +8297,7 @@ begin
     begin
       if name = '' then
         name := 'Stats'; // output as <Stats> .. </Stats>
-      JsonBufferToXML(pointer(json), XMLUTF8_HEADER, Join(['<', name, '>']), xml);
+      JsonBufferToXml(pointer(json), XMLUTF8_HEADER, Join(['<', name, '>']), xml);
       Ctxt.Returns(xml, 200, XML_CONTENT_TYPE_HEADER);
       exit;
     end;
@@ -8300,13 +8412,14 @@ begin
             old := GetInt64(pointer(Ctxt.Call^.InBody));
             new := Ctxt.Call^.LowLevelConnectionID;
             n := 0;
-            if Ctxt.Session > CONST_AUTHENTICATION_NOT_USED then
-              n := soa.ClientReplaceConnectionID(old, new);
-            // note: LockedSessionAccess() did update TAuthSession.ConnectionID
+            if (Ctxt.Session > CONST_AUTHENTICATION_NOT_USED) and
+               (llfSecured in Ctxt.Call^.LowLevelConnectionFlags) then
+              n := soa.ClientReplaceConnectionID(old, new, Ctxt);
             if sllHTTP in fLogLevel then
               InternalLog('CacheFlush: replace connection % by % from %: soa=%',
                 [old, new, Ctxt.RemoteIPNotLocal, n], sllHTTP);
-            Ctxt.Returns(['n', n]);
+            // keep the legacy count and confirm the target of the rebind
+            Ctxt.Returns(['n', n, 'conn', new]);
           end;
       end;
   end;
@@ -8317,11 +8430,17 @@ var
   res: TInt64DynArray;
   i: PtrInt;
 begin
+  if rsoNoTableURI in fOptions then // paranoid check (done at routing level)
+  begin
+    Ctxt.Error('Remote ORM disabled', HTTP_NOTALLOWED);
+    exit;
+  end;
   if not (Ctxt.Method in [mPUT, mPOST]) then
   begin
     Ctxt.Error('PUT/POST only', HTTP_NOTALLOWED);
     exit;
   end;
+  Ctxt.Command := execOrmWrite; // enforce per-table ORM access rights
   try
     TRestOrmServer(fOrmInstance).EngineBatchSend(
       Ctxt.Table, Ctxt.Call.InBody, TIDDynArray(res), 0);

@@ -12,6 +12,7 @@ interface
 uses
   classes,
   sysutils,
+  types,
   mormot.core.base,
   mormot.core.buffers,
   mormot.core.os,
@@ -64,6 +65,7 @@ type
     procedure EmfAnsiStockFont;
     procedure EmfStockCodePages;
     procedure EmfDIBitsKept;
+    procedure EmfBitmapPixels;
     procedure EmfPrinterResZero;
     procedure ReducedFontSearchFields;
     procedure EmfRecordLayout;
@@ -689,7 +691,7 @@ begin
     exit;
   for i := 1 to length(tit) do
     tit[i] := AnsiChar(ord(tit[i]) xor ord(sub[i]) xor ord(KNOWN[i]));
-  Check(tit = #$fe#$ff#$04#$16#$04#$17, 'BOM and UTF-16BE encrypted together');
+  Check(tit = mormot.core.text.HexToBin('FEFF04160417'), 'BOM and UTF-16BE encrypted together');
 end;
 {$else}
 begin
@@ -795,7 +797,7 @@ begin
     pdf.Canvas.SetFont('No Such mORMot Font', 10, []); // resolved and cached
     // sorts first: every index after it moves
     Check(pdf.AddTrueTypeFont('AAA mORMot Test Font'));
-    CheckEqual(pdf.FontFallBackName, 'Tahoma', 'fallback kept');
+    Check(pdf.FontFallBackName = 'Tahoma', 'fallback kept');
     CheckEqual(pdf.GetTrueTypeFontIndex('Verdana'), i + 1, 'name cache');
     Check(pdf.Canvas.SetFont('Verdana', 10, []) = verdana, 'created font reused');
     // a style not created yet: made from the cached index of the raster font
@@ -2130,6 +2132,58 @@ begin
   CheckEqual(second, first, 'drawn the same twice');
 end;
 
+procedure TTestUiPdf.EmfBitmapPixels;
+var
+  mf: TMetaFile;
+  mc: TMetaFileCanvas;
+  bmi: TBitmapInfo;
+  pix: array[0..15] of cardinal;
+  pdf: RawUtf8;
+  p, i: integer;
+begin
+  { the bitmap pixels must reach the PDF image: on FPC/LCL, StretchDIBits()
+    resolved to the widgetset stub and the GDI-drawn pixels never reached
+    the TBitmap RawImage read through ScanLine, so it came out all black }
+  mf := TMetaFile.Create;
+  try
+    mf.Width := 100;
+    mf.Height := 100;
+    mc := TMetaFileCanvas.Create(mf, 0);
+    try
+      FillChar(bmi, SizeOf(bmi), 0);
+      bmi.bmiHeader.biSize := SizeOf(bmi.bmiHeader);
+      bmi.bmiHeader.biWidth := 4;
+      bmi.bmiHeader.biHeight := 4;
+      bmi.bmiHeader.biPlanes := 1;
+      bmi.bmiHeader.biBitCount := 32;
+      for i := 0 to high(pix) do
+        if (i mod 4) < 2 then
+          pix[i] := $00FF0000 // BGRX: red
+        else
+          pix[i] := $000000FF; // BGRX: blue
+      StretchDIBits(mc.Handle, 10, 10, 4, 4, 0, 0, 4, 4, @pix, bmi,
+        DIB_RGB_COLORS, SRCCOPY);
+    finally
+      mc.Free;
+    end;
+    pdf := RenderedEmf(mf);
+  finally
+    mf.Free;
+  end;
+  CheckEqual(CountOccurrences('/Subtype/Image', pdf), 1, 'the bitmap');
+  // RenderedEmf uses cmNone: the image stream is the raw 4x4 RGB bitmap
+  p := PosEx('/Subtype/Image', pdf);
+  p := PosEx('stream'#10, pdf, p);
+  Check(p > 0, 'image stream');
+  inc(p, length('stream'#10));
+  CheckEqual(copy(pdf, p, 48), BinaryOf([
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF,
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF,
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF,
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF]),
+    'bitmap RGB pixels');
+end;
+
 procedure TTestUiPdf.EmfPrinterResZero;
 var
   mf: TMetaFile;
@@ -3003,8 +3057,8 @@ begin
     txt := LineAfterEndedPathEmf(k);
     CheckEqual(CountOccurrences(#10'S'#10, txt), STROKES[k], WHAT[k]);
     CheckEqual(CountOccurrences(' l'#10, txt), LINES[k], WHAT[k]);
-    Check(ValidPaths(txt), WHAT[k]);
-    Check(PosBefore(txt, 'endstream', ' l'#10) <
+    CheckUtf8(ValidPaths(txt), WHAT[k]);
+    CheckUtf8(PosBefore(txt, 'endstream', ' l'#10) <
       MaxPtrInt(PosBefore(txt, 'endstream', #10'S'#10),
         PosBefore(txt, 'endstream', #10'n'#10)), WHAT[k]); // no path left open
   end;
@@ -3152,14 +3206,14 @@ begin
     txt := TextInPathEmf(k);
     CheckEqual(CountOccurrences(#10'BT'#10, txt), TEXTS[k], WHAT[k]);
     if MODES[k] <> '' then
-      Check(PosEx(#10 + MODES[k] + #10, txt) > 0, WHAT[k])
+      CheckUtf8(PosEx(#10 + MODES[k] + #10, txt) > 0, WHAT[k])
     else
-      Check(PosEx(' Tr'#10, txt) = 0, WHAT[k]);
-    Check(ValidPaths(txt), WHAT[k]);
+      CheckUtf8(PosEx(' Tr'#10, txt) = 0, WHAT[k]);
+    CheckUtf8(ValidPaths(txt), WHAT[k]);
     CheckEqual(OpenBefore(txt, 'endstream'), 0, WHAT[k]);
     // the text colour only for the text drawn at once
-    Check((PosEx(#10'0 0 1 rg'#10, txt) > 0) = (k = 8), WHAT[k]);
-    Check(PosEx(#10'0 Tz'#10, txt) = 0, WHAT[k]); // no text scaled to nothing
+    CheckUtf8((PosEx(#10'0 0 1 rg'#10, txt) > 0) = (k = 8), WHAT[k]);
+    CheckUtf8(PosEx(#10'0 Tz'#10, txt) = 0, WHAT[k]); // no text scaled to nothing
     case k of
       6:
         begin

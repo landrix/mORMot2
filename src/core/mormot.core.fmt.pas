@@ -10,6 +10,7 @@ unit mormot.core.fmt;
     - HTML Text Conversions
     - XML Processing with Escape/Unescape and TXmlParser
     - YAML 1.2 core-schema to JSON or TDocVariant Support
+    - TOML 1.1 to JSON or TDocVariant Support
     - CSV Input to JSON
     - Relational Markdown and CSV Tables from JSON or TDocVariant
     - Markup (e.g. Markdown or Emoji) Process
@@ -159,6 +160,7 @@ const
 // name space content node which will nest the generated XML data (e.g.
 // '<contents xmlns="http://www.w3.org/2001/XMLSchema-instance">') - the
 // corresponding ending token will be appended after (e.g. '</contents>')
+// - returns empty content on conversion failure (e.g. excessive nesting)
 // - WARNING: the JSON buffer is decoded in-place, so P^ WILL BE modified
 procedure JsonBufferToXml(P: PUtf8Char; const Header, NameSpace: RawUtf8;
   out result: RawUtf8; Options: TJsonToXmlOptions = []);
@@ -172,6 +174,7 @@ procedure JsonBufferToXml(P: PUtf8Char; const Header, NameSpace: RawUtf8;
 // e.g. '<content>'
 // - set [jxoAttribute, jxoText] options to write '@name' and '#text' fields as
 // attributes and text content, i.e. to reverse the XmlToVariant() conventions
+// - returns empty content on conversion failure (e.g. excessive nesting)
 function JsonToXml(const Json: RawUtf8; const Header: RawUtf8 = XMLUTF8_HEADER;
   const NameSpace: RawUtf8 = ''; Options: TJsonToXmlOptions = []): RawUtf8;
 
@@ -185,7 +188,7 @@ procedure AddXmlEscape(W: TTextWriter; Text: PUtf8Char);
 
 /// append a JSON value, array or document as simple XML content
 // - as called by JsonBufferToXml() and JsonToXml() wrappers
-// - this method is called recursively to handle all kind of JSON values
+// - recursive conversion is limited to 501 nested JSON containers
 // - if jxoAttribute/jxoText are set, follows the XmlToVariant() conventions:
 // a '@name' field with a scalar value is written as a XML attribute of its
 // enclosing element, and a '#text' field as the element text content - note
@@ -197,10 +200,11 @@ procedure AddXmlEscape(W: TTextWriter; Text: PUtf8Char);
 // false as soon as this level does write some content - so that a still set
 // Pending^ means that jxoSelfClosed may emit '/>' instead of '></name>'
 // - returns the end of the current JSON converted level, or nil if the
-// supplied content was not valid JSON
+// supplied content was invalid or exceeded the recursion limit; the writer
+// may already contain partial XML in this case
 function AddJsonToXml(W: TTextWriter; Json: PUtf8Char; ArrayName: PUtf8Char = nil;
   EndOfObject: PUtf8Char = nil; Options: TJsonToXmlOptions = [];
-  Pending: PBoolean = nil): PUtf8Char;
+  Pending: PBoolean = nil; Depth: integer = 0): PUtf8Char;
 
 /// unescape some XML text into a TTextWriter instance
 // - decode the five XML predefined entities and numeric character references,
@@ -679,7 +683,7 @@ function TryYamlInt(p: PUtf8Char; out V: Int64): boolean;
 function IsYamlNumber(P: PUtf8Char): boolean;
 
 /// strip an unquoted trailing "# ..." YAML comment from a scalar fragment
-// - accounts for single/double quoted spans where # is literal
+// - # is literal within a scalar which starts with a single/double quote
 procedure YamlStripLineComment(var S: RawUtf8);
 
 /// emit some text as YAML string, with JSON-escaped double-quotes if needed
@@ -687,6 +691,67 @@ procedure WriteYamlString(W: TJsonWriter; P: PUtf8Char; L: PtrInt);
 
 /// emit some variant as YAML string, with JSON-escaped double-quotes if needed
 procedure WriteYamlVariant(W: TJsonWriter; const V: variant);
+
+
+{ ************* TOML 1.1 to JSON or TDocVariant Support }
+
+type
+  /// exception raised by TomlToVariant() and VariantToToml() on failure
+  ETomlException = class(ESynException);
+
+const
+  /// TDocVariant flavor for TOML, with case-sensitive names, as JSON_XML
+  JSON_TOML = JSON_FAST_FLOAT + [dvoNameCaseSensitive];
+
+  /// maximum nesting of tables and arrays in TOML input and output
+  // - the root table is at level 0, and any table or array is one level
+  // deeper than its parent, so an [[array of tables]] uses two levels
+  TOML_MAX_DEPTH = 255;
+
+/// parse TOML 1.1 UTF-8 text into a TDocVariant document
+// - tables are objects, and arrays of tables are arrays of objects
+// - integers (decimal, 0x hexadecimal, 0o octal or 0b binary) are stored as
+// varInteger/varInt64, and floats as varCurrency/varDouble as with JSON, so a
+// float with more than 4 decimals is stored as text if dvoAllowDoubleValue is
+// not in Options - inf and nan are always stored as varDouble
+// - the four date/time types are stored as text, as written, with no check of
+// their values: use e.g. Iso8601ToDateTime() to decode them
+// - comments are ignored, and key names are case-sensitive
+// - a void "" key is refused, since TDocVariant does not support such a name
+// - a \u0000 escape is decoded as '?', as our JSON parser does
+// - raises ETomlException with the line number on any error
+procedure TomlToVariant(const Toml: RawUtf8; out Doc: TDocVariantData;
+  Options: TDocVariantOptions = JSON_TOML);
+
+/// parse TOML 1.1 UTF-8 text into a TDocVariant document, with no exception
+// - return false on error, leaving Doc void, and ErrorMsg^ with the text of
+// the ETomlException raised by TomlToVariant(), if ErrorMsg is not nil
+function TryTomlToVariant(const Toml: RawUtf8; out Doc: TDocVariantData;
+  Options: TDocVariantOptions = JSON_TOML; ErrorMsg: PRawUtf8 = nil): boolean;
+
+/// convert TOML 1.1 UTF-8 text into JSON
+// - just a wrapper around TryTomlToVariant() + TDocVariantData.ToJson
+// - inf and nan are written as JSON_NAN[] strings, since JSON has no such value
+// - returns '' on any error
+function TomlToJson(const Toml: RawUtf8): RawUtf8;
+
+/// serialize a TDocVariant object as TOML 1.1 UTF-8 text
+// - each object is written with its values first, then its nested objects as
+// [tables], and its arrays of objects as [[arrays of tables]] - other arrays
+// are written inline, with their objects as { inline tables }
+// - a null member is skipped, since TOML has no null
+// - raises ETomlException if Doc is not an object, if an array contains null,
+// if an unsigned integer is above High(Int64), or if TOML_MAX_DEPTH is exceeded
+function VariantToToml(const Doc: variant): RawUtf8;
+
+/// convert JSON UTF-8 text into TOML 1.1 UTF-8 text
+// - just a wrapper around TDocVariantData.InitJson + VariantToToml()
+// - returns '' on invalid JSON - and also for a void {} object
+function JsonToToml(const Json: RawUtf8;
+  DocOptions: TDocVariantOptions = JSON_TOML): RawUtf8;
+
+/// recognize the *.toml file pattern
+function IsTomlFileName(const FileName: TFileName): boolean;
 
 
 { ************* CSV Input to JSON }
@@ -1141,7 +1206,7 @@ function GetSectionContent(const Content, SectionName: RawUtf8): RawUtf8;
 // - if EraseSectionHeader is TRUE (default), then the [Section] line is also
 // deleted together with its content lines
 // - return TRUE if something was changed in Content
-// - return FALSE if [Section] doesn't exist or is already void
+// - return FALSE if [Section] doesn't exist, or is void with its header kept
 function DeleteSection(var Content: RawUtf8; const SectionName: RawUtf8;
   EraseSectionHeader: boolean = true): boolean; overload;
 
@@ -1149,7 +1214,7 @@ function DeleteSection(var Content: RawUtf8; const SectionName: RawUtf8;
 // - if EraseSectionHeader is TRUE (default), then the [Section] line is also
 // deleted together with its content lines
 // - return TRUE if something was changed in Content
-// - return FALSE if [Section] doesn't exist or is already void
+// - return FALSE if [Section] doesn't exist, or is void with its header kept
 // - SectionFirstLine may have been obtained by FindSectionFirstLine() function above
 function DeleteSection(SectionFirstLine: PUtf8Char; var Content: RawUtf8;
   EraseSectionHeader: boolean = true): boolean; overload;
@@ -1228,7 +1293,8 @@ type
   // (e.g. [mainprop.nested]) with ifClassSection feature, and/or as
   // mainprop.nested.field = value with ifClassValue
   // - nested arrays (with ifArraySection) are stored as inlined JSON or within
-  // prefixed sections like [nested-xxx] with any not azAZ_09 as xxx separator
+  // prefixed sections like [nested-xxx] with any not azAZ_09 as xxx separator -
+  // ObjectToIni() would write them as [nested#0] [nested#1] ...
   // - ifMultiLineJsonArray would parse multi-line field=[val1,... JSON arrays
   // - ifClearValues will let IniToObject() call TRttiCustomProp.ClearValue()
   // on each property
@@ -1268,16 +1334,19 @@ type
   // fsoReadYaml since our YAML parser raise exceptions so explicit LoadFromYaml
   // LoadFromFile methods are cleaner for this new feature
   // - fsoNoEnumsComment will customize SaveIfNeeded output
+  // - fsoWriteToml will force SaveIfNeeded to use TOML encoding; as for YAML,
+  // TOML is read by LoadFromTomlText or LoadFromFile with a .toml extension
   TSynJsonFileSettingsOption = (
     fsoDisableSaveIfNeeded,
     fsoReadIni,
     fsoWriteIni,
     fsoWriteYaml,
     fsoWriteHjson,
-    fsoNoEnumsComment);
+    fsoNoEnumsComment,
+    fsoWriteToml);
   TSynJsonFileSettingsOptions = set of TSynJsonFileSettingsOption;
 
-  /// abstract parent class able to store settings as JSON / INI / YAML file
+  /// abstract parent class able to store settings as JSON/INI/YAML/TOML file
   // - supports standard JSON, but also JSON5, JSONC or HJson variations
   // - fallback and try to read as INI or YAML file if no valid JSON is found
   TSynJsonFileSettings = class(TSynAutoCreateFields)
@@ -1285,6 +1354,7 @@ type
     fCurrentContent, fSectionName: RawUtf8;
     fFileName: TFileName;
     fLoadedAsIni: boolean;
+    fFileLoadFailed: boolean; // do not overwrite a file which failed to load
     fSettingsOptions: TSynJsonFileSettingsOptions;
     fIniOptions: TIniFeatures;
     fCurrentHash: cardinal;
@@ -1293,12 +1363,12 @@ type
   public
     /// initialize this instance and all its published fields
     constructor Create; override;
-    /// read existing settings from a JSON or INI (not YAML) content
+    /// read existing settings from a JSON or INI (not YAML/TOML) content
     // - if the input is no JSON object, then .INI structure is tried
     // - if fsoReadIni options are set, only .INI format is tried, and no JSON
     // - since our YAML parser raise exceptions, we don't try YAML by default:
     // call explicitly the new LoadFromYaml() method or use .yaml/.yml explicit
-    // extension for LoadFromFile()
+    // extension for LoadFromFile() - and LoadFromTomlText() or .toml for TOML
     function LoadFromText(const aContent: RawUtf8;
       const aSectionName: RawUtf8 = 'Main'): boolean;
     {$ifndef PUREMORMOT2}
@@ -1316,16 +1386,29 @@ type
     /// read existing settings from a YAML content
     // - since YAML
     function LoadFromYamlText(const aYaml: RawUtf8): boolean;
-    /// read existing settings from a JSON or INI or YAML file
-    // - will guess the format for the .json .ini .yaml file extension, or
+    /// read existing settings from a TOML content
+    function LoadFromTomlText(const aToml: RawUtf8): boolean;
+    /// read existing settings from a JSON or INI or YAML or TOML file
+    // - will guess the format for the .json .ini .yaml .toml file extension, or
     // fallback to LoadFromText() to recognize JSON variants and INI format
+    // - failed loading of an existing non-empty file disables SaveIfNeeded()
+    // until the next LoadFromFile(); missing/empty files remain writable,
+    // as does a readable INI file with other sections but no requested section
     function LoadFromFile(const aFileName: TFileName;
       const aSectionName: RawUtf8 = 'Main'): boolean; virtual;
     /// just a wrapper around ExtractFilePath(FileName);
     function FolderName: TFileName;
     /// persist the settings as a JSON file, named from LoadFromFile() parameter
-    // - will use the INI format if it was used at loading, or fsoWriteIni is set
+    // - will use the INI format if it was used at loading, or fsoWriteIni is
+    // set; with a non-empty section name, only serialized sections are updated
+    // - standalone comments and unknown keys are kept in simple INI sections
+    // - [nested-xxx] array sections are updated in their loading order, or
+    // replaced by [nested#0] [nested#1] ... if the number of items did change
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
+    // - will use TOML if it was used at loading, or if fsoWriteToml is set
+    // - writing format options should be mutually exclusive; loading TOML
+    // selects TOML over previous INI/YAML/Hjson output options
+    // - will not overwrite a file which failed to load
     // - return TRUE if file has been modified, FALSE if was not needed or failed
     function SaveIfNeeded: boolean; virtual;
     /// optional persistence file name, as set by LoadFromFile()
@@ -1361,6 +1444,8 @@ type
   // new JsonPreprocessToWriter() API; other entry points retain their defaults
   // - jppNoExpand makes the writer APIs bypass definitions/includes/expansion
   // - jppNoComments strips comments in JsonPreprocessToWriter() output
+  // - jppStrictVariables rejects unresolved required expansions after defaults;
+  // existence tests and unused fallback values are still allowed
   TPreprocFlags = set of (
     jppIncludeAbsolute,
     jppDebugComment,
@@ -1370,7 +1455,8 @@ type
     jppValidateUtf8,
     jppJsonImplicitObject,
     jppNoExpand,
-    jppNoComments);
+    jppNoComments,
+    jppStrictVariables);
 
   /// failure reported by the configurable pre-processor entry points
   EPreprocException = class(ESynException);
@@ -1407,10 +1493,18 @@ type
 // - caller must reject embedded #0 bytes using its known input length
 // - supports scalar roots; use jppJsonImplicitObject for implicit Hjson objects
 // - returns false on parser failure, but does not perform full JSON validation
-// - may raise EPreprocException for bad settings or strict include failures
+// - may raise EPreprocException for bad settings, strict include or variable failures
 // - already written output is not rolled back
 function JsonPreprocessToWriter(P: PUtf8Char; W: TJsonWriter;
   Format: TTextWriterJsonFormat; const Settings: TPreprocSettings): boolean;
+
+/// read and pre-process a JSON/Hjson file into validated compact JSON
+// - when Settings.IncludeRoot is empty, use the absolute source directory
+// - BOM decoding, embedded #0 rejection and strict JSON output validation
+// - raises EPreprocException with the source file name on failure; never
+// returns partial output or includes the expanded document in the error
+function JsonPreprocessFromFile(const FileName: TFileName;
+  const Settings: TPreprocSettings): RawUtf8;
 
 /// pre-process zero-terminated text directly into a caller-owned writer
 // - same settings, ownership and partial-output contract as JsonPreprocessToWriter
@@ -1704,7 +1798,8 @@ begin
   HtmlEscapeString(text, result, fmt);
 end;
 
-procedure HtmlEscapeString(const text: string; var result: RawUtf8; fmt: TTextWriterHtmlFormat);
+procedure HtmlEscapeString(const text: string; var result: RawUtf8;
+  fmt: TTextWriterHtmlFormat);
 var
   temp: TTextWriterStackBuffer;
   W: TTextWriter;
@@ -1755,31 +1850,25 @@ function EntityToUcs4(entity: PUtf8Char; len: byte): Ucs4CodePoint;
 var
   by4: cardinal;
   ndx: PtrInt;
-label
-  ok;
 begin
+  result := 0;
   case len of
     2:
       begin
         case cardinal(PWord(entity)^) of
           ord('l') + ord('t') shl 8:
-            ndx := ord('<');
+            result := ord('<');
           ord('g') + ord('t') shl 8:
-            ndx := ord('>');
-        else
-          ndx := 0;
+            result := ord('>');
         end;
-        goto ok;
+        exit;
       end;
     3:
       by4 := PCardinal(entity)^ and $ffffff;
     4 .. 6:
       by4 := PCardinal(entity)^;
   else
-    begin
-      ndx := 0;
-      goto ok;
-    end;
+    exit;
   end;
   ndx := IntegerScanIndex(@HTML_UNESCAPE, length(HTML_UNESCAPE), by4) + 1;
   if ndx >= 35 then // adjust 'frac' as frac14', 'frac12' or 'frac34'
@@ -1794,14 +1883,14 @@ begin
         ord('3') + ord('4') shl 8:
           inc(ndx, 2);
       else
-        ndx := 0;
+        exit;
       end;
   if ndx <> 0 then
     if ndx <= high(HTML_UNESCAPED) then
       ndx := HTML_UNESCAPED[ndx] // non linear entities
      else
        inc(ndx, $00a0 - 7); // &nbsp; = U+00A0, &iexcl; = U+00A1, ...
-ok:result := ndx;
+  result := ndx;
 end;
 
 function NumCharToUcs4(entity: PUtf8Char; len: PtrUInt): Ucs4CodePoint;
@@ -1995,8 +2084,11 @@ begin
   until Text^ = #0;
 end;
 
+const
+  JSONTOXML_MAXDEPTH = 501; // as TJsonParser.Stack[0..500]
+
 function AddJsonToXml(W: TTextWriter; Json, ArrayName, EndOfObject: PUtf8Char;
-  Options: TJsonToXmlOptions; Pending: PBoolean): PUtf8Char;
+  Options: TJsonToXmlOptions; Pending: PBoolean; Depth: integer): PUtf8Char;
 var
   Name: PUtf8Char;
   n, c: cardinal;
@@ -2015,6 +2107,7 @@ begin
   result := nil;
   if Json = nil then
     exit;
+  inc(Depth); // for nested AddJsonToXml() calls
   pend := (Pending <> nil) and
           Pending^;
   Json := GotoNextNotSpace(Json);
@@ -2023,6 +2116,8 @@ begin
   case Json^ of
   '[':
     begin
+      if Depth > JSONTOXML_MAXDEPTH then
+        exit; // too many open containers (a scalar at this depth is fine)
       ClosePending;
       Json := IgnoreAndGotoNextNotSpace(Json);
       if Json^ = ']' then
@@ -2038,7 +2133,7 @@ begin
             AddXmlEscape(W, ArrayName);
           // no '>' here: the item may start with some '@name' attributes
           sub := true;
-          Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+          Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
           if Json = nil then
             exit;
           if sub then
@@ -2058,6 +2153,8 @@ begin
     end;
   '{':
     begin
+      if Depth > JSONTOXML_MAXDEPTH then
+        exit; // too many open containers (a scalar at this depth is fine)
       Json := IgnoreAndGotoNextNotSpace(Json);
       if Json^ = '}' then
         Json := GotoNextNotSpace(Json + 1)
@@ -2078,13 +2175,17 @@ begin
               AddXmlEscape(W, Name + 1); // trim the '@' prefix
               W.AddDirect('=', '"');
               // AddXmlEscape() below escapes " as &quot; as expected
-              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options);
+              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, nil, Depth);
               if Json = nil then
                 exit;
               W.AddDirect('"');
             end
             else // after some content, or not a scalar: no valid attribute
+            begin
               Json := GotoNextJsonItem(Json, info.EndOfObject); // just ignore
+              if Json = nil then
+                exit;
+            end;
           end
           else if (Name^ = '#') and
                   (jxoText in Options) and
@@ -2094,7 +2195,7 @@ begin
             if Json^ in ['{', '['] then
               ClosePending; // not a scalar: no short form for this element
             sub := pend;
-            Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+            Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
             if Json = nil then
               exit;
             if pend and
@@ -2109,7 +2210,7 @@ begin
             ClosePending;
             if Json^ = '[' then // arrays are written as list of items, without root
             begin
-              Json := AddJsonToXml(W, Json, Name, @info.EndOfObject, Options);
+              Json := AddJsonToXml(W, Json, Name, @info.EndOfObject, Options, nil, Depth);
               if Json = nil then
                 exit;
             end
@@ -2119,7 +2220,7 @@ begin
               AddXmlEscape(W, Name);
               // no '>' here: the value may start with some '@name' attributes
               sub := true;
-              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
               if Json = nil then
                 exit;
               if sub then
@@ -2243,7 +2344,11 @@ begin
     try
       W.AddString(Header);
       W.AddString(NameSpace);
-      AddJsonToXml(W, P, nil, nil, Options);
+      if AddJsonToXml(W, P, nil, nil, Options, nil, 0) = nil then
+      begin
+        result := ''; // don't return partially generated XML
+        exit;
+      end;
       AddXmlNameSpaceEnd(W, NameSpace);
       W.SetText(result);
     finally
@@ -2823,6 +2928,29 @@ begin
               begin
                 // </name> end tag
                 inc(p);
+                if Depth <> 0 then
+                begin
+                  Name.Len := fStackLen[Depth - 1]; // retrieve once
+                  if (e - p > Name.Len) and
+                     CompareMemSmall(fBegin + fStackPos[Depth - 1], p, Name.Len) then
+                  begin
+                    // most end tags close the current element: no ParseName()
+                    Name.Text := p;
+                    inc(p, Name.Len);
+                    while (p < e) and
+                          (p^ <= ' ') do
+                      inc(p);
+                    if (p < e) and
+                       (p^ = '>') then
+                    begin
+                      inc(p);
+                      dec(Depth);
+                      Kind := xtElementEnd;
+                      break;
+                    end;
+                    p := Name.Text; // the regular path below will set LastError
+                  end;
+                end;
                 p := ParseName(p, e);
                 if Name.Len <> 0 then
                   if (p < e) and
@@ -2989,9 +3117,9 @@ begin
           while (p < e) and
                 (p^ <= ' ') do
             inc(p);
-          if (p < e) and
+          if (p = e) or
              (p^ = '<') then
-            continue; // ignore any pure-whitespace text
+            continue; // ignore any pure-whitespace text, also at the end
           p := fToken;
         end;
         Value.Buffer := p;
@@ -3319,7 +3447,8 @@ begin
   result := false;
   if Path = nil then
     exit;
-  keeppos := (Path[0] <> '/') or (Path[1] = '/');
+  keeppos := (Path[0] <> '/') or
+             (Path[1] = '/');
   if keeppos then
     Save;
   result := Find(Path) and
@@ -3401,11 +3530,27 @@ end;
 
 type
   TYamlLine = record
-    Indent: PtrInt;   // count of leading space characters
-    Content: RawUtf8; // trimmed of leading spaces and trailing \r
+    Indent: integer;   // count of leading space characters
+    Trailing: integer; // count of trailing space characters
+    Content: RawUtf8;  // trimmed of leading/trailing spaces and trailing \r
   end;
   TYamlLines = array of TYamlLine;
   PYamlLine = ^TYamlLine;
+
+function YamlGotoEndQuoted(p: PUtf8Char): PUtf8Char;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  // quotes delimit a scalar only if it starts with them: return the ending
+  // quote (or #0 if missing), or p itself for a plain scalar
+  case p^ of
+    '''':
+      result := GotoEndOfQuotedString(p); // escaped as ''
+    '"':
+      result := GotoEndOfJsonString(p);   // escaped as \"
+  else
+    result := p;
+  end;
+end;
 
 procedure YamlStripLineComment(var S: RawUtf8);
 var
@@ -3414,24 +3559,12 @@ var
 begin
   if S = '' then
     exit;
-  p := pointer(S);
+  p := YamlGotoEndQuoted(GotoNextNotSpaceSameLine(pointer(S)));
   cut := -1;
   repeat
     case p^ of
       #0:
         break;
-      '''':
-        begin
-          p := GotoEndOfQuotedString(p);
-          if p^ <> '''' then
-            exit;
-        end;
-      '"':
-        begin
-          p := GotoEndOfJsonString(p);
-          if p^ <> '"' then
-            exit;
-        end;
       '#':
         if (p = pointer(S)) or
            ((p - 1)^ in [' ', #9]) then
@@ -3458,6 +3591,19 @@ begin
   result := (PWord(p)^ = ord('~')) or
             ((PInteger(p)^ and $DFDFDFDF = NULL_HI) and
              (p[4] = #0));
+end;
+
+function IsYamlBoolean(p: PUtf8Char): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+var
+  c: integer;
+begin
+  // case-insensitive: YAML 1.2 has true True TRUE false False FALSE
+  c := PInteger(p)^ and $DFDFDFDF;
+  result := ((c = TRUE_HI) and
+             (p[4] = #0)) or
+            ((c = FALSE_HI) and
+             (PWord(p + 4)^ and $FFDF = ord('E')));
 end;
 
 function IsYamlNumber(P: PUtf8Char): boolean;
@@ -3588,22 +3734,12 @@ var
 begin
   p := pointer(S);
   if p <> nil then
+  begin
+    p := YamlGotoEndQuoted(p);
     repeat
       case p^ of
         #0:
           break;
-        '''':
-          begin
-            p := GotoEndOfQuotedString(p);
-            if p^ = #0 then
-              break;
-          end;
-        '"':
-          begin
-            p := GotoEndOfJsonString(p);
-            if p^ = #0 then
-              break;
-          end;
         '#':
           if (p = pointer(S)) or
              ((p - 1)^ in [' ', #9]) then
@@ -3617,6 +3753,7 @@ begin
       end;
       inc(p);
     until false;
+  end;
   result := -1;
 end;
 
@@ -3676,7 +3813,7 @@ function YamlMultiDocument(p: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 var
   c: cardinal;
-begin // caller should have ensured length=3
+begin // caller should have ensured length >= 3
   c := PCardinal(p)^ and $ffffff;
   result := (c = ord('-') + ord('-') shl 8 + ord('-') shl 16) or
             (c = ord('.') + ord('.') shl 8 + ord('.') shl 16);
@@ -3778,10 +3915,7 @@ end;
 
 function TYamlToJson.SkipQuoted(LineIdx: integer; p: PUtf8Char): PUtf8Char;
 begin
-  if p^ = '''' then // p^ = " or ' at calling
-    result := GotoEndOfQuotedString(p)  // escaped as ''
-  else
-    result := GotoEndOfJsonString(p);   // escaped as \"
+  result := YamlGotoEndQuoted(p); // p^ = " or ' at calling
   if result^ <> p^ then
     ErrorFmt(LineIdx, 'missing ending % quote', [p^]);
   inc(result); // return the position after ending quote
@@ -3793,8 +3927,8 @@ begin
     exit;
   // per YAML 1.2 §5.3, anchor/alias/tag indicators are only meaningful
   // at the start of a NODE fragment (which is what CheckUnsupportedScalar
-  // is called with - a key's rest or a dash item's afterDash).
-  // Mid-fragment occurrences are literal text in plain scalars. This avoids
+  // is called with - a key's rest or a dash item's afterDash):
+  // mid-fragment occurrences are literal text in plain scalars; this avoids
   // firing on real-world OpenAPI descriptions: URL query "?a=1&b=2"
   // (27 hits in GitHub REST), markdown "**bold**" (182 hits) and
   // markdown inline images "![img](url)" (215 hits)
@@ -3806,9 +3940,6 @@ begin
     '!':
       Error(LineIdx, 'explicit YAML tags (!...) are not supported');
   end;
-  if (PStrLen(p - _STRLEN)^ = 3) and
-     YamlMultiDocument(p) then
-    Error(LineIdx, 'multi-document streams are not supported');
 end;
 
 procedure TYamlToJson.EmitKey(const K: RawUtf8; LineIdx: integer);
@@ -3818,7 +3949,7 @@ begin
       '"',
       '''':
         begin
-          // A quoted YAML scalar must be entirely consumed before JSON output.
+          // a quoted YAML scalar must be entirely consumed before JSON output
           if SkipQuoted(LineIdx, pointer(K)) - PUtf8Char(pointer(K)) <> length(K) then
             ErrorFmt(LineIdx, 'unexpected text after quoted scalar %', [K]);
           if K[1] = '"' then
@@ -3856,11 +3987,12 @@ begin
   CheckUnsupportedScalar(LineIdx, pointer(s));
   if IsYamlNull(pointer(s)) then
     fOut.AddNull
+  else if IsYamlBoolean(pointer(s)) then
+    fOut.Add(s[1] in ['t', 'T'])            // normalized True TRUE False FALSE
   else if TryYamlInt(pointer(s), ival) then
     fOut.Add(ival)                          // normalized 0x 0o integers
-  else if IsBooleanJson(pointer(s)) or
-          IsNumberJson(pointer(s)) then
-    fOut.AddString(s)                       // valid JSON number or boolean
+  else if IsNumberJson(pointer(s)) then
+    fOut.AddString(s)                       // valid JSON number
   else
     fOut.AddJsonString(s);                  // as JSON "string"
 end;
@@ -3881,95 +4013,60 @@ procedure TYamlToJson.EmitCollectBlockScalar(MinIndent, ExplicitIndent: integer;
   Folded, Chomp: AnsiChar);
 var
   blockIndent, blankRun: integer;
-  prevWasContent: boolean;
+  hasContent, spaced, prevSpaced: boolean;
   c: PYamlLine;
   buf: TSynTempAdder;
 begin
-  // skip leading blank lines; stop at the first non-blank line.
-  c := SkipBlankLines;
+  // an explicit indent indicator is relative to the parent, i.e. MinIndent - 1
+  // - otherwise, blockIndent is detected from the first non-blank line
+  blockIndent := 0;
   if ExplicitIndent > 0 then
-  begin
-    // YAML 1.2 §8.1.1.1 explicit indent indicator: the content indent is
-    // fixed at parent_indent + ExplicitIndent, NOT auto-detected. MinIndent
-    // equals parent_indent + 1 at this point, so parent_indent = MinIndent-1
     blockIndent := MinIndent - 1 + ExplicitIndent;
-    // if the first non-blank line is shallower than blockIndent, the block is
-    // empty (blockIndent reset to -1 so the existing "empty block" path below
-    // takes over)
-    if (fIdx >= fCount) or
-       (c^.Indent < blockIndent) then
-      blockIndent := -1;
-  end
-  else
-  begin
-    // detect block indent from the first non-blank line whose indent >= MinIndent
-    blockIndent := -1;
-    if c^.Indent >= MinIndent then
-      blockIndent := c^.Indent;
-  end;
-  if blockIndent < 0 then
-    // empty block no chomping needed
-    exit;
   buf.Init;
   try
     blankRun := 0;
-    prevWasContent := false;
+    hasContent := false;
+    prevSpaced := false;
+    c := pointer(fLines);
+    inc(c, fIdx);
     while fIdx < fCount do
     begin
-      if c^.Content = '' then
-      begin
-        inc(blankRun);
-        inc(fIdx);
-        inc(c);
-        continue;
-      end;
-      if c^.Indent < blockIndent then
-        break;
-      // block content line: strip blockIndent prefix
-      if prevWasContent then
-        if blankRun = 0 then
-          buf.AddDirect(folded)
-        else
-          // preserve blank-line runs literally as \n * blankRun
-          buf.AddChars(#10, blankRun)
+      if (c^.Content = '') and
+         ((blockIndent = 0) or
+          (c^.Indent <= blockIndent)) then // additional spaces are some content
+        inc(blankRun)
       else
-        // leading blanks before first content: keep them
+      begin
+        if blockIndent = 0 then
+          blockIndent := MaxPtrInt(c^.Indent, MinIndent);
+        if c^.Indent < blockIndent then
+          break; // end of block - or an empty block
+        // fold the line break, unless literal or next to a more indented line
+        spaced := (Folded <> ' ') or
+                  (c^.Indent > blockIndent);
+        if hasContent then
+          if spaced or
+             prevSpaced then
+            inc(blankRun)
+          else if blankRun = 0 then
+            buf.AddDirect(' ');
         buf.AddChars(#10, blankRun);
-      buf.AddChars(' ', c^.Indent - blockIndent);
-      buf.Add(c^.Content);
-      prevWasContent := true;
-      blankRun := 0;
+        buf.AddChars(' ', c^.Indent - blockIndent);
+        buf.Add(c^.Content);
+        buf.AddChars(' ', c^.Trailing);
+        hasContent := true;
+        prevSpaced := spaced;
+        blankRun := 0;
+      end;
       inc(fIdx);
       inc(c);
     end;
-    // apply chomping to the trailing content
-    case Chomp of
-      '-':
-        // strip all trailing newlines
-        while (buf.Store.added > 0) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 1] in [#13, #10]) do
-          dec(buf.Store.added);
-      '+':
-        // keep trailing newlines exactly; ensure at least one
-        if (buf.Store.added = 0) or
-           not (PUtf8Char(buf.Buffer)[buf.Store.added - 1] in [#13, #10]) then
-        begin
-          PUtf8Char(buf.Buffer)[buf.Store.added] := #10; // append
-          inc(buf.Store.added);
-        end;
-      else
-        // clip: collapse trailing newlines to a single one
-        while (buf.Store.added >= 2) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 1] = #10) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 2] = #10) do
-          dec(buf.Store.added);
-        if (buf.Store.added <= 0) or
-           (PUtf8Char(buf.Buffer)[buf.Store.added - 1] <> #10) then
-         begin
-           PUtf8Char(buf.Buffer)[buf.Store.added] := #10; // append
-           inc(buf.Store.added);
-         end;
-    end;
+    // apply chomping to the trailing line breaks
+    if Chomp = '+' then
+      buf.AddChars(#10, blankRun + ord(hasContent)) // keep them all
+    else if hasContent and
+            (Chomp <> '-') then
+      buf.AddDirect(#10);                           // clip to a single one
     fOut.AddJsonStringBuffer(buf.Buffer, buf.Store.added);
   finally
     buf.Store.Done; // almost never any allocation
@@ -4005,7 +4102,11 @@ begin
         else
           Error(fIdx, 'malformed block-scalar header (double indent indicator)');
     else
-      break; // #32 #9 '#' or unexpected
+      if GotoNextNotSpaceSameLine(PUtf8Char(pointer(rest)) + i - 1)^ in
+           [#0, '#'] then
+        break // ignore any comment
+      else
+        Error(fIdx, 'unexpected text in block-scalar header');
     end;
   inc(fIdx); // advance past the key-line marker
   EmitCollectBlockScalar(BaseIndent + 1, explicitIndent, folded, chomp);
@@ -4013,7 +4114,7 @@ end;
 
 procedure TYamlToJson.MergeMultilineQuoted(var rest: RawUtf8;
   firstLineIdx: integer);
-// YAML 1.2 §7.5: a " or ' scalar may span multiple physical lines.
+// YAML 1.2 §7.5: a " or ' scalar may span multiple physical lines
 // - double-quoted: a trailing '\' absorbs the line break and leading ws of the
 //   next line (escaped line break); otherwise the line break folds to a space
 // - single-quoted: '' is the only escape; line break folds to a space
@@ -4134,8 +4235,8 @@ begin
     // LineKeyEnd handles both "foo:" and '"foo":' forms
        (YamlLineKeyEnd(c^.Content) >= 0) then
       exit;
-    // otherwise it's plain-scalar text; fold with a single space per §6.5.
-    // once we are continuing a plain scalar, indicator chars at line start
+    // otherwise it's plain-scalar text; fold with a single space per §6.5
+    // - once we are continuing a plain scalar, indicator chars at line start
     // (", ', {, [, |, >) are just literal text - the GitHub REST spec embeds
     // markdown ("[List selected ...](https://...)") and quoted phrases (e.g.
     // "My TEam Name") mid-description
@@ -4202,8 +4303,8 @@ begin
       begin
         // inline flow collection as the value - rewrite Content so ParseValue
         // sees the flow fragment alone, not the full "key: {..}"/"key: [..]"
-        // line (otherwise ParseValue would dispatch back to ParseBlockMap).
-        // Mirrors the same pattern in ParseImplicitMapFromDash
+        // line (otherwise ParseValue would dispatch back to ParseBlockMap):
+        // mirrors the same pattern in ParseImplicitMapFromDash
         c^.Content := rest;
         ParseValue(Indent);
       end
@@ -4257,8 +4358,8 @@ begin
       EmitBlockScalar(afterDash, Indent)
     else if YamlDashLine(pointer(afterDash)) then
     begin
-      // YAML 1.2 compact nested block-seq: "- - X" on one physical line.
-      // The inner "- X" starts a nested seq at (outer Indent + 2); rewrite
+      // YAML 1.2 compact nested block-seq: "- - X" on one physical line:
+      // the inner "- X" starts a nested seq at (outer Indent + 2); rewrite
       // the current line to look like it starts at that indent and recurse
       c^.Content := afterDash;
       c^.Indent := implicitIndent;
@@ -4644,14 +4745,15 @@ begin
         EmitBlockScalar(c^.Content, fLines[fIdx].Indent)
       else if c^.Content[1] in ['"', ''''] then
       begin
-        inc(fIdx);
         MergeMultilineQuoted(c^.Content, lineIdx); // merge in-place
+        inc(fIdx); // consume the quoted-scalar close line
         EmitScalarFragment(c^.Content, lineIdx);
       end
       else
       begin
-        EmitScalarFragment(c^.Content, lineIdx);
         inc(fIdx);
+        FoldPlainScalar(c^.Content, c^.Indent - 1); // fold in-place
+        EmitScalarFragment(c^.Content, lineIdx);
       end;
     end;
   finally
@@ -4703,16 +4805,20 @@ begin
       // col 0; inside indented content (block scalars, etc.) they're literal
       if lineStart^ = '%' then
         Error(fCount, 'YAML directives (%YAML / %TAG ...) are not supported')
-      else if len = 3 then
-        if YamlMultiDocument(lineStart) then
-           if fCount = 0 then
-             len := 0 // tolerate a single leading "---" marker
-           else
-             Error(fCount, 'multi-document streams are not supported');
+      else if (len >= 3) and
+              YamlMultiDocument(lineStart) and
+              (GotoNextNotSpaceSameLine(lineStart + 3)^ in
+                [#0, #10, #13, '#']) then
+        if fCount = 0 then
+          len := 0 // tolerate a single leading "---" marker (and its comment)
+        else
+          Error(fCount, 'multi-document streams are not supported');
     // store trimmed content
+    c^.Trailing := len;
     while (len > 0) and
           (lineStart[len - 1] = ' ') do
       dec(len); // trim right
+    dec(c^.Trailing, len);
     FastSetString(c^.Content, lineStart, len);
     inc(fCount);
     // ignore a single CRLF/LF and go to next line
@@ -5005,12 +5111,12 @@ begin
       // leading chars that need quoting
       (P^ in [' ', #9, '!', '&', '*', '>', '|', '%', '@', '`', '"', '''',
               '#', '-', '?', ':', '{', '[', '}', ']', ',']) or
-      // trailing whitespace triggers quotes
-      (P[L - 1] in [' ', #9]) or
+      // trailing whitespace or key separator triggers quotes
+      (P[L - 1] in [' ', #9, ':']) or
       // reserved plain-scalar forms: null, bool, numbers - must be quoted
       // to preserve string type on round-trip
       IsYamlNull(P) or
-      IsBooleanJson(P) or
+      IsYamlBoolean(P) or
       IsYamlNumber(P) or
       // quick scan for chars that require escape
       YamlSpecialChars(P) then
@@ -5033,6 +5139,1499 @@ begin
     // direct output of e.g. BSON content as JSON
     W.AddNoJsonEscape(tmp.Text, tmp.Len);
   TempUtf8Done(tmp);
+end;
+
+
+{ ************* TOML 1.1 to JSON or TDocVariant Support }
+
+type
+  // how TTomlParser and TTomlWriter classify each input or output char
+  TTomlChar = (
+    tcBare,        // A-Z a-z 0-9 - _ as in a bare key
+    tcBasicEnd,    // " \ and any control char refused by a "basic" string
+    tcLiteralEnd,  // ' and any control char refused by a 'literal' string
+    tcCommentEnd); // any control char refused by a # comment
+  TTomlChars = set of TTomlChar;
+  TTomlCharsLookup = array[AnsiChar] of TTomlChars;
+  PTomlCharsLookup = ^TTomlCharsLookup;
+
+  // errors as detected by TTomlParser
+  TTomlError = (
+    teNone,
+    teInvalidUtf8,
+    teInvalidChar,
+    teInvalidKey,
+    teVoidKey,
+    teMissingEqual,
+    teDuplicateKey,
+    teDuplicateTable,
+    teInvalidTable,
+    teInvalidValue,
+    teInvalidString,
+    teInvalidEscape,
+    teInvalidNumber,
+    teIntegerOverflow,
+    teInvalidArray,
+    teInvalidInlineTable,
+    teExpectEol,
+    teTooMuchNesting);
+
+  // how a table of the TTomlParser pool was created
+  TTomlTableKind = (
+    ttkImplicit, // as parent of a [header]: can still have its own [header]
+    ttkDotted,   // by a dotted key: can't have its own [header] any more
+    ttkHeader,   // by its own [header] - also for the root and an inline table
+    ttkArray);   // array of tables: each [[header]] appends one of them
+
+  // one table of the TTomlParser pool
+  TTomlTable = record
+    // the object, or the array of objects for ttkArray
+    Doc: TDocVariantData;
+    // where Doc should be eventually stored: Tables[Parent].Doc.Values[Slot]
+    Parent, Slot: integer;
+    // the nesting level of Doc, from 0 for the root up to TOML_MAX_DEPTH
+    Depth: integer;
+    Kind: TTomlTableKind;
+  end;
+  PTomlTable = ^TTomlTable;
+  TTomlTableDynArray = array of TTomlTable;
+
+  // TOML 1.1 parser, filling some TDocVariantData with no JSON in between
+  // - a table can be reopened from anywhere in the document, with rules which
+  // depend on how it was created: so tables are kept in a flat pool, and are
+  // identified by their index, until the end of the parsing; meanwhile, their
+  // slot in the parent holds a TOML_LINK to this index, which makes it differ
+  // from a plain value, an inline table or a static array, which are frozen
+  {$ifdef USERECORDWITHMETHODS}
+  TTomlParser = record
+  {$else}
+  TTomlParser = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    P, Start: PUtf8Char;
+    Tables: TTomlTableDynArray;
+    TableCount: integer;
+    Current: integer; // Tables[] index of the last [header]
+    DocType: array[boolean] of cardinal; // false = object, true = array
+    AllowDouble: boolean;
+    Error: TTomlError; // teNone, or the first error, as found at P position
+    Temp: TSynTempAdder; // unescaped content of the last "basic" string
+    function NewTable(Kind: TTomlTableKind; Depth: integer): PtrInt;
+    function NewChild(Parent: PtrInt; Name: PUtf8Char; Len: PtrInt;
+      Kind: TTomlTableKind): PtrInt;
+    procedure Resolve(First: PtrInt);
+    function SkipComment: boolean;
+    function SkipLines: boolean;
+    function ParseEol: boolean;
+    function ParseEscape(Multi: boolean): boolean;
+    function ParseString(AllowMulti: boolean; out Text: PUtf8Char;
+      out Len: PtrInt): boolean;
+    function ParseKey(out Text: PUtf8Char; out Len: PtrInt): boolean;
+    function Enter(var Tab: PtrInt; Name: PUtf8Char; Len: PtrInt;
+      Header: boolean): boolean;
+    function ParseKeyPath(var Tab: PtrInt; Header: boolean;
+      out Text: PUtf8Char; out Len: PtrInt): boolean;
+    function ParseKeyValue(Tab: PtrInt): boolean;
+    function ParseHeader: boolean;
+    function ParseRadix(Dest: PVarData): boolean;
+    function ParseDateTime(Dest: PVarData): boolean;
+    function ParseNumber(Dest: PVarData): boolean;
+    function ParseArray(Dest: PVarData; Depth: integer): boolean;
+    function ParseInlineTable(Dest: PVarData; Depth: integer): boolean;
+    function ParseValue(Dest: PVarData; Depth: integer): boolean;
+  public
+    // parse the whole Toml document into Doc, which should be zeroed
+    function Parse(const Toml: RawUtf8; var Doc: TDocVariantData;
+      Options: TDocVariantOptions): boolean;
+    // the error message, with the text of Error and its line number
+    procedure ErrorMessage(var Msg: RawUtf8);
+  end;
+
+const
+  TOML_ERROR: array[TTomlError] of RawUtf8 = (
+    '',
+    'invalid UTF-8 or #0 in input',           // teInvalidUtf8
+    'unexpected control character',           // teInvalidChar
+    'invalid key',                            // teInvalidKey
+    'void "" key is not supported',           // teVoidKey
+    'key expects "="',                        // teMissingEqual
+    'duplicate key',                          // teDuplicateKey
+    'table is already defined',               // teDuplicateTable
+    'table header expects "]"',               // teInvalidTable
+    'invalid value',                          // teInvalidValue
+    'invalid or unfinished string',           // teInvalidString
+    'invalid string escape',                  // teInvalidEscape
+    'invalid number',                         // teInvalidNumber
+    'integer does not fit in 64-bit',         // teIntegerOverflow
+    'array expects "," or "]"',               // teInvalidArray
+    'inline table expects "," or "}"',        // teInvalidInlineTable
+    'unexpected text before end of line',     // teExpectEol
+    'too much nesting');                      // teTooMuchNesting
+
+  // TVarData.VType of a parent slot, with the Tables[] index as VInteger
+  // - is a simple type, with nothing to release, never set by the parser
+  TOML_LINK = varLongWord;
+
+var
+  // filled by InitializeUnit
+  TOML_CHARS: TTomlCharsLookup;
+
+
+{ TTomlParser }
+
+function TTomlParser.NewTable(Kind: TTomlTableKind; Depth: integer): PtrInt;
+var
+  t: PTomlTable;
+begin
+  result := TableCount;
+  if result = length(Tables) then
+    SetLength(Tables, NextGrow(result));
+  inc(TableCount);
+  t := @Tables[result]; // was zeroed by SetLength() or Resolve()
+  PCardinal(@t^.Doc)^ := DocType[Kind = ttkArray]; // fast Init()
+  t^.Depth := Depth;
+  t^.Kind := Kind;
+end;
+
+function TTomlParser.NewChild(Parent: PtrInt; Name: PUtf8Char; Len: PtrInt;
+  Kind: TTomlTableKind): PtrInt;
+var
+  t: PTomlTable;
+  d: PDocVariantData;
+  v: PVarData;
+  depth: integer;
+begin
+  depth := Tables[Parent].Depth + 1;
+  if depth > TOML_MAX_DEPTH then
+  begin
+    Error := teTooMuchNesting;
+    result := -1;
+    exit;
+  end;
+  result := NewTable(Kind, depth); // may reallocate Tables[]
+  t := @Tables[result];
+  t^.Parent := Parent;
+  d := @Tables[Parent].Doc;
+  if Name = nil then
+    v := pointer(d^.NewItem()) // append to a ttkArray
+  else
+    v := pointer(d^.NewItem(Name, Len));
+  t^.Slot := d^.Count - 1;
+  v^.VType := TOML_LINK;
+  v^.VInteger := result;
+end;
+
+procedure TTomlParser.Resolve(First: PtrInt);
+var
+  t: PTomlTable;
+  i: PtrInt;
+begin
+  // a table is always after its parent in Tables[], so is moved before it
+  for i := TableCount - 1 downto First do
+  begin
+    t := @Tables[i];
+    PVarData(@Tables[t^.Parent].Doc.Values[t^.Slot])^ := PVarData(@t^.Doc)^;
+    ZeroFill(@t^.Doc); // is now owned by its parent
+  end;
+  TableCount := First;
+end;
+
+function TTomlParser.SkipComment: boolean;
+var
+  s: PUtf8Char;
+begin
+  s := P; // s^ = '#'
+  repeat
+    inc(s);
+  until tcCommentEnd in TOML_CHARS[s^];
+  P := s;
+  result := (s^ = #0) or
+            (s^ = #10) or
+            ((s^ = #13) and
+             (s[1] = #10));
+  if not result then
+    Error := teInvalidChar;
+end;
+
+function TTomlParser.SkipLines: boolean;
+begin
+  result := false;
+  repeat // spaces, line feeds and comments within an array or an inline table
+    case P^ of
+      ' ',
+      #9,
+      #10:
+        inc(P);
+      #13:
+        if P[1] = #10 then
+          inc(P, 2)
+        else
+        begin
+          Error := teInvalidChar;
+          exit;
+        end;
+      '#':
+        if not SkipComment then
+          exit;
+    else
+      break;
+    end;
+  until false;
+  result := true;
+end;
+
+function TTomlParser.ParseEol: boolean;
+begin
+  result := false;
+  while (P^ = ' ') or
+        (P^ = #9) do
+    inc(P);
+  if (P^ = '#') and
+     not SkipComment then
+    exit;
+  case P^ of
+    #0:
+      ; // end of input
+    #10:
+      inc(P);
+  else
+    if (P^ = #13) and
+       (P[1] = #10) then
+      inc(P, 2)
+    else
+    begin
+      Error := teExpectEol;
+      exit;
+    end;
+  end;
+  result := true;
+end;
+
+function TTomlParser.ParseEscape(Multi: boolean): boolean;
+var
+  s: PUtf8Char;
+  c: AnsiChar;
+  n, h, u: cardinal;
+begin
+  result := false;
+  Error := teInvalidEscape; // reset to teNone on success
+  s := P + 1; // P^ = '\'
+  c := s^;
+  n := 0;
+  case c of
+    'b':
+      c := #8;
+    't':
+      c := #9;
+    'n':
+      c := #10;
+    'f':
+      c := #12;
+    'r':
+      c := #13;
+    'e':
+      c := #27;
+    '"',
+    '\':
+      ;
+    'x':
+      n := 2;
+    'u':
+      n := 4;
+    'U':
+      n := 8;
+    ' ',
+    #9,
+    #10,
+    #13:
+      begin
+        // a line ending backslash trims all following spaces and line feeds
+        if not Multi then
+          exit;
+        while (s^ = ' ') or
+              (s^ = #9) do
+          inc(s);
+        if s^ = #13 then
+          inc(s);
+        if s^ <> #10 then
+          exit;
+        repeat
+          inc(s);
+          if (s^ = #13) and
+             (s[1] = #10) then
+            inc(s);
+        until (s^ <> ' ') and
+              (s^ <> #9) and
+              (s^ <> #10);
+        P := s;
+        Error := teNone;
+        result := true;
+        exit;
+      end;
+  else
+    exit;
+  end;
+  inc(s);
+  if n = 0 then
+    Temp.Add(c)
+  else
+  begin
+    u := 0;
+    repeat
+      h := ConvertHexToBin[s^];
+      if h > 15 then
+        exit;
+      u := (u shl 4) or h;
+      inc(s);
+      dec(n);
+    until n = 0;
+    if u = 0 then
+      u := ord('?') // \u0000 is not supported, as with our JSON parser
+    else if (u > $10ffff) or
+            ((u >= $d800) and
+             (u <= $dfff)) then
+      exit; // not a Unicode scalar value
+    Temp.Size := Temp.Size + Ucs4ToUtf8(u, Temp.Prepare(4));
+  end;
+  P := s;
+  Error := teNone;
+  result := true;
+end;
+
+function TTomlParser.ParseString(AllowMulti: boolean; out Text: PUtf8Char;
+  out Len: PtrInt): boolean;
+var
+  s, txt: PUtf8Char;
+  tab: PTomlCharsLookup;
+  quote, c: AnsiChar;
+  stop: TTomlChar;
+  multi, unescaped: boolean;
+  n: PtrInt;
+begin
+  result := false;
+  s := P;
+  quote := s^; // " or '
+  stop := tcLiteralEnd;
+  if quote = '"' then
+    stop := tcBasicEnd;
+  multi := (s[1] = quote) and
+           (s[2] = quote);
+  if multi then
+  begin
+    if not AllowMulti then
+    begin
+      Error := teInvalidKey;
+      exit;
+    end;
+    inc(s, 3);
+    if s^ = #10 then // a line feed just after the opening quotes is trimmed
+      inc(s)
+    else if (s^ = #13) and
+            (s[1] = #10) then
+      inc(s, 2);
+  end
+  else
+    inc(s);
+  txt := s;
+  unescaped := false;
+  tab := @TOML_CHARS;
+  repeat
+    while not (stop in tab[s^]) do
+      inc(s);
+    c := s^;
+    if c = quote then
+    begin
+      if not multi then
+        break;
+      n := 1;
+      while s[n] = quote do
+        inc(n);
+      if n < 3 then
+      begin
+        inc(s, n); // one or two quotes are plain text
+        continue;
+      end;
+      if n <= 5 then
+      begin
+        inc(s, n - 3); // up to two quotes just before the closing quotes
+        break;
+      end;
+    end
+    else if c = '\' then
+    begin
+      // need to unescape into Temp: the input buffer is read-only
+      if not unescaped then
+      begin
+        unescaped := true;
+        Temp.Size := 0;
+      end;
+      Temp.Add(txt, s - txt);
+      P := s;
+      if not ParseEscape(multi) then
+        exit;
+      s := P;
+      txt := s;
+      continue;
+    end
+    else if multi then
+      if c = #10 then
+      begin
+        inc(s);
+        continue;
+      end
+      else if (c = #13) and
+              (s[1] = #10) then
+      begin
+        inc(s, 2);
+        continue;
+      end;
+    P := s; // control char, end of input, or too many quotes
+    Error := teInvalidString;
+    exit;
+  until false;
+  if unescaped then
+  begin
+    Temp.Add(txt, s - txt);
+    Text := Temp.Buffer;
+    Len := Temp.Size;
+  end
+  else
+  begin
+    Text := txt; // most common case: no escape, so no copy
+    Len := s - txt;
+  end;
+  if multi then
+    inc(s, 3)
+  else
+    inc(s);
+  P := s;
+  result := true;
+end;
+
+function TTomlParser.ParseKey(out Text: PUtf8Char; out Len: PtrInt): boolean;
+var
+  s: PUtf8Char;
+begin
+  result := false;
+  s := P;
+  if tcBare in TOML_CHARS[s^] then
+  begin
+    repeat
+      inc(s);
+    until not (tcBare in TOML_CHARS[s^]);
+    Text := P;
+    Len := s - P;
+    P := s;
+  end
+  else if (s^ = '"') or
+          (s^ = '''') then
+  begin
+    if not ParseString({multi=}false, Text, Len) then
+      exit;
+    if Len = 0 then
+    begin
+      Error := teVoidKey; // "" = 1 is valid TOML, but not for a TDocVariant
+      exit;
+    end;
+  end
+  else
+  begin
+    Error := teInvalidKey;
+    exit;
+  end;
+  result := true;
+end;
+
+function TTomlParser.Enter(var Tab: PtrInt; Name: PUtf8Char; Len: PtrInt;
+  Header: boolean): boolean;
+const
+  KIND: array[boolean] of TTomlTableKind = (ttkDotted, ttkImplicit);
+var
+  ndx: PtrInt;
+  v: PVarData;
+  t: PTomlTable;
+begin
+  ndx := Tables[Tab].Doc.GetValueIndex(Name, Len, {casesensitive=}true);
+  if ndx < 0 then
+  begin
+    Tab := NewChild(Tab, Name, Len, KIND[Header]);
+    result := Tab >= 0;
+    exit;
+  end;
+  result := false;
+  v := @Tables[Tab].Doc.Values[ndx];
+  if v^.VType <> TOML_LINK then
+  begin
+    Error := teDuplicateKey; // a value, an inline table or a static array
+    exit;
+  end;
+  ndx := v^.VInteger;
+  t := @Tables[ndx];
+  if Header then
+  begin
+    // [a.b.c] can go through any kind of table
+    if t^.Kind = ttkArray then // within the last table of this array
+      ndx := PVarData(@t^.Doc.Values[t^.Doc.Count - 1])^.VInteger;
+  end
+  // a.b.c = can only go through a table without any [header] of its own
+  else if t^.Kind = ttkImplicit then
+    t^.Kind := ttkDotted
+  else if t^.Kind <> ttkDotted then
+  begin
+    Error := teDuplicateTable;
+    exit;
+  end;
+  Tab := ndx;
+  result := true;
+end;
+
+function TTomlParser.ParseKeyPath(var Tab: PtrInt; Header: boolean;
+  out Text: PUtf8Char; out Len: PtrInt): boolean;
+begin
+  result := false;
+  repeat
+    if not ParseKey(Text, Len) then
+      exit;
+    while (P^ = ' ') or
+          (P^ = #9) do
+      inc(P);
+    if P^ <> '.' then
+      break;
+    repeat
+      inc(P);
+    until (P^ <> ' ') and
+          (P^ <> #9);
+    // Text/Len may be in Temp: use it before parsing the next key
+    if not Enter(Tab, Text, Len, Header) then
+      exit;
+  until false;
+  result := true;
+end;
+
+function TTomlParser.ParseKeyValue(Tab: PtrInt): boolean;
+var
+  name: PUtf8Char;
+  len: PtrInt;
+  d: PDocVariantData;
+  v: PVariant;
+begin
+  result := false;
+  if not ParseKeyPath(Tab, {header=}false, name, len) then
+    exit;
+  if P^ <> '=' then
+  begin
+    Error := teMissingEqual;
+    exit;
+  end;
+  d := @Tables[Tab].Doc;
+  if d^.GetValueIndex(name, len, {casesensitive=}true) >= 0 then
+  begin
+    Error := teDuplicateKey;
+    exit;
+  end;
+  v := d^.NewItem(name, len); // set before the value may overwrite Temp
+  repeat
+    inc(P);
+  until (P^ <> ' ') and
+        (P^ <> #9);
+  // v^ is stable: its table won't change, even if Tables[] is reallocated
+  result := ParseValue(pointer(v), Tables[Tab].Depth);
+end;
+
+function TTomlParser.ParseHeader: boolean;
+const
+  KIND: array[boolean] of TTomlTableKind = (ttkHeader, ttkArray);
+var
+  name: PUtf8Char;
+  len, tab, ndx: PtrInt;
+  arr: boolean;
+  v: PVarData;
+  t: PTomlTable;
+begin
+  result := false;
+  inc(P); // P^ = '['
+  arr := P^ = '[';
+  if arr then
+    inc(P);
+  while (P^ = ' ') or
+        (P^ = #9) do
+    inc(P);
+  tab := 0; // from root
+  if not ParseKeyPath(tab, {header=}true, name, len) then
+    exit;
+  if (P^ <> ']') or
+     (arr and
+      (P[1] <> ']')) then
+  begin
+    Error := teInvalidTable;
+    exit;
+  end;
+  inc(P, 1 + ord(arr));
+  ndx := Tables[tab].Doc.GetValueIndex(name, len, {casesensitive=}true);
+  if ndx < 0 then
+    ndx := NewChild(tab, name, len, KIND[arr])
+  else
+  begin
+    v := @Tables[tab].Doc.Values[ndx];
+    if v^.VType <> TOML_LINK then
+    begin
+      Error := teDuplicateKey; // a value, an inline table or a static array
+      exit;
+    end;
+    ndx := v^.VInteger;
+    t := @Tables[ndx];
+    if arr then
+    begin
+      if t^.Kind <> ttkArray then
+      begin
+        Error := teDuplicateTable;
+        exit;
+      end;
+    end
+    else if t^.Kind = ttkImplicit then
+      t^.Kind := ttkHeader // only once
+    else
+    begin
+      Error := teDuplicateTable;
+      exit;
+    end;
+  end;
+  if arr and
+     (ndx >= 0) then
+    ndx := NewChild(ndx, nil, 0, ttkHeader); // append a new table
+  if ndx < 0 then
+    exit; // too much nesting
+  Current := ndx;
+  result := true;
+end;
+
+function TTomlParser.ParseRadix(Dest: PVarData): boolean;
+var
+  s: PUtf8Char;
+  bits, max, h: cardinal;
+  v: Int64;
+begin
+  result := false;
+  case P[1] of
+    'x':
+      bits := 4;
+    'o':
+      bits := 3;
+  else
+    bits := 1; // 'b'
+  end;
+  max := 1 shl bits;
+  s := P + 2;
+  v := 0;
+  repeat // digit *( digit / "_" digit )
+    h := ConvertHexToBin[s^];
+    if h >= max then
+    begin
+      Error := teInvalidNumber;
+      exit;
+    end;
+    if v shr (63 - bits) <> 0 then
+    begin
+      Error := teIntegerOverflow; // 0x 0o 0b have no sign: up to 2^63 - 1
+      exit;
+    end;
+    v := (v shl bits) or h;
+    inc(s);
+    if s^ = '_' then
+      inc(s)
+    else if ConvertHexToBin[s^] >= max then
+      break;
+  until false;
+  P := s;
+  if v <= 999999999 then
+  begin
+    Dest^.VType := varInteger; // same as GetNumericVariantFromJson()
+    Dest^.VInteger := v;
+  end
+  else
+  begin
+    Dest^.VType := varInt64;
+    Dest^.VInt64 := v;
+  end;
+  result := true;
+end;
+
+function TTomlParser.ParseDateTime(Dest: PVarData): boolean;
+var
+  s: PUtf8Char;
+begin
+  // JSON has no date/time: keep the text, as written, with no validation
+  s := P;
+  repeat
+    inc(s);
+    if (s^ = ' ') and
+       (s - P = 10) and // a full-date may be followed by a space and a time
+       (s[1] in ['0' .. '9']) and
+       (s[2] in ['0' .. '9']) and
+       (s[3] = ':') then
+      inc(s);
+  until not (s^ in ['0' .. '9', '-', ':', '.', '+', 'T', 't', 'Z', 'z']);
+  Dest^.VType := varString;
+  FastSetString(RawUtf8(Dest^.VAny), P, s - P);
+  P := s;
+  result := true;
+end;
+
+// copy DIGIT *( DIGIT / "_" DIGIT ) with no underscore
+function TomlDigits(var s, d: PUtf8Char; dmax: PUtf8Char): boolean;
+var
+  c: AnsiChar;
+begin
+  result := false;
+  repeat
+    c := s^;
+    if (c < '0') or
+       (c > '9') or
+       (d >= dmax) then
+      exit;
+    d^ := c;
+    inc(d);
+    inc(s);
+    c := s^;
+    if c = '_' then
+      inc(s) // should be followed by a digit
+    else if (c < '0') or
+            (c > '9') then
+      break;
+  until false;
+  result := true;
+end;
+
+function TTomlParser.ParseNumber(Dest: PVarData): boolean;
+var
+  s, d, dmax: PUtf8Char;
+  c: AnsiChar;
+  neg, float: boolean;
+  tmp: TByteToAnsiChar;
+begin
+  s := P;
+  c := s^;
+  if c in ['0' .. '9'] then
+    if (s[1] in ['0' .. '9']) and
+       ((s[2] = ':') or
+        ((s[2] in ['0' .. '9']) and
+         (s[3] in ['0' .. '9']) and
+         (s[4] = '-'))) then
+    begin
+      result := ParseDateTime(Dest); // DD: or DDDD-
+      exit;
+    end
+    else if (c = '0') and
+            (s[1] in ['x', 'o', 'b']) then
+    begin
+      result := ParseRadix(Dest);
+      exit;
+    end;
+  result := false;
+  neg := c = '-';
+  if neg or
+     (c = '+') then
+  begin
+    inc(s);
+    c := s^;
+  end;
+  if (c = 'i') or
+     (c = 'n') then
+  begin
+    // special-float = [ minus / plus ] ( inf / nan )
+    if (c = 'i') and
+       (s[1] = 'n') and
+       (s[2] = 'f') then
+      if neg then
+        Dest^.VDouble := NegInfinity
+      else
+        Dest^.VDouble := Infinity
+    else if (c = 'n') and
+            (s[1] = 'a') and
+            (s[2] = 'n') then
+      Dest^.VDouble := NaN
+    else
+    begin
+      Error := teInvalidValue;
+      exit;
+    end;
+    Dest^.VType := varDouble;
+    P := s + 3;
+    result := true;
+    exit;
+  end;
+  if not (c in ['0' .. '9']) then
+  begin
+    Error := teInvalidValue; // not a value at all
+    exit;
+  end;
+  // validate the TOML syntax, and copy it as JSON: no + nor _
+  Error := teInvalidNumber; // reset to teNone on success
+  if (c = '0') and
+     (s[1] in ['0' .. '9', '_']) then
+    exit; // no leading zero
+  d := @tmp;
+  dmax := @tmp[high(tmp) - 4];
+  if neg then
+  begin
+    d^ := '-';
+    inc(d);
+  end;
+  if not TomlDigits(s, d, dmax) then
+    exit;
+  float := false;
+  if s^ = '.' then
+  begin
+    float := true;
+    d^ := '.';
+    inc(d);
+    inc(s);
+    if not TomlDigits(s, d, dmax) then
+      exit;
+  end;
+  if (s^ = 'e') or
+     (s^ = 'E') then
+  begin
+    float := true;
+    d^ := 'E';
+    inc(d);
+    inc(s);
+    if (s^ = '+') or
+       (s^ = '-') then
+    begin
+      d^ := s^;
+      inc(d);
+      inc(s);
+    end;
+    if not TomlDigits(s, d, dmax) then
+      exit;
+  end;
+  d^ := #0;
+  P := s;
+  // convert as the JSON parser does
+  s := GetNumericVariantFromJson(@tmp, Dest^, AllowDouble);
+  if (s <> nil) and
+     ((Dest^.VType = varInteger) or
+      (Dest^.VType = varInt64)) then
+  begin
+    if float then
+      // e.g. 0.0 or 1e2: a TOML float should stay a float
+      if AllowDouble then
+      begin
+        if Dest^.VType = varInteger then
+          Dest^.VDouble := Dest^.VInteger
+        else
+          Dest^.VDouble := Dest^.VInt64;
+        Dest^.VType := varDouble;
+      end
+      else
+        s := nil; // as text
+  end
+  else if not float then
+  begin
+    Error := teIntegerOverflow;
+    exit;
+  end
+  else if (s = nil) and
+          AllowDouble then
+    exit; // out of the double range
+  if s = nil then
+  begin
+    // without dvoAllowDoubleValue, a double is stored as text, as with JSON
+    Dest^.VInt64 := 0;
+    Dest^.VType := varString;
+    FastSetString(RawUtf8(Dest^.VAny), @tmp, d - PUtf8Char(@tmp));
+  end;
+  Error := teNone;
+  result := true;
+end;
+
+function TTomlParser.ParseArray(Dest: PVarData; Depth: integer): boolean;
+begin
+  result := false;
+  if Depth = TOML_MAX_DEPTH then
+  begin
+    Error := teTooMuchNesting;
+    exit;
+  end;
+  inc(Depth); // of this array
+  inc(P); // P^ = '['
+  PCardinal(Dest)^ := DocType[true]; // fast Init() of this static array
+  repeat
+    if not SkipLines then
+      exit;
+    if P^ = ']' then
+      break;
+    // Dest^ is stable: its own table or array won't change until we finish
+    if not ParseValue(pointer(PDocVariantData(Dest)^.NewItem()), Depth) or
+       not SkipLines then
+      exit;
+    if P^ = ',' then
+      inc(P)
+    else if P^ <> ']' then
+    begin
+      Error := teInvalidArray;
+      exit;
+    end;
+  until false;
+  inc(P);
+  result := true;
+end;
+
+function TTomlParser.ParseInlineTable(Dest: PVarData; Depth: integer): boolean;
+var
+  first: PtrInt;
+begin
+  result := false;
+  if Depth = TOML_MAX_DEPTH then
+  begin
+    Error := teTooMuchNesting;
+    exit;
+  end;
+  inc(P); // P^ = '{'
+  // use Tables[] during the parsing, to track the tables of any dotted key
+  first := NewTable(ttkHeader, Depth + 1);
+  repeat
+    if not SkipLines then
+      exit;
+    if P^ = '}' then
+      break;
+    if not ParseKeyValue(first) or
+       not SkipLines then
+      exit;
+    if P^ = ',' then
+      inc(P)
+    else if P^ <> '}' then
+    begin
+      Error := teInvalidInlineTable;
+      exit;
+    end;
+  until false;
+  inc(P);
+  // an inline table is complete and frozen once closed: no need of Tables[]
+  Resolve(first + 1);
+  Dest^ := PVarData(@Tables[first].Doc)^;
+  ZeroFill(@Tables[first].Doc);
+  TableCount := first;
+  result := true;
+end;
+
+function TTomlParser.ParseValue(Dest: PVarData; Depth: integer): boolean;
+var
+  text: PUtf8Char;
+  len: PtrInt;
+begin
+  // Dest^ is a new slot, so is filled with zeros, within a Depth container
+  result := false;
+  case P^ of
+    '"',
+    '''':
+      if ParseString({multi=}true, text, len) then
+      begin
+        Dest^.VType := varString;
+        FastSetString(RawUtf8(Dest^.VAny), text, len);
+        result := true;
+      end;
+    '[':
+      result := ParseArray(Dest, Depth);
+    '{':
+      result := ParseInlineTable(Dest, Depth);
+    't':
+      if (P[1] = 'r') and
+         (P[2] = 'u') and
+         (P[3] = 'e') then
+      begin
+        Dest^.VType := varBoolean;
+        Dest^.VInteger := ord(true);
+        inc(P, 4);
+        result := true;
+      end
+      else
+        Error := teInvalidValue;
+    'f':
+      if (P[1] = 'a') and
+         (P[2] = 'l') and
+         (P[3] = 's') and
+         (P[4] = 'e') then
+      begin
+        Dest^.VType := varBoolean;
+        inc(P, 5);
+        result := true;
+      end
+      else
+        Error := teInvalidValue;
+  else
+    result := ParseNumber(Dest); // integer, float, date or time
+  end;
+end;
+
+function TTomlParser.Parse(const Toml: RawUtf8; var Doc: TDocVariantData;
+  Options: TDocVariantOptions): boolean;
+begin
+  P := pointer(Toml);
+  Start := P;
+  TableCount := 0;
+  Current := 0;
+  DocType[false] := _VType(Options, dvObject);
+  DocType[true] := _VType(Options, dvArray);
+  AllowDouble := dvoAllowDoubleValue in Options;
+  Error := teNone;
+  NewTable(ttkHeader, 0); // Tables[0] is the root
+  if P <> nil then
+    if not IsValidUtf8NotVoid(P, length(Toml)) then
+      // so that #0 is always the end of input, and no parser check is needed
+      Error := teInvalidUtf8
+    else
+    begin
+      if (PByteArray(P)[0] = $ef) and
+         (PByteArray(P)[1] = $bb) and
+         (PByteArray(P)[2] = $bf) then
+        inc(P, 3); // ignore any UTF-8 BOM
+      Temp.Init;
+      repeat
+        while (P^ = ' ') or
+              (P^ = #9) do
+          inc(P);
+        case P^ of
+          #0:
+            break;
+          #10,
+          #13,
+          '#':
+            ; // void line or comment
+          '[':
+            if not ParseHeader then
+              break;
+        else
+          if not ParseKeyValue(Current) then
+            break;
+        end;
+      until not ParseEol;
+      Temp.Store.Done;
+    end;
+  result := Error = teNone;
+  if not result then
+    exit; // Tables[] will be released with this parser instance
+  Resolve(1);
+  PVarData(@Doc)^ := PVarData(@Tables[0].Doc)^;
+  ZeroFill(@Tables[0].Doc);
+end;
+
+procedure TTomlParser.ErrorMessage(var Msg: RawUtf8);
+var
+  s: PUtf8Char;
+  line: integer;
+begin
+  line := 1;
+  s := Start;
+  while s < P do
+  begin
+    if s^ = #10 then
+      inc(line);
+    inc(s);
+  end;
+  FormatUtf8('TOML error at line %: %', [line, TOML_ERROR[Error]], Msg);
+end;
+
+
+{ TTomlWriter }
+
+type
+  // TDocVariant to TOML 1.1 serializer
+  {$ifdef USERECORDWITHMETHODS}
+  TTomlWriter = record
+  {$else}
+  TTomlWriter = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    W: TJsonWriter;
+    Level: integer; // nesting of the current table, or of nested inline values
+    Keys: integer;  // number of names in Path[]
+    Path: array[0 .. TOML_MAX_DEPTH - 1] of PRawUtf8;
+    procedure AddString(Text: PUtf8Char; Len: PtrInt);
+    procedure AddKey(const Name: RawUtf8);
+    procedure AddHeader(TableArray: boolean);
+    procedure AddFloat(v: PVarData);
+    procedure AddValue(v: PVarData);
+    procedure AddTable(const dv: TDocVariantData);
+  end;
+
+// follow any varVariantByRef, and return nil for null or a void TDocVariant
+function TomlValue(v: PVarData): PVarData;
+var
+  vt: cardinal;
+begin
+  result := v;
+  while result <> nil do
+  begin
+    vt := result^.VType;
+    if vt <> varVariantByRef then
+    begin
+      if vt <= varNull then
+        result := nil
+      else if vt = DocVariantVType then
+        if PDocVariantData(result)^.Kind = dvUndefined then
+          result := nil;
+      exit;
+    end;
+    result := result^.VPointer;
+  end;
+end;
+
+// true if v, as returned by TomlValue(), is to be written as [table] or
+// [[array of tables]], i.e. is an object, or a non-void array of objects only
+function TomlIsTable(v: PVarData): boolean;
+var
+  dv: PDocVariantData;
+  item: PVariant;
+  n: integer;
+begin
+  result := false;
+  if cardinal(v^.VType) <> DocVariantVType then
+    exit;
+  if not PDocVariantData(v)^.IsArray then
+  begin
+    result := true;
+    exit;
+  end;
+  n := PDocVariantData(v)^.Count;
+  if n = 0 then
+    exit;
+  item := pointer(PDocVariantData(v)^.Values);
+  repeat
+    v := TomlValue(pointer(item));
+    if v = nil then
+      exit; // AddValue will reject a null array item
+    if cardinal(v^.VType) <> DocVariantVType then
+      exit;
+    dv := pointer(v);
+    if not dv^.IsObject then
+      exit;
+    inc(item);
+    dec(n);
+  until n = 0;
+  result := true;
+end;
+
+procedure TTomlWriter.AddString(Text: PUtf8Char; Len: PtrInt);
+var
+  del: PUtf8Char;
+begin
+  // JSON escapes are valid in a TOML "basic" string - but for DEL
+  W.Add('"');
+  while Len > 0 do
+  begin
+    del := PosChar(Text, Len, #127);
+    if del = nil then
+    begin
+      W.AddJsonEscape(Text, Len);
+      break;
+    end;
+    if del <> Text then
+      W.AddJsonEscape(Text, del - Text);
+    W.AddShorter('\u007F');
+    inc(del);
+    dec(Len, del - Text);
+    Text := del;
+  end;
+  W.Add('"');
+end;
+
+procedure TTomlWriter.AddKey(const Name: RawUtf8);
+var
+  s: PUtf8Char;
+begin
+  s := pointer(Name);
+  if s <> nil then
+    while tcBare in TOML_CHARS[s^] do
+      inc(s);
+  if (s <> nil) and
+     (s - PUtf8Char(pointer(Name)) = length(Name)) then
+    W.AddNoJsonEscape(pointer(Name), length(Name)) // bare key
+  else
+    AddString(pointer(Name), length(Name));
+end;
+
+procedure TTomlWriter.AddHeader(TableArray: boolean);
+var
+  i: PtrInt;
+begin
+  if W.TextLength <> 0 then
+    W.Add(#10); // void line before each [path] or [[path]]
+  W.Add('[');
+  if TableArray then
+    W.Add('[');
+  for i := 0 to Keys - 1 do
+  begin
+    if i <> 0 then
+      W.Add('.');
+    AddKey(Path[i]^);
+  end;
+  if TableArray then
+    W.Add(']');
+  W.Add(']', #10);
+end;
+
+const
+  TOML_NAN: array[TFloatNan] of TShort8 = (
+    '', 'nan', 'inf', '-inf');
+
+procedure TTomlWriter.AddFloat(v: PVarData);
+var
+  tmp: ShortString;
+  d: double;
+  fn: TFloatNan;
+  i: PtrInt;
+begin
+  if v^.VType = varCurrency then
+  begin
+    W.AddCurr64(@v^.VInt64);
+    if v^.VInt64 mod 10000 = 0 then
+      W.AddShorter('.0'); // a TOML float has a fraction or an exponent
+    exit;
+  end;
+  if v^.VType = varSingle then
+    d := v^.VSingle
+  else
+    d := v^.VDouble;
+  DoubleToShort(@tmp, d);
+  fn := ShortToFloatNan(tmp); // comparing d may raise EInvalidOp on nan
+  if fn <> fnNumber then
+  begin
+    W.AddShorter(TOML_NAN[fn]);
+    exit;
+  end;
+  W.AddShort(tmp);
+  for i := 1 to ord(tmp[0]) do
+    if tmp[i] in ['.', 'e', 'E'] then
+      exit;
+  W.AddShorter('.0'); // a TOML float has a fraction or an exponent
+end;
+
+procedure TTomlWriter.AddValue(v: PVarData);
+var
+  dv: PDocVariantData;
+  item, value: PVarData;
+  i: PtrInt;
+  n: integer;
+  vt: cardinal;
+  tmp: TTempUtf8;
+begin
+  v := TomlValue(v);
+  if v = nil then
+    ETomlException.RaiseU(
+      'VariantToToml: TOML has no null to store in an array');
+  vt := v^.VType;
+  if vt <> DocVariantVType then
+  begin
+    case vt of
+      varBoolean:
+        if v^.VBoolean then
+          W.AddShorter('true')
+        else
+          W.AddShorter('false');
+      varSmallint,
+      varInteger,
+      varShortInt,
+      varByte,
+      varWord,
+      varLongWord,
+      varInt64:
+        W.AddVariant(PVariant(v)^, twNone);
+      varWord64:
+        if v^.VInt64 >= 0 then
+          W.Add(v^.VInt64)
+        else // a TOML integer is a signed 64-bit value
+          ETomlException.RaiseU(
+            'VariantToToml: integer does not fit in signed 64-bit');
+      varSingle,
+      varDouble,
+      varCurrency:
+        AddFloat(v);
+      varString: // in a TDocVariant, varString are usually RawUtf8
+        AddString(v^.VAny, length(RawUtf8(v^.VAny)));
+    else
+      begin // e.g. varOleStr or varDate as text
+        VariantToTempUtf8(PVariant(v)^, tmp);
+        AddString(tmp.Text, tmp.Len);
+        TempUtf8Done(tmp);
+      end;
+    end;
+    exit;
+  end;
+  if Level = TOML_MAX_DEPTH then
+    ETomlException.RaiseU('VariantToToml: too much nesting');
+  inc(Level);
+  dv := pointer(v);
+  item := pointer(dv^.Values);
+  n := 0;
+  if dv^.IsArray then
+  begin
+    // static array = [v1, v2]
+    W.Add('[');
+    for i := 1 to dv^.Count do
+    begin
+      if n <> 0 then
+        W.AddShorter(', ');
+      inc(n);
+      AddValue(item);
+      inc(PVariant(item));
+    end;
+    W.Add(']');
+  end
+  else
+  begin
+    // inline table = { k1 = v1, k2 = v2 }
+    W.Add('{');
+    for i := 0 to dv^.Count - 1 do
+    begin
+      value := TomlValue(item);
+      if value <> nil then // a null member is just skipped
+      begin
+        if n <> 0 then
+          W.Add(',');
+        inc(n);
+        W.Add(' ');
+        AddKey(dv^.Names[i]);
+        W.AddShorter(' = ');
+        AddValue(value);
+      end;
+      inc(PVariant(item));
+    end;
+    if n <> 0 then
+      W.Add(' ');
+    W.Add('}');
+  end;
+  dec(Level);
+end;
+
+procedure TTomlWriter.AddTable(const dv: TDocVariantData);
+var
+  v: PVarData;
+  sub: PDocVariantData;
+  item: PVariant;
+  i, j, n: PtrInt;
+  tables: boolean;
+begin
+  // 1. key = value lines, with their arrays and inline tables
+  tables := false;
+  for i := 0 to dv.Count - 1 do
+  begin
+    v := TomlValue(@dv.Values[i]);
+    if v = nil then
+      continue; // a null member is just skipped
+    if TomlIsTable(v) then
+    begin
+      tables := true; // should be written after all values
+      continue;
+    end;
+    AddKey(dv.Names[i]);
+    W.AddShorter(' = ');
+    AddValue(v);
+    W.Add(#10);
+  end;
+  if not tables then
+    exit;
+  // 2. nested objects as [path], and arrays of objects as [[path]]
+  for i := 0 to dv.Count - 1 do
+  begin
+    v := TomlValue(@dv.Values[i]);
+    if (v = nil) or
+       not TomlIsTable(v) then
+      continue;
+    sub := pointer(v);
+    n := 1 + ord(sub^.IsArray); // an array of tables, then each of its tables
+    inc(Level, n);
+    if Level > TOML_MAX_DEPTH then
+      ETomlException.RaiseU('VariantToToml: too much nesting');
+    Path[Keys] := @dv.Names[i];
+    inc(Keys);
+    if n = 1 then
+    begin
+      AddHeader({array=}false);
+      AddTable(sub^);
+    end
+    else
+    begin
+      item := pointer(sub^.Values);
+      for j := 1 to sub^.Count do
+      begin
+        AddHeader({array=}true);
+        AddTable(PDocVariantData(TomlValue(pointer(item)))^);
+        inc(item);
+      end;
+    end;
+    dec(Keys);
+    dec(Level, n);
+  end;
+end;
+
+
+function TryTomlToVariant(const Toml: RawUtf8; out Doc: TDocVariantData;
+  Options: TDocVariantOptions; ErrorMsg: PRawUtf8): boolean;
+var
+  parser: TTomlParser;
+begin
+  ZeroFill(@Doc); // "out Doc" did release it
+  result := parser.Parse(Toml, Doc, Options);
+  if not result and
+     (ErrorMsg <> nil) then
+    parser.ErrorMessage(ErrorMsg^);
+end;
+
+procedure TomlToVariant(const Toml: RawUtf8; out Doc: TDocVariantData;
+  Options: TDocVariantOptions);
+var
+  msg: RawUtf8;
+begin
+  if not TryTomlToVariant(Toml, Doc, Options, @msg) then
+    ETomlException.RaiseU(msg);
+end;
+
+function TomlToJson(const Toml: RawUtf8): RawUtf8;
+var
+  doc: TDocVariantData;
+begin
+  if TryTomlToVariant(Toml, doc) then
+    result := doc.ToJson
+  else
+    FastAssignNew(result);
+end;
+
+function VariantToToml(const Doc: variant): RawUtf8;
+var
+  writer: TTomlWriter;
+  dv: PDocVariantData;
+  tmp: TTextWriterStackBuffer;
+begin
+  if not _Safe(Doc, dv) or
+     not dv^.IsObject then
+    ETomlException.RaiseU('VariantToToml: TOML root should be an object');
+  writer.Level := 0;
+  writer.Keys := 0;
+  writer.W := TJsonWriter.CreateOwnedStream(tmp);
+  try
+    writer.AddTable(dv^);
+    writer.W.SetText(result);
+  finally
+    writer.W.Free;
+  end;
+end;
+
+function JsonToToml(const Json: RawUtf8;
+  DocOptions: TDocVariantOptions): RawUtf8;
+var
+  doc: TDocVariantData;
+begin
+  if doc.InitJson(Json, DocOptions) then
+    result := VariantToToml(variant(doc))
+  else
+    FastAssignNew(result);
+end;
+
+function IsTomlFileName(const FileName: TFileName): boolean;
+begin
+  result := SameExt(FileName, ['toml'], {withoutdot=}true) >= 0;
 end;
 
 
@@ -5128,7 +6727,7 @@ begin
   names := nil;
   field.Init;
   try
-    // Retain the header only; every data cell reuses the temporary buffer.
+    // retain the header only; every data cell reuses the temporary buffer
     repeat
       result := ceInvalidQuote;
       ending := CsvReadField(Csv, Separator, field);
@@ -6938,12 +8537,13 @@ begin
       source := p;
       if sourceend <> nil then
       begin
-        repeat
+        while not (p^ in [#0, '[']) do
+        begin
           while tcNot01013 in charset[p^] do
             inc(p);
           while tc1013 in charset[p^] do
             inc(p);
-        until p^ in [#0, '['];
+        end;
         sourceend^ := p;
       end;
       exit;
@@ -7038,7 +8638,7 @@ begin // expects UpperName as 'NAME=' and P^ at the beginning of section content
             begin
               if u^ <> '=' then
                 break;
-              if PBeg^ <> ' ' then
+              if not (PBeg^ in [#9, ' ']) then
                 if PBeg^ = ':' then // allow ':' within INI (as WinAPI)
                   goto fnd
                 else
@@ -7166,15 +8766,18 @@ begin
   result := false;
   PEnd := SectionFirstLine;
   if EraseSectionHeader then // erase [Section] header line
-    while (PtrUInt(SectionFirstLine) > PtrUInt(Content)) and
-          (SectionFirstLine^ <> '[') do
-      dec(SectionFirstLine);
+    while PtrUInt(SectionFirstLine) > PtrUInt(Content) do
+    begin
+      dec(SectionFirstLine); // the next [Section] may be just after the header
+      if SectionFirstLine^ = '[' then
+        break;
+    end;
   while (PEnd <> nil) and
         (PEnd^ <> '[') do
     PEnd := GotoNextLine(PEnd);
-  IndexBegin := SectionFirstLine - pointer(Content);
-  if IndexBegin = 0 then
+  if PEnd = SectionFirstLine then
     exit; // no modification
+  IndexBegin := SectionFirstLine - pointer(Content);
   if PEnd = nil then
     SetLength(Content, IndexBegin)
   else
@@ -7324,37 +8927,58 @@ end;
 
 procedure UpdateIniEntry(var Content: RawUtf8; const Section, Name, Value: RawUtf8);
 var
-  P: PUtf8Char;
+  P, PEnd, old: PUtf8Char;
   SectionFound: boolean;
   i, len: PtrInt;
   V: RawUtf8;
   up: TByteToAnsiChar;
 begin
-  Join([Value, EOL], V);
   P := pointer(Content);
+  PEnd := nil;
   // 1. find Section, and try update within it
   if Section = '' then
     SectionFound := true // find the Name= entry before any [Section]
   else
   begin
     PWord(UpperCopy255(@up, Section))^ := ord(']');
-    SectionFound := FindSectionFirstLine(P, @up);
+    SectionFound := FindSectionFirstLine(P, @up, @PEnd);
   end;
-  len := length(Name);
-  PWord(UpperCopy255Buf(@up, pointer(Name), len))^ := ord('=');
-  inc(len);
-  if SectionFound and
-     UpdateNameValueInternal(Content, Value, V, P, @up, len) then
+  PWord(UpperCopy255(@up, Name))^ := ord('=');
+  if SectionFound then
+  begin
+    len := FindIniNameValueP(P, nil, @up, old);
+    if old <> nil then
+    begin
+      FastSetString(V, old, len);
+      if V <> TrimU(Value) then
+      begin
+        i := old - pointer(Content) + 1;
+        delete(Content, i, len);
+        insert(Value, Content, i); // keep existing separator and line ending
+      end;
       exit;
+    end;
+    if Section <> '' then
+      P := PEnd
+    else
+      while (P <> nil) and
+            (P^ <> '[') do
+        P := GotoNextLine(P);
+  end;
   // 2. section or Name= entry not found: add Name=Value
-  V := Join([Name, '=', V]);
+  V := Join([Name, '=', Value, EOL]);
   if not SectionFound then
     // create not existing [Section]
     V := Join(['[', Section, (']' + EOL), V]);
   // insert Name=Value at P^ (end of file or end of [Section])
-  if P = nil then
-    // insert at end of file
-    Append(Content, V)
+  if (P = nil) or
+     (P^ = #0) then
+  begin
+    if (Content <> '') and
+       not (Content[length(Content)] in [#10, #13]) then
+      Append(Content, #10);
+    Append(Content, V);
+  end
   else
   begin
     // insert at end of [Section]
@@ -7377,7 +9001,7 @@ var
   ct: PUtf8Char;
   len: PtrInt;
 begin
-  ct := FindNameValuePointer(Headers, HEADER_CONTENT_TYPE_UPPER, len);
+  ct := FindNameValuePointer(Headers, HEADER_CONTENT_TYPE_NAME_UPPER, len);
   result := (ct <> nil) and
             IsContentTypeCompressible(ct, len, {onlytext=}true);
 end;
@@ -7389,8 +9013,79 @@ const
     nil);
 
 function IsHttpHeadersTextWebSocketUpgrade(headers: PUtf8Char): boolean;
+var
+  p: PUtf8Char;
 begin
-  result := ExistsIniNameValue(pointer(headers), 'CONNECTION: ', @WS_UPGRADE);
+  result := false;
+  p := FindNameValue(headers, 'CONNECTION:');
+  if p = nil then
+    exit;
+  p := GotoNextNotSpaceSameLine(p);
+  result := IdemPPChar(p, @WS_UPGRADE) >= 0;
+  if not result and
+     IdemPChar(p, 'KEEP-ALIVE,') then
+    result := IdemPChar(GotoNextNotSpaceSameLine(p + 11), 'UPGRADE');
+end;
+
+// recognize e.g. [name#0.sub#1] as an item of the sub[] array of [name#0]
+function IsIniSubArray(P, PEnd: PUtf8Char; Item: TRttiCustom): boolean;
+var
+  sub: PRttiCustomProp;
+  len: PtrInt;
+begin
+  result := true;
+  repeat
+    P := PosChar(P, PEnd - P, '.');
+    if P = nil then
+      break;
+    inc(P);
+    len := 0;
+    while tcIdentifier in TEXT_CHARS[P[len]] do
+      inc(len);
+    sub := Item.Props.Find(P, len);
+    if (sub <> nil) and
+       (rcfObjArray in sub^.Value.Flags) then
+      exit;
+  until false;
+  result := false;
+end;
+
+// create the next array item from its [name-xxx] or [name xxx] section
+// - returns nil once P has reached the end of Ini
+function IniToNextItem(const Ini: RawUtf8; var P: PUtf8Char;
+  UpperName: PAnsiChar; Item: TRttiCustom; Options: PDocVariantOptions;
+  Level: integer; Features: TIniFeatures; out Section: RawUtf8): TObject;
+var
+  start, sep, stop: PUtf8Char;
+  len: PtrInt;
+begin
+  len := StrLen(UpperName);
+  while P <> nil do
+  begin
+    start := P + 1;
+    sep := start + len;
+    if (P^ = '[') and
+       IdemPChar2(@NormToUpperAnsi7, start, UpperName) and
+       not (tcIdentifier in TEXT_CHARS[sep^]) then // not azAZ_09
+    begin
+      stop := PosChar(sep, ']');
+      if (stop <> nil) and
+         not IsIniSubArray(sep, stop, Item) then
+      begin
+        FastSetString(Section, start, stop);
+        result := Item.ClassNewInstance;
+        if IniToObject(Ini, result, Section, Options, Level,
+             Features - [ifClassSection] + [ifClassValue]) then
+        begin
+          P := GotoNextLine(P);
+          exit;
+        end;
+        result.Free;
+      end;
+    end;
+    P := GotoNextLine(P);
+  end;
+  result := nil;
 end;
 
 function IniToObject(const Ini: RawUtf8; Instance: TObject;
@@ -7398,7 +9093,7 @@ function IniToObject(const Ini: RawUtf8; Instance: TObject;
   Level: integer; Features: TIniFeatures): boolean;
 var
   r: TRttiCustom;
-  i, uplen: PtrInt;
+  i: PtrInt;
   p: PRttiCustomProp;
   section, sectionend, nested, nestedend: PUtf8Char;
   obj: TObject;
@@ -7415,7 +9110,6 @@ var
       inc(result);
     end;
     result := UpperCopy255(result, p^.Name);
-    uplen := result - PAnsiChar(@up);
     nested := pointer(Ini);
   end;
 
@@ -7427,6 +9121,11 @@ var
   begin
     result := false;
     v := FindIniNameValue(section, @up, #0, sectionend);
+    if (v = #0) and
+       (obj <> Instance) and
+       (ifClassSection in Features) and
+       (r.Props.Find(p^.Name) <> nil) then
+      exit; // [p.Name] sections belong to the property of Instance itself
     if (ifMultiLineSections in Features) and
        (v = #0) and
        (rcfMultiLineStrings in p^.Value.Flags) then // strings or array of RawUtf8
@@ -7472,31 +9171,13 @@ var
     begin
       FillUp(p)^ := #0;
       repeat
-        if nested^ = '[' then
-        begin
-          inc(nested);
-          if IdemPChar2(@NormToUpperAnsi7, nested, @up) and
-             not (tcIdentifier in TEXT_CHARS[nested[uplen]]) then // not azAZ_09
-          begin
-            nestedend := PosChar(nested, ']');
-            if nestedend <> nil then
-            begin
-              FastSetString(n, nested, nestedend);
-              item := p^.Value.ArrayRtti.ClassNewInstance;
-              if item <> nil then
-                if IniToObject(Ini, item, n, DocVariantOptions, Level + 1,
-                     Features - [ifClassSection] + [ifClassValue]) then
-                begin
-                  PtrArrayAdd(PPointer(@PByteArray(obj)[p^.OffsetSet])^, item);
-                  result := true;
-                end
-                else
-                  item.Free;
-            end;
-          end;
-        end;
-        nested := GotoNextLine(nested);
-      until nested = nil;
+        item := IniToNextItem(Ini, nested, @up, p^.Value.ArrayRtti,
+          DocVariantOptions, Level + 1, Features, n);
+        if item = nil then
+          break;
+        PtrArrayAdd(PPointer(@PByteArray(obj)[p^.OffsetSet])^, item);
+        result := true;
+      until false;
     end;
   end;
 
@@ -7600,24 +9281,32 @@ begin
   U := TrimChar(U, [#13]); // normalize #13#10 into #10 as ObjectToIni()
 end;
 
-function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
-  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
+// Loaded is the INI content which filled Instance, or '' if none
+// - MergeSections/DeleteSections are the sections to be updated/removed from it
+function ObjectToIniInternal(const Instance: TObject; const SectionName: RawUtf8;
+  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures;
+  Loaded: RawUtf8; MergeSections, DeleteSections: PRawUtf8DynArray): RawUtf8;
 var
   W: TTextWriter;
   tmp: TTextWriterStackBuffer; // 8KB work buffer on stack
   nested: TRawUtf8DynArray;
   nestedcount, i: integer;
+  merge: boolean;
+  old: PUtf8Char;
+  up: TByteToAnsiChar;
 
   procedure WriteClassInMainSection(obj: TObject; feat: TIniFeatures;
     const prefix: RawUtf8);
   var
-    i, a: PtrInt;
+    i, a, count: PtrInt;
     v64: Int64;
     arr: PPointer;
     o: TObject;
     r: TRttiCustom;
     p: PRttiCustomProp;
     s: RawUtf8;
+    names: TRawUtf8DynArray;
+    namescount: integer;
 
     function FullSectionName: RawUtf8;
     begin
@@ -7650,7 +9339,9 @@ var
                     (prefix = '')) or
                    (ifClassSection in feat) then // priority over ifClassValue
                 begin
-                  s := ObjectToIni(o, FullSectionName, Options, Level + 1, feat);
+                  merge := false; // old inline fields may shadow the nested section
+                  s := ObjectToIniInternal(o, FullSectionName, Options, Level + 1,
+                    feat, Loaded, MergeSections, DeleteSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                 end
@@ -7681,9 +9372,12 @@ var
             begin
               p^.Prop^.GetAsString(obj, s); // strings or array of RawUtf8
               if TrimAndIsMultiLine(s) then
+              begin
+                merge := false; // remove any old inline value
                 // store multi-line text values in their own section
                 AddRawUtf8(nested, nestedcount,
-                  FormatUtf8('[%]'#10'%'#10#10, [FullSectionName, s]))
+                  FormatUtf8('[%]'#10'%'#10#10, [FullSectionName, s]));
+              end
               else
               begin
                 WriteNameEqual;
@@ -7695,20 +9389,41 @@ var
                     (ifArraySection in feat) and
                     (p^.OffsetGet >= 0) then
             begin
+              merge := false; // remove any old inline array value
               arr := PPointer(PAnsiChar(obj) + p^.OffsetGet)^;
+              count := 0;
               if arr <> nil then
-                for a := 0 to PDALen(PAnsiChar(arr) - _DALEN)^ + (_DAOFF - 1) do
-                begin
-                  s := SectionName;  // e.g. [section.propnam#0]
-                  if s <> '' then
-                    Append(s, '.');
-                  s := ObjectToIni(arr^, Make([s, p.Name, '#', a]),
-                    Options - [woHumanReadableEnumSetAsComment],
-                    Level + 1, feat - [ifClassSection] + [ifClassValue]);
-                  if s <> '' then
-                    AddRawUtf8(nested, nestedcount, s);
-                  inc(arr);
-                end;
+                count := PDALen(PAnsiChar(arr) - _DALEN)^ + _DAOFF;
+              // retrieve the sections used by IniToObject() for this array
+              namescount := 0;
+              old := pointer(Loaded);
+              UpperCopy255(@up, FullSectionName)^ := #0;
+              repeat
+                o := IniToNextItem(Loaded, old, @up, p^.Value.ArrayRtti,
+                  nil, Level + 1, feat, s);
+                if o = nil then
+                  break;
+                o.Free;
+                AddRawUtf8(names, namescount, s);
+              until false;
+              if namescount <> count then
+              begin
+                for a := 0 to namescount - 1 do
+                  AddRawUtf8(DeleteSections^, names[a]);
+                SetLength(names, count);
+                for a := 0 to count - 1 do
+                  Make([FullSectionName, '#', a], names[a]); // [propname#0]
+              end;
+              for a := 0 to count - 1 do
+              begin
+                s := ObjectToIniInternal(arr^, names[a],
+                  Options - [woHumanReadableEnumSetAsComment], Level + 1,
+                  feat - [ifClassSection] + [ifClassValue],
+                  Loaded, MergeSections, DeleteSections);
+                if s <> '' then
+                  AddRawUtf8(nested, nestedcount, s);
+                inc(arr);
+              end;
             end
             else
             begin
@@ -7727,13 +9442,26 @@ begin
   FastAssignNew(result);
   if Instance = nil then
     exit;
+  if (Loaded <> '') and
+     (SectionName <> '') then
+  begin
+    old := pointer(Loaded);
+    PWord(UpperCopy255(@up, SectionName))^ := ord(']');
+    if not FindSectionFirstLine(old, @up) then
+      Loaded := ''; // IniToObject() did not read anything from this section
+  end;
   nestedcount := 0;
+  merge := true;
   W := DefaultJsonWriter.CreateOwnedStream(tmp);
   try
     W.CustomOptions := [twoTrimLeftEnumSets];
     if SectionName <> '' then
       W.Add('[%]'#10, [SectionName]);
     WriteClassInMainSection(Instance, Features, '');
+    if merge and
+       (MergeSections <> nil) and
+       (SectionName <> '') then
+      AddRawUtf8(MergeSections^, SectionName);
     W.Add(#10);
     for i := 0 to nestedcount - 1 do
       W.AddString(nested[i]); // eventually write other sections
@@ -7741,6 +9469,13 @@ begin
   finally
     W.Free;
   end;
+end;
+
+function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
+  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
+begin
+  result := ObjectToIniInternal(
+    Instance, SectionName, Options, Level, Features, '', nil, nil);
 end;
 
 
@@ -7768,9 +9503,20 @@ begin
 end;
 
 function TSynJsonFileSettings.LoadFromIniText(const aIni, aSectionName: RawUtf8): boolean;
+var
+  p, pend: PUtf8Char;
+  up: TByteToAnsiChar;
 begin
   fSectionName := aSectionName; // to be used when writing
   result := IniToObject(aIni, self, aSectionName, @JSON_[mFastFloat], 0, fIniOptions);
+  if not result then
+  begin
+    // a void section is also valid, e.g. as saved from arrays with no item
+    p := pointer(aIni);
+    PWord(UpperCopy255(@up, aSectionName))^ := ord(']');
+    result := FindSectionFirstLine(p, @up, @pend) and
+              (p = pend);
+  end;
   if not result then
     exit;
   include(fSettingsOptions, fsoWriteIni); // save back as INI
@@ -7787,6 +9533,16 @@ begin
     exit;
   include(fSettingsOptions, fsoWriteYaml); // save back as YAML
   result := AfterLoad(aYaml);
+end;
+
+function TSynJsonFileSettings.LoadFromTomlText(const aToml: RawUtf8): boolean;
+begin
+  result := JsonSettingsToObject(TomlToJson(aToml), self); // '' on error
+  if not result then
+    exit;
+  fSettingsOptions := fSettingsOptions -
+    [fsoWriteIni, fsoWriteYaml, fsoWriteHjson] + [fsoWriteToml];
+  result := AfterLoad(aToml);
 end;
 
 function TSynJsonFileSettings.LoadFromText(const aContent: RawUtf8;
@@ -7810,29 +9566,98 @@ begin
 end;
 {$endif PUREMORMOT2}
 
+// IniToObject returns false both for a missing section and for a failed load:
+// only allow the former when the file contains recognizable section headers
+function IniMissingSection(const Text, SectionName: RawUtf8): boolean;
+var
+  p: PUtf8Char;
+  up: TByteToAnsiChar;
+  line: RawUtf8;
+begin
+  result := false;
+  if (Text = '') or
+     (SectionName = '') then
+    exit;
+  p := pointer(Text);
+  PWord(UpperCopy255(@up, SectionName))^ := ord(']');
+  if FindSectionFirstLine(p, @up) then
+    exit; // present section, possibly rejected by AfterLoad
+  p := pointer(Text);
+  while p <> nil do
+  begin
+    line := GetNextLine(p, p);
+    if (line = '') or
+       (line[1] <> '[') then
+      continue;
+    if PosExChar(']', line) <= 2 then
+    begin
+      result := false;
+      exit; // malformed section header
+    end;
+    result := true;
+  end;
+end;
+
 function TSynJsonFileSettings.LoadFromFile(const aFileName: TFileName;
   const aSectionName: RawUtf8): boolean;
 var
   text: RawUtf8;
+  ext: integer;
 begin
-  fCurrentContent := ''; // ignore file neither valid JSON nor INI/YAML
+  fCurrentContent := '';
   fCurrentHash := 0;
   fFileName := aFileName;
+  fFileLoadFailed := true; // also protect against read/parser/AfterLoad exceptions
+  ext := SameExt(aFileName,
+    ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson', 'toml'], true);
+  if ext = 2 then
+  begin
+    fSectionName := aSectionName;
+    include(fSettingsOptions, fsoWriteIni);
+  end
+  else if ext = 7 then
+    fSettingsOptions := fSettingsOptions -
+      [fsoWriteIni, fsoWriteYaml, fsoWriteHjson] + [fsoWriteToml];
   text := RawUtf8FromFile(aFileName); // may detect BOM
   if text = '' then
-    result := false
-  else
-    case SameExt(aFileName,
-        ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson'], true) of
-      0, 1:
-        result := LoadFromYamlText(text);
-      2:
-        result := LoadFromIniText(text, aSectionName);
-      3 .. 6:
-        result := LoadFromJsonText(text); // JsonSettingsToObject supports those
-    else
-      result := LoadFromText(text, aSectionName); // detect JSON or INI
+  begin
+    result := false;
+    // the native reader returns '' on both empty input and read failure
+    if FileSize(aFileName) > 0 then
+      exit; // do not overwrite non-empty unreadable/BOM-only content
+    if not FileExists(aFileName) then
+    begin
+      fFileLoadFailed := false; // allow creating a missing file
+      exit;
     end;
+    if not FileIsReadable(aFileName) then
+      exit;
+    if ext <> 7 then
+    begin
+      fFileLoadFailed := false; // keep the existing empty-file behavior
+      exit;
+    end;
+    // a readable zero-byte TOML file is a valid object: parse and validate it
+  end;
+  case ext of
+    0, 1:
+      result := LoadFromYamlText(text);
+    2:
+      result := LoadFromIniText(text, aSectionName);
+    3 .. 6:
+      result := LoadFromJsonText(text); // JsonSettingsToObject supports those
+    7:
+      result := LoadFromTomlText(text);
+  else
+    result := LoadFromText(text, aSectionName); // detect JSON or INI
+  end;
+  fFileLoadFailed := not result;
+  if fFileLoadFailed and
+     ((ext = 2) or
+      ((ext < 0) and
+       (fsoReadIni in fSettingsOptions))) then
+    if IniMissingSection(text, aSectionName) then
+      fFileLoadFailed := false; // SaveIfNeeded merges the missing INI section
 end;
 
 function TSynJsonFileSettings.FolderName: TFileName;
@@ -7843,35 +9668,108 @@ begin
     result := ExtractFilePath(fFileName);
 end;
 
+// Values is a section body generated by ObjectToIni(), without its [header]
+procedure MergeIniEntries(var Content: RawUtf8; const Section, Values: RawUtf8);
+var
+  p: PUtf8Char;
+  line: RawUtf8;
+  i: PtrInt;
+begin
+  p := pointer(Values);
+  while p <> nil do
+  begin // slow naive code, but updating INI settings is not performance sensitive
+    line := GetNextLine(p, p);
+    i := PosExChar('=', line);
+    if i > 1 then
+      UpdateIniEntry(Content, Section, copy(line, 1, i - 1),
+        copy(line, i + 1, MaxInt));
+  end;
+end;
+
 function TSynJsonFileSettings.SaveIfNeeded: boolean;
 var
-  saved: RawUtf8;
+  saved, current, merged, line, section, values, own: RawUtf8;
+  mergeSections, deleteSections: TRawUtf8DynArray;
+  i: PtrInt;
+  p: PUtf8Char;
+  up: TByteToAnsiChar;
   opt: TTextWriterWriteObjectOptions;
 begin
   result := false;
   if (self = nil) or
      (fFileName = '') or
+     fFileLoadFailed or
      (fsoDisableSaveIfNeeded in fSettingsOptions) then
     exit;
   opt := SETTINGS_WRITEOPTIONS;
-  if fSettingsOptions * [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni] <> [] then
+  if fSettingsOptions *
+       [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni, fsoWriteToml] <> [] then
     exclude(opt, woHumanReadableEnumSetAsComment);
   if fsoWriteIni in fSettingsOptions then
-    saved := ObjectToIni(self, fSectionName, opt, 0, fIniOptions)
+    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions,
+      fCurrentContent, @mergeSections, @deleteSections)
   else
   begin
     saved := ObjectToJson(self, opt);
     if fsoWriteYaml in fSettingsOptions then
       saved := JsonToYaml(saved)
+    else if fsoWriteToml in fSettingsOptions then
+      saved := JsonToToml(saved)
     else if fsoWriteHjson in fSettingsOptions then
       saved := JsonReformat(saved, jsonH); // very human friendly
   end;
-  if saved = fCurrentContent then
+  own := saved; // without the other INI sections of the file
+  if (fsoWriteIni in fSettingsOptions) and
+     (fSectionName <> '') then
+  begin
+    current := RawUtf8FromFile(fFileName);
+    if current <> '' then
+    begin
+      merged := current;
+      for i := 0 to high(deleteSections) do
+      begin
+        DeleteSection(merged, deleteSections[i]);
+        PWord(UpperCopy255(@up, deleteSections[i]))^ := ord('.');
+        repeat // delete also [name.sub] and [name.sub#0]
+          p := pointer(merged);
+        until not FindSectionFirstLine(p, @up) or
+              not DeleteSection(p, merged);
+      end;
+      p := pointer(saved);
+      while p <> nil do
+      begin
+        line := GetNextLine(p, p);
+        if (length(line) > 2) and
+           (line[1] = '[') and
+           (line[length(line)] = ']') then
+        begin
+          section := copy(line, 2, length(line) - 2);
+          values := GetSectionContent(saved, section);
+          if (FindRawUtf8(mergeSections, section, {CaseSensitive=}false) >= 0) and
+             (GetSectionContent(merged, section) <> '') then
+            MergeIniEntries(merged, section, values)
+          else
+          begin
+            if (merged <> '') and
+               not (merged[length(merged)] in [#10, #13]) then
+              Append(merged, #10);
+            ReplaceSection(merged, section, values);
+          end;
+        end;
+      end;
+      saved := merged;
+    end
+    else if FileSize(fFileName) > 0 then
+      exit; // do not overwrite a non-empty file on read error
+    if saved = current then
+      exit;
+  end
+  else if saved = fCurrentContent then
     exit; // don't rewrite the same content on disk
   result := FileFromString(saved, fFileName);
   if not result then
     exit;
-  fCurrentContent := saved;
+  fCurrentContent := own;
   fCurrentHash := DefaultHashTrim(saved);
 end;
 
@@ -7909,6 +9807,7 @@ type
     procedure IncludeError(const FileName: TFileName; const Reason: ShortString);
     procedure DoSkip(var P: PUtf8Char);
     function DoFind(Key: pointer; KeyLen: PtrInt; var ValueLen: PtrInt): pointer;
+    procedure MissingVariable(P: PUtf8Char); virtual;
     function DoIf(P: PUtf8Char): PUtf8Char;
     procedure DoEndif(var P: PUtf8Char);
       {$ifdef HASINLINE} inline; {$endif}
@@ -7925,7 +9824,7 @@ type
     function WasIf(var P: PUtf8Char): boolean; override;
     /// called with P^=$ to recognize $(ident) into Value/Len
     function Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-      KeepMarker: boolean): PUtf8Char; override;
+      KeepMarker: boolean; Required: boolean = true): PUtf8Char; override;
     /// called with P^=$ to recognize $(ident) and append as plain unescaped text
     function ExpandTo(P: PUtf8Char; W: TTextWriter): PUtf8Char; override;
   end;
@@ -8021,8 +9920,33 @@ begin
     result := GlobalInfoFind(Key, KeyLen, ValueLen); // global macros
 end;
 
-function TPreproc.Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-  KeepMarker: boolean): PUtf8Char;
+procedure TPreproc.MissingVariable(P: PUtf8Char);
+var
+  key: PUtf8Char;
+  ending: AnsiChar;
+  name: RawUtf8;
+begin
+  // only called on a strict lookup failure, never on the expansion hot path
+  inc(P); // skip '$'
+  ending := '$';
+  if P^ in ['(', '{'] then
+  begin
+    if P^ = '(' then
+      ending := ')'
+    else
+      ending := '}';
+    inc(P);
+  end;
+  key := P;
+  while (P^ <> ending) and
+        not (P^ in [#0 .. ' ', '|']) do
+    inc(P);
+  FastSetString(name, key, P - key);
+  EPreprocException.RaiseUtf8('Missing variable %', [name]);
+end;
+
+function TPreproc.Expand(P: PUtf8Char; var Value: PUtf8Char;
+  var Len: PtrInt; KeepMarker, Required: boolean): PUtf8Char;
 var
   key: PUtf8Char;
   keylen: PtrInt;
@@ -8054,7 +9978,8 @@ begin
     inc(result);
     if result^ = '$' then // $ident|$default$$ or $(ident|$(def1)|$(def2))}
     begin
-      result := Expand(result, key, keylen, {KeepMarker=}true); // cascaded defaults
+      // use cascaded defaults
+      result := Expand(result, key, keylen, {KeepMarker=}true, {Required=}false);
       if Value = nil then // fallback to the nested $default$
       begin
         Value := key;
@@ -8081,8 +10006,15 @@ begin
   end;
   inc(result); // skip trailing $ } )
 trimmarker:
-  if (Value = nil) or
-     KeepMarker or
+  if Value = nil then
+  begin
+    if Required and
+       (jppStrictVariables in Options) and
+       not (IfLevel in IfSkip) then
+      MissingVariable(P);
+    exit;
+  end;
+  if KeepMarker or
      (TPreprocMarker(Value^) > high(TPreprocMarker)) then
     exit;
   inc(Value); // trim marker
@@ -8320,6 +10252,16 @@ begin
   end;
 end;
 
+function IsTemplateLineComment(P: PUtf8Char): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := ((P^ = '#') or
+             ((P^ = '/') and
+              (P[1] = '/'))) and
+            ((P[-1] <= ' ') or
+             (P[-1] in ['{', '[', ',']));
+end;
+
 function GotoTemplateEnding(P: PUtf8Char): PUtf8Char;
 var
   level: integer;
@@ -8343,6 +10285,13 @@ begin
         result := GotoEndOfJsonString(result);
       '''':
         result := GotoEndOfQuotedString(result);
+      '#',
+      '/':
+        if IsTemplateLineComment(result) then
+        begin
+          result := GotoNextLineSmall(result);
+          continue;
+        end;
     end;
     if result^ = #0 then
       exit; // unterminated quoted string
@@ -8354,85 +10303,115 @@ procedure TPreproc.DoRegister(m: TPreprocMarker; k, v, ve: PUtf8Char; kl: PtrInt
 var
   beg, val: PUtf8Char;
   vm: TPreprocMarker;
+  quote: AnsiChar;   // within a "string" or 'string' of a template
   l, vallen: PtrInt; // @vallen = PPtrInt
   comment: PShortString;
   tmp: TSynTempAdder;
 begin
   tmp.Init;
-  tmp.AddDirect(AnsiChar(m)); // type: #0=template #1="string" #2=const/num
-  repeat
-    beg := v;
-    while (v < ve) and (v^ <> '$') do
-      if (m = pmTemplate) and
-         ((v^ = '#') or
-          (cardinal(PWord(v)^) = SLASH_16)) and
-         (v[-1] <= ' ') then
-        break
-      else
-        inc(v);
-    tmp.Add(beg, v - beg);
-    if v >= ve then
-      break;
-    if v^ = '$' then
-      if (m = pmTemplate) and
-         WasIf(v) then // $if$ $endif$
-        continue
-      else
+  try
+    tmp.AddDirect(AnsiChar(m)); // type: #0=template #1="string" #2=const/num
+    quote := #0;
+    repeat
+      beg := v;
+      while (v < ve) and
+            (v^ <> '$') do
       begin
-        // $ident$ ${ident} $env:NAME$ ${env:NAME} ExpandTo() into tmp
-        v := Expand(v, val, vallen, {KeepMarker=}true);
-        if val <> nil then
-        begin
-          vm := TPreprocMarker(val^);
-          if (vallen > 0) and
-             (byte(vm) <= byte(high(vm))) then
+        if m = pmTemplate then
+          if quote <> #0 then
           begin
-            inc(val);
-            dec(vallen);
+            if v^ = quote then
+              quote := #0
+            else if (v^ = '\') and
+                    (quote = '"') and
+                    (v + 1 < ve) then
+              inc(v); // ignore \" within "string" (not within 'string')
           end
-          else
-            vm := pmPlainString;
-          if (m = pmEscapedString) and
-             (vm = pmPlainString) then
-            AdderJsonEscape(tmp, val, val + vallen)
-          else
-            tmp.Add(val, vallen);
-        end;
-      end
-    else
-    begin
-      // # comment or // comment
-      l := v - beg;
-      while (l <> 0) and
-            (beg[l - 1] = ' ') do
-        dec(l); // trim right
-      if l > 0 then
-      begin
-        dec(tmp.Store.added, v - beg - l);
-        tmp.AddDirect(#10);
+          else if v^ in ['"', ''''] then
+            quote := v^
+          else if IsTemplateLineComment(v) then
+            break; // # comment or // comment
+        inc(v);
       end;
-      v := GotoNextLineSmall(v);
-    end;
-  until v >= ve;
-  Vars.Update(k, tmp.Buffer, kl, tmp.Size);
-  if (jppDebugComment in Options) and
-     Assigned(OnAddDebugComment) then
-  begin
-    comment := tmp.Buffer;
-    if tmp.Size > 100 then
+      tmp.Add(beg, v - beg);
+      if v >= ve then
+        break;
+      if v^ = '$' then
+        if (m = pmTemplate) and
+           WasIf(v) then // $if$ $endif$
+          continue
+        else if (m = pmTemplate) and
+                (quote = #0) and
+                (v[1] = '"') then
+          inc(v) // $".." is an ordinary ".." string within a template
+        else
+        begin
+          // $ident$ ${ident} $env:NAME$ ${env:NAME} ExpandTo() into tmp
+          v := Expand(v, val, vallen, {KeepMarker=}true);
+          if val <> nil then
+          begin
+            vm := TPreprocMarker(val^);
+            if (vallen > 0) and
+               (byte(vm) <= byte(high(vm))) then
+            begin
+              inc(val);
+              dec(vallen);
+            end
+            else
+              vm := pmPlainString;
+            if (vm = pmTemplate) and
+               ((m = pmEscapedString) or
+                (quote <> #0)) then
+              continue; // same as ExpandTo(): no template inside a string
+            if quote = '''' then
+              for l := 0 to vallen - 1 do
+                if (val[l] = '''') or
+                   (val[l] < ' ') then
+                begin
+                  EPreprocException.RaiseU(
+                    'Use double quotes for this template string expansion');
+                end;
+            if ((m = pmEscapedString) or
+                (quote = '"')) and
+               (vm = pmPlainString) then
+              AdderJsonEscape(tmp, val, val + vallen)
+            else
+              tmp.Add(val, vallen);
+          end;
+        end
+      else
+      begin
+        // # comment or // comment
+        l := v - beg;
+        while (l <> 0) and
+              (beg[l - 1] = ' ') do
+          dec(l); // trim right
+        dec(tmp.Store.added, v - beg - l);
+        tmp.AddDirect(#10); // preserve separator even just after a substitution
+        v := GotoNextLineSmall(v);
+      end;
+    until v >= ve;
+    Vars.Update(k, tmp.Buffer, kl, tmp.Size);
+    if (jppDebugComment in Options) and
+       Assigned(OnAddDebugComment) then
     begin
-      comment^[0] := #100; // truncate to 100 chars seems enough for a comment
-      AppendShort('... size=', comment^);
-      AppendShortCardinal(tmp.Size, comment^);
-    end
-    else
-      comment^[0] := AnsiChar(tmp.Size - 1); // we can append a small value
-    AppendShort(' as $(', comment^);
-    AppendShortBuffer(pointer(k), kl, high(comment^), pointer(comment));
-    AppendShortCharSafe(')', comment^);
-    OnAddDebugComment(comment^);
+      comment := tmp.Buffer;
+      if tmp.Size > 100 then
+      begin
+        comment^[0] := #100; // truncate to 100 chars seems enough for a comment
+        AppendShort('... size=', comment^);
+        AppendShortCardinal(tmp.Size, comment^);
+      end
+      else
+        comment^[0] := AnsiChar(tmp.Size - 1); // we can append a small value
+      AppendShort(' as $(', comment^);
+      AppendShortBuffer(pointer(k), kl, high(comment^), pointer(comment));
+      AppendShortCharSafe(')', comment^);
+      OnAddDebugComment(comment^);
+    end;
+  finally
+    tmp.Store.Done; // free memory - unlikely from heap
   end;
-  tmp.Store.Done; // free memory - unlikely from heap
 end;
 
 function TPreproc.ParseSection(P: PUtf8Char): PUtf8Char;
@@ -8530,8 +10509,10 @@ ok: result := GotoNextNotSpace(result);
         begin
           // detect real // comments but keep valid http://... content
           if ((result^ = '#') or
-              ((result^ = '/') and (result[1] = '/'))) and
-             ((result = value) or (result[-1] <= ' ')) then
+              ((result^ = '/') and
+               (result[1] = '/'))) and
+             ((result = value) or
+              (result[-1] <= ' ')) then
             break;
           // unquoted value in $$ DSL section = till end of line or comment
           if result^ in ['\', '"'] then
@@ -8693,7 +10674,7 @@ end;
 
 function PreprocJsonStart(P: PUtf8Char): PUtf8Char;
 begin
-  // Same look-ahead as AddJsonReformat(), before enclosing an implicit object.
+  // same look-ahead as AddJsonReformat(), before enclosing an implicit object
   result := P;
   repeat
     result := GotoNextNotSpace(result);
@@ -8800,6 +10781,41 @@ begin
     W.HumanReadableLevel := level;
     W.CustomOptions := opt;
     preproc.Free;
+  end;
+end;
+
+function JsonPreprocessFromFile(const FileName: TFileName;
+  const Settings: TPreprocSettings): RawUtf8;
+var
+  source: RawUtf8;
+  config: TPreprocSettings;
+  fn: TFileName;
+  temp: TTextWriterStackBuffer;
+  w: TJsonWriter;
+begin
+  fn := ExpandFileName(FileName);
+  config := Settings;
+  if config.IncludeRoot = '' then
+    config.IncludeRoot := ExtractFilePath(fn);
+  try
+    source := RawUtf8FromFile(fn);
+    if source = '' then
+      EPreprocException.RaiseU('Empty or unreadable configuration');
+    if PosChar(pointer(source), length(source), #0) <> nil then
+      EPreprocException.RaiseU('Input contains a zero byte');
+    w := TJsonWriter.CreateOwnedStream(temp);
+    try
+      if not JsonPreprocessToWriter(pointer(source), w, jsonCompact, config) then
+        EPreprocException.RaiseU('Invalid preprocessed JSON');
+      w.SetText(result);
+    finally
+      w.Free;
+    end;
+    if not IsValidJson(result, {strict=}true) then
+      EPreprocException.RaiseU('Invalid preprocessed JSON');
+  except
+    on E: EPreprocException do
+      EPreprocException.RaiseUtf8('%: %', [fn, E.Message]);
   end;
 end;
 
@@ -9212,6 +11228,7 @@ end;
 procedure InitializeUnit;
 var
   esc: PAnsiCharToByte;
+  c: AnsiChar;
 begin
   // HTML Efficient Parsing
   esc := @HTML_ESC[hfAnyWhere]; // HTML_ESCAPED[1..4] = &lt; &gt; &amp; &quot;
@@ -9251,6 +11268,17 @@ begin
   esc['>']  := 1;
   esc['=']  := 1;
   esc['?']  := 1;
+  // TOML Efficient Parsing
+  for c := #0 to #31 do // control chars are refused but in """ or '''
+    TOML_CHARS[c] := [tcBasicEnd, tcLiteralEnd, tcCommentEnd];
+  TOML_CHARS[#9] := [];
+  TOML_CHARS[#127] := TOML_CHARS[#0];
+  include(TOML_CHARS['"'], tcBasicEnd);
+  include(TOML_CHARS['\'], tcBasicEnd);
+  include(TOML_CHARS[''''], tcLiteralEnd);
+  for c := #0 to #127 do
+    if c in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_'] then
+      include(TOML_CHARS[c], tcBare);
 end; // EMOJI_*[] constants are delayed via explicit EmojiInit
 
 initialization

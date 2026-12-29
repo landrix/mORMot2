@@ -491,6 +491,7 @@ procedure TTestMultiThreadProcess.CreateThreadPool;
 var
   i: integer;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TOrmModel.Create([TOrmPeople]);
   fThreads := TSynObjectList.Create;
   for i := 1 to fMaxThreads do
@@ -517,6 +518,7 @@ procedure TTestMultiThreadProcess.Test(aClass: TRestClass;
 var
   n, i, j, id, several: integer;
   allFinished: boolean;
+  bak: boolean;
   th1, th2: TTestMultiThreadProcessThread;
   longstandingclient: TRest;
   msg: RawUtf8;
@@ -562,8 +564,14 @@ begin
     begin
       log.Log(sllTrace, 'Test: start TRestHttpServer', self);
       WebSocketLog := TSynLog;
-      fHttpServer := TRestHttpServer.Create(aPort, [fDataBase], '+', aHttp,
-        {threads=}8, secNone, '', '', HTTPSERVER_DEFAULT_OPTIONS + [rsoLogVerbose] );
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        fHttpServer := TRestHttpServer.Create(aPort, [fDataBase], '+', aHttp,
+          {threads=}8, secNone, '', '', HTTPSERVER_DEFAULT_OPTIONS + [rsoLogVerbose] );
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
       if aHttp in HTTP_BIDIR then
         fHttpServer.WebSocketsEnable(fDatabase, WS_KEY, WS_JSON, WS_BIN)^.SetFullLog;
       if aHttp in HTTP_SOCKET_MODES then // http.sys may have not /* registered
@@ -701,8 +709,34 @@ begin
 end;
 
 procedure TTestMultiThreadProcess.Locked;
+
+  procedure TransactionTimeOut;
+  var
+    server: TRestServerDB;
+    client: TRestClientDB;
+    people: TOrmPeople;
+  begin
+    server := TRestServerDB.Create(fModel, SQLITE_MEMORY_DATABASE_NAME);
+    client := TRestClientDB.Create(server);
+    people := TOrmPeople.Create;
+    try
+      server.Server.CreateMissingTables;
+      server.AcquireWriteTimeOut := 10;
+      Check(server.Orm.TransactionBegin(TOrmPeople, {session=}10));
+      CheckEqual(client.Orm.Add(people, true), 0, 'other session');
+      CheckEqual(client.LastErrorCode, HTTP_TIMEOUT);
+      server.Orm.Commit(10);
+      Check(client.Orm.Add(people, true) <> 0, 'after commit');
+    finally
+      people.Free;
+      client.Free;
+      server.Free;
+    end;
+  end;
+
 begin
   Test(TRestClientDB, HTTP_DEFAULT_MODE, amLocked);
+  TransactionTimeOut;
 end;
 
 procedure TTestMultiThreadProcess.Unlocked;
@@ -717,7 +751,17 @@ end;
 
 procedure TTestMultiThreadProcess.MainThread;
 begin
+  {$ifdef OSANDROID}
+  // The Android test runner executes tests on a worker thread.  The
+  // amMainThread mode requires the FMX UI thread for CheckSynchronize and
+  // would otherwise either fail or block the Android UI long enough for ANR.
+  // BackgroundThread exercises the same concurrent client path without
+  // requiring UI-thread synchronization. This does not verify amMainThread
+  // dispatch on Android; the FMX runner checks Synchronize separately.
+  Test(TRestClientDB, HTTP_DEFAULT_MODE, amBackgroundThread);
+  {$else}
   Test(TRestClientDB, HTTP_DEFAULT_MODE, amMainThread);
+  {$endif OSANDROID}
 end;
 
 {$ifdef USEWININET}
@@ -740,9 +784,24 @@ end;
 
 {$ifdef OSPOSIX}
 procedure TTestMultiThreadProcess.UnixDomainSockets;
+var
+  SocketFileName: TFileName;
 begin
-  Test(TRestHttpClientSocket, useHttp, amLocked,
-    'unix:' + RawUtf8(ChangeFileExt(Executable.ProgramFileName, '.sock')));
+  {$ifdef OSANDROID}
+  // The native library path inside an Android APK is read-only.  WorkDir is
+  // the writable test directory selected by the Android runner.
+  SocketFileName := WorkDir + 'mormot2tests.sock';
+  {$else}
+  SocketFileName := ChangeFileExt(Executable.ProgramFileName, '.sock');
+  {$endif OSANDROID}
+  DeleteFile(SocketFileName);
+  try
+    Test(TRestHttpClientSocket, useHttp, amLocked,
+      'unix:' + RawUtf8(SocketFileName));
+  finally
+    // Do not leave a stale AF_UNIX endpoint for the next suite run.
+    DeleteFile(SocketFileName);
+  end;
 end;
 {$endif OSPOSIX}
 
@@ -760,8 +819,31 @@ end;
 {$endif USELIBCURL}
 
 procedure TTestMultiThreadProcess._TRestClientDB;
+
+  procedure TwoTransactions;
+  var
+    server: TRestServerDB;
+    a, b: TRestClientDB;
+  begin
+    server := TRestServerDB.Create(fModel, SQLITE_MEMORY_DATABASE_NAME);
+    a := TRestClientDB.Create(server);
+    b := TRestClientDB.Create(server);
+    try
+      Check(a.Orm.TransactionBegin(TOrmPeople), 'a');
+      Check(not b.Orm.TransactionBegin(TOrmPeople), 'server is busy');
+      a.Orm.Commit;
+      Check(b.Orm.TransactionBegin(TOrmPeople), 'b');
+      b.Orm.Commit;
+    finally
+      b.Free;
+      a.Free;
+      server.Free;
+    end;
+  end;
+
 begin
   Test(TRestClientDB);
+  TwoTransactions;
 end;
 
 {$ifdef HAS_MESSAGES}

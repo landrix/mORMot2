@@ -674,14 +674,15 @@ type
     // !begin
     // !  TDocVariant.NewFast(v);
     // !  ...
-    class procedure NewFast(out aValue: variant;
+    class procedure NewFast(var aValue: variant;
       aKind: TDocVariantKind = dvUndefined); overload;
-      {$ifndef VER370inlinebug}{$ifdef HASINLINE}inline;{$endif}{$endif} // Delphi 13 bug
     /// ensure a variant is a TDocVariant instance
     // - if aValue is not a TDocVariant, will create a new JSON_FAST
     class procedure IsOfTypeOrNewFast(var aValue: variant);
     /// initialize several variant instances to store document-based content
     // - replace several calls to TDocVariantData.InitFast
+    // - all supplied pointers must reference true blank TDocVariantData records,
+    // not arbitrary TVarData/variant instances
     // - to be used e.g. as
     // !var
     // !  v1, v2, v3: TDocVariantData;
@@ -1086,12 +1087,14 @@ type
     function InternalAddValuePrepare(const aName: RawUtf8; DoUpdate: boolean;
       out v: PVariant; const Ctxt: ShortString; aIndex: integer = -1): integer;
     procedure InternalUniqueValueAt(aIndex: PtrInt);
+    procedure InternalUniqueNames;
     function InternalNextPath(aCsv: PUtf8Char; aPathDelim: AnsiChar;
       out aLen: PtrInt): PtrInt; {$ifdef FPC} inline; {$endif}
     procedure InternalNotFound(var Dest: variant; aName: PUtf8Char); overload;
     procedure InternalNotFound(var Dest: variant; aIndex: integer); overload;
     function InternalNotFound(aName: PUtf8Char): PVariant; overload;
     function InternalNotFound(aIndex: integer): PDocVariantData; overload;
+    procedure InternalDelete(Indexes: PIntegerArray; Index, DeleteCount: PtrInt);
     function RangeVoid(var Offset, Limit: integer): boolean;
     procedure ClearFast;
       {$ifdef HASINLINE}inline;{$endif}
@@ -1790,6 +1793,15 @@ type
     // - will call Delete() on the found entry, if aDeleteFoundEntry is true
     function GetValueEnumerate(const aName: RawUtf8; aTypeInfo: PRttiInfo;
       out aValue; aDeleteFoundEntry: boolean = false): boolean;
+    /// retrieve boolean properties matching the items of an RTTI set
+    // - aEnabled/aDisabled receive the matching true/false items (or empty sets)
+    // using the current RTTI enumeration names
+    // - aTypeInfo should be the set type (up to ENUM_MAX bits)
+    // - returns the number of matching properties, ignoring unrelated names
+    // - raises EDocVariant for invalid types, non-boolean or duplicate aliases
+    // - optionally deletes all matching properties, only after validation
+    function GetSetFromBooleans(aTypeInfo: PRttiInfo;
+      out aEnabled; out aDisabled; aDeleteFoundEntries: boolean = false): integer;
     /// returns a JSON object containing all properties matching the
     // first characters of the supplied property name
     // - returns null if the document is not a dvObject
@@ -1904,7 +1916,7 @@ type
     // - returns TRUE and set the found value in aValue
     // - you can set e.g. aPathDelim = '/' to search e.g. for 'parent/child'
     // - see also the P[] property if the default aPathDelim = '.' is enough
-    function GetValueByPath(const aPath: RawUtf8; out aValue: variant;
+    function GetValueByPath(const aPath: RawUtf8; var aValue: variant;
       aPathDelim: AnsiChar = '.'): boolean; overload;
     /// retrieve a value, given its path
     // - path is defined as a list of names, e.g. ['doc','glossary','title']
@@ -2144,19 +2156,23 @@ type
     // otherwise nothing is added
     // - for an object, dvoCheckForDuplicatedNames flag is used: use
     // AddOrUpdateFrom() to force objects merging
+    // - if this document is void, the values will be assigned by reference
     procedure AddFrom(const aDocVariant: Variant); overload;
     /// add one or several values from another document
     // - supplied document should be of the same kind than the current one,
     // otherwise nothing is added
     // - for an object, dvoCheckForDuplicatedNames flag is used: use
     // AddOrUpdateFrom() to force objects merging
+    // - if this document is void, the values will be assigned by reference
     procedure AddFrom(const Another: TDocVariantData); overload;
     /// merge (i.e. add or update) several values from another object
     // - current document should be an object
+    // - if this document is void, the values will be assigned by reference
     procedure AddOrUpdateFrom(const aDocVariant: Variant;
       aOnlyAddMissing: boolean = false); overload;
     /// merge (i.e. add or update) several values from another object
     // - current document should be an object
+    // - if this document is void, the values will be assigned by reference
     procedure AddOrUpdateFrom(const Another: TDocVariantData;
       aOnlyAddMissing: boolean = false); overload;
     /// add one or several properties, specified by path, from another object
@@ -2170,6 +2186,12 @@ type
     /// delete a value/item in this document, from its index
     // - return TRUE on success, FALSE if the supplied index is not correct
     function Delete(Index: PtrInt): boolean; overload;
+    /// stable deletion of a contiguous range of items
+    // - returns the number deleted, or 0 if the range is invalid
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - returns 0 for invalid or duplicate indexes, without changing the document
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt;
     /// delete a value/item in this document, from its name
     // - return TRUE on success, FALSE if the supplied name does not exist
     function Delete(const aName: RawUtf8; aValue: PVariant = nil): boolean; overload;
@@ -2357,7 +2379,8 @@ type
     // - consider using FieldNames iterator or Names[0..Count-1] if you need
     // to iterate on the key names
     // - will internally force length(Names)=length(Values)=Capacity=Count and
-    // return the Names[] instance with no memory (re)allocation
+    // return the Names[] instance with no memory (re)allocation, unless it was
+    // shared with another document
     // - if the document is not a dvObject, will return nil
     function GetNames: TRawUtf8DynArray;
     /// map in-place {"obj.prop1"..,"obj.prop2":..} into {"obj":{"prop1":..,"prop2":...}}
@@ -2835,7 +2858,7 @@ function _JsonFmt(const Format: RawUtf8; const Args, Params: array of const;
 // - this overload function will set directly a local variant variable,
 // and would be used by inlined _JsonFmt/_JsonFastFmt functions
 procedure _JsonFmt(const Format: RawUtf8; const Args, Params: array of const;
-  Options: TDocVariantOptions; out Result: variant); overload;
+  Options: TDocVariantOptions; var Result: variant); overload;
 
 /// initialize a variant instance to store some document-based content
 // from a supplied (extended) JSON content
@@ -2974,7 +2997,7 @@ function _ByRef(const DocVariant: variant;
 // - note that the content (items or properties) is copied by reference,
 // so consider using _Copy() instead if you expect to safely modify its content
 // - will return null if the supplied variant is not a TDocVariant
-procedure _ByRef(const DocVariant: variant; out Dest: variant;
+procedure _ByRef(const DocVariant: variant; var Dest: variant;
   Options: TDocVariantOptions); overload;
 
 /// convert a TDocVariantData array or a string value into a CSV
@@ -3130,12 +3153,12 @@ function GetNumericVariantFromJson(Json: PUtf8Char;
 /// convert some UTF-8 into a variant, detecting JSON numbers or constants
 // - first try GetVariantFromNotStringJson() then fallback to RawUtf8ToVariant()
 procedure TextToVariant(const aValue: RawUtf8; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 
 /// convert some UTF-8 buffer into a variant, detecting JSON numbers or constants
 // - first try GetVariantFromNotStringJson() then fallback to RawUtf8ToVariant()
 procedure TextBufferToVariant(aValue: PUtf8Char; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 
 /// convert some UTF-8 text buffer into a variant, with string interning
 // - similar to TextToVariant(), but with string interning (if Interning<>nil)
@@ -3147,7 +3170,7 @@ procedure UniqueVariant(Interning: TRawUtf8Interning;
 /// convert the next CSV item into a variant number or RawUtf8 varString
 // - just a wrapper around GetNextItem() + TextToVariant()
 function GetNextItemToVariant(var P: PUtf8Char;
-  out Value: Variant; Sep: AnsiChar = ','; AllowDouble: boolean = true): boolean;
+  var Value: Variant; Sep: AnsiChar = ','; AllowDouble: boolean = true): boolean;
 
 /// retrieve a variant value from a JSON number or string
 // - follows TJsonWriter.AddVariant() format (calls JsonToAnyVariant)
@@ -3401,6 +3424,8 @@ type
     function Model: TDocVariantModel;
     /// how many items or name/value pairs are stored in this instance
     function Len: integer;
+    /// current allocated storage capacity
+    function Capacity: integer;
     /// returns itself as a IDocList, or nil if is a IDocDict
     function AsList: IDocList;
     /// returns itself as a IDocDic, or nil if is a IDocList
@@ -3484,6 +3509,11 @@ type
     function Count(const value: RawUtf8): integer; overload;
     /// removes the element at the specified position, not returning it
     function Del(position: integer): boolean;
+    /// removes a contiguous zero-based range of elements
+    function DeleteRange(position, count: PtrInt): PtrInt;
+    /// removes elements at several original zero-based positions
+    // - positions should be strictly increasing and without duplicates
+    function DeleteSeveral(const positions: array of integer): PtrInt;
     /// check if a specified value is present in the list
     function Exists(const value: variant;
       caseinsensitive: boolean = false): boolean; overload;
@@ -3533,7 +3563,7 @@ type
     /// removes the last inserted element into a value-owned IDocDict
     // - returns false if there is no value at this position (raise no EDocList)
     // - you may change the extraction position (negatives from Len)
-    function PopItem(out value: variant; position: integer = -1): boolean; overload;
+    function PopItem(var value: variant; position: integer = -1): boolean; overload;
     /// removes the last inserted IDocDict, with no out-of-range error raised
     // - you may change the extraction position (negatives from Len)
     // - returns false if there is no value at this position, or it is no IDocDict
@@ -3546,6 +3576,9 @@ type
     /// removes the first occurrence of the element with the specified value
     function Remove(const value: RawUtf8;
       caseinsensitive: boolean = false): integer; overload;
+    /// removes all occurrences of the element with the specified value
+    function RemoveAll(const value: variant;
+      caseinsensitive: boolean = false): integer;
     /// reverses the sorting order of the elements
     procedure Reverse;
     /// sorts the list ascending by default
@@ -3741,7 +3774,7 @@ type
     /// removes the last inserted key-value pair into the dictionary
     // - returns false if the dictionary is empty
     // - you may change the extraction position (negatives from Len)
-    function PopItem(out key: RawUtf8; out value: variant;
+    function PopItem(var key: RawUtf8; var value: variant;
       position: integer = -1): boolean;
     /// extract into a new IDocDict which contains only specified keys
     // - could be used to filter unneeded fields in an object
@@ -3774,6 +3807,8 @@ type
     {$ifdef HASIMPLICITOPERATOR}
     /// default iterator over all key/value pairs of this IDocDict
     function GetEnumerator: TDocDictEnumerator;
+    /// allow to iterate over all key/value pairs, as Python dict.items()
+    function Items: TDocDictEnumerator;
     /// allow to iterate over all keys of this IDocDict
     function Keys: TDocKeyEnumerator;
     /// allow to iterate over all values of this IDocDict
@@ -5956,9 +5991,10 @@ begin
   TDocVariantData(aValue).Init(aOptions);
 end;
 
-class procedure TDocVariant.NewFast(out aValue: variant;
-  aKind: TDocVariantKind);
+class procedure TDocVariant.NewFast(var aValue: variant; aKind: TDocVariantKind);
 begin
+  if (TSynVarData(aValue).VType and VTYPE_STATIC) <> 0 then // inlined VarClear()
+    VarClearProc(TVarData(aValue));
   TVarData(aValue) := DV_FAST[aKind];
 end;
 
@@ -5966,7 +6002,8 @@ class procedure TDocVariant.IsOfTypeOrNewFast(var aValue: variant);
 begin
   if DocVariantType.IsOfType(aValue) then
     exit;
-  VarClear(aValue);
+  if (TSynVarData(aValue).VType and VTYPE_STATIC) <> 0 then // inlined VarClear()
+    VarClearProc(TVarData(aValue));
   TVarData(aValue) := DV_FAST[dvUndefined];
 end;
 
@@ -6686,6 +6723,21 @@ begin
   DocVariantType.InternValues.UniqueVariant(VValue[aIndex]);
 end;
 
+procedure TDocVariantData.InternalUniqueNames;
+var
+  cnt: TDACnt;
+begin
+  if VName = nil then
+    exit;
+  cnt := PDACnt(PAnsiChar(pointer(VName)) - _DACNT)^;
+  if (cnt = PDACnt(PAnsiChar(pointer(VValue)) - _DACNT)^) and
+     ((cnt = 1) or
+      Has(dvoValueCopiedByReference)) then
+    exit; // no need to make private dynamic arrays copy
+  EnsureUnique(VName);
+  EnsureUnique(VValue);
+end;
+
 procedure InternalUniqueValue(aValue: PVariant); // local to this unit
 begin
   DocVariantType.InternValues.UniqueVariant(aValue^);
@@ -7256,134 +7308,6 @@ begin
   InitArrayFrom(GetSetNameArray(aTypeInfo, aSetValue, trimmed), aOptions);
 end;
 
-function TDocVariantData.InitArrayFromResults(Json: PUtf8Char; JsonLen: PtrInt;
-  aOptions: TDocVariantOptions): boolean;
-var
-  J: PUtf8Char;
-  fieldcount, rowcount, capa, r, f: PtrInt;
-  info: TGetJsonField;
-  dv: PDocVariantData;
-  val: PVariant;
-  proto: TDocVariantData; // object prototype with reused VName[]
-begin
-  result := false;
-  Init(aOptions, dvArray);
-  info.Json := GotoNextNotSpace(Json);
-  if IsNotExpandedBuffer(info.Json, Json + JsonLen, fieldcount, rowcount) then
-  begin
-    // A. Not Expanded (more optimized) format as array of values
-    // {"fieldCount":2,"values":["f1","f2","1v1",1v2,"2v1",2v2...],"rowCount":20}
-    // 1. check rowcount and fieldcount
-    if (rowcount < 0) or // IsNotExpandedBuffer() detected invalid input
-       (fieldcount = 0) then
-      exit;
-    // 2. initialize the object prototype with the trailing field names
-    proto.Init(aOptions, dvObject);
-    proto.Capacity := fieldcount;
-    for f := 1 to fieldcount do
-    begin
-      info.GetJsonField;
-      if not info.WasString then
-        exit; // should start with field names
-      proto.AddValueNameLen(info.Value, info.ValueLen, null); // set field name
-    end;
-    // 3. fill all nested objects from incoming values
-    dv := DynArrayNew(@VValue, rowcount, SizeOf(VValue[0]));
-    for r := 1 to rowcount do
-    begin
-      val := dv^.InitFrom(proto, {values=}false); // names byref + void values
-      for f := 1 to fieldcount do
-      begin
-        JsonToAnyVariant(val^, info, @aOptions);
-        inc(val);
-      end;
-      if info.Json = nil then
-        exit;
-      inc(dv); // next object
-    end;
-  end
-  else
-  begin
-    // B. Expanded format as array of objects (each with field names)
-    // [{"f1":"1v1","f2":1v2},{"f2":"2v1","f2":2v2}...]
-    // 1. get first object (will reuse its field names)
-    info.Json := GotoFieldCountExpanded(info.Json);
-    if (info.Json = nil) or
-       (info.Json^ = ']') then
-      exit; // [] -> valid, but void data
-    info.Json := proto.InitJsonInPlace(info.Json, aOptions, @info.EndOfObject);
-    if info.Json = nil then
-      exit;
-    if info.EndOfObject = ']' then
-    begin
-      AddItem(variant(proto)); // single item array
-      result := true;
-      exit;
-    end;
-    rowcount := 0;
-    capa := 16;
-    dv := DynArrayNew(@VValue, capa, SizeOf(VValue[0]));
-    dv^ := proto;
-    // 2. get values (assume fields are always the same as in the first object)
-    repeat
-      J := info.Json;
-      while (J^ <> '{') and
-            (J^ <> ']') do // go to next object beginning
-        if J^ = #0 then
-          exit
-        else
-          inc(J);
-      inc(rowcount);
-      if J^ = ']' then
-        break;
-      info.Json := J + 1; // jmp '}'
-      if rowcount = capa then
-      begin
-        capa := NextGrow(capa);
-        dv := pointer(DynArrayGrow(@VValue, capa, SizeOf(VValue[0])));
-        inc(dv, rowcount);
-      end
-      else
-        inc(dv);
-      val := dv^.InitFrom(proto, {values=}false);
-      for f := 1 to proto.Count do
-      begin
-        info.Json := GotoEndJsonItemString(info.Json); // ignore field names
-        if info.Json = nil then
-          exit;
-        inc(info.Json); // ignore jcEndOfJsonFieldOr0
-        JsonToAnyVariant(val^, info, @aOptions);
-        if info.Json = nil then
-          exit;
-        inc(val);
-      end;
-      if info.EndOfObject<> '}' then
-       exit;
-    until false;
-  end;
-  VCount := rowcount;
-  result := true;
-end;
-
-function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
-  aOptions: TDocVariantOptions): boolean;
-var
-  tmp: TSynTempBuffer;
-begin
-  tmp.Init(Json);
-  try
-    result := InitArrayFromResults(tmp.buf, tmp.len, aOptions);
-  finally
-    tmp.Done;
-  end;
-end;
-
-function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
-  aModel: TDocVariantModel): boolean;
-begin
-  result := InitArrayFromResults(Json, JSON_[aModel]);
-end;
-
 procedure TDocVariantData.InitObjectFromVariants(const aNames: TRawUtf8DynArray;
   const aValues: TVariantDynArray; aOptions: TDocVariantOptions);
 begin
@@ -7441,180 +7365,649 @@ begin
   TSynVarData(self).VType := varNull;
 end;
 
-function TDocVariantData.InitJsonInPlace(Json: PUtf8Char; aOptions: TDocVariantOptions;
-  aEndOfObject: PUtf8Char; aCapacity: PtrInt): PUtf8Char;
-var
-  info: TGetJsonField;
-  Name: PUtf8Char;
-  NameLen: integer; // not PtrInt
-  n: PtrInt;
-  val: PVariant;
-  intnames, intvalues: TRawUtf8Interning;
+const
+  // same maximum number of open containers as TJsonParser.Stack[0..500]
+  DOCVARIANT_MAXDEPTH = 501;
+
+type
+  // internal shared context for bounded recursive TDocVariant JSON parsing
+  {$ifdef USERECORDWITHMETHODS}
+  TDocVariantParser = record
+  {$else}
+  TDocVariantParser = object
+  {$endif USERECORDWITHMETHODS}
+  public
+    Get: TGetJsonField;
+    Depth: integer;
+    Options: TDocVariantOptions; // invariant root options (16-bit)
+    Flags: set of (fHasOptions, fAllowDouble, fWithinString); // 8-bit
+    InternNames, InternValues: TRawUtf8Interning;
+    RootCapacity: PtrInt; // one-shot capacity hint for the root container
+    procedure Init(aOptions: PDocVariantOptions);
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure ParseDocument(Doc: PDocVariantData; Capacity: PtrInt);
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure ParseVariant(var Value: variant; var Info: TGetJsonField;
+      AllowDouble: boolean);
+      {$ifdef HASINLINE} inline; {$endif}
+    // scalar/custom decoding; a non-nil result defers an ordinary container
+    function ParseValue(var Value: variant; var Info: TGetJsonField;
+      AllowDouble: boolean): PUtf8Char;
+    procedure EndValue(var Info: TGetJsonField; P: PUtf8Char);
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure TextValue(var V: TSynVarData; var Info: TGetJsonField);
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure FieldValue(var V: TSynVarData; var Info: TGetJsonField;
+      AllowDouble: boolean);
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure NumberAsText(var V: TSynVarData; var Info: TGetJsonField);
+    function TryCustom(var Value: variant; var Info: TGetJsonField;
+      Json: PUtf8Char; Embedded: boolean): boolean;
+    // per-container options inherit dvoJsonParseDoNotGuessCount from the parent
+    procedure Parse(Doc: PDocVariantData; aOptions: TDocVariantOptions);
+    function Open(Doc: PDocVariantData): PtrInt;
+    procedure Close;
+      {$ifdef HASINLINE} inline; {$endif}
+    function NewContainer(Doc: PDocVariantData; IsObject: boolean): PtrInt;
+    function Grow(Doc: PDocVariantData; Count: PtrInt): PVariant;
+    procedure ParseWithinString(Doc: PDocVariantData; Json: PUtf8Char;
+      aOptions: TDocVariantOptions);
+  end;
+
+{ TDocVariantParser }
+
+procedure TDocVariantParser.Init(aOptions: PDocVariantOptions);
 begin
-  Init(aOptions);
-  result := nil;
-  if Json = nil then
+  Options := [];
+  Flags := [];
+  if aOptions = nil then
     exit;
-  if Has(dvoInternValues) then
-    intvalues := DocVariantType.InternValues
+  Options := aOptions^;
+  include(Flags, fHasOptions);
+  if dvoAllowDoubleValue in Options then
+    include(Flags, fAllowDouble);
+end; // scalar-only decoding needs no document construction state
+
+procedure TDocVariantParser.EndValue(var Info: TGetJsonField; P: PUtf8Char);
+begin
+  Info.ValueLen := P - Info.Value;
+  P := GotoNextNotSpace(P);
+  Info.EndOfObject := P^;
+  if P^ <> #0 then
+    inc(P);
+  Info.Json := P;
+end;
+
+procedure TDocVariantParser.TextValue(var V: TSynVarData; var Info: TGetJsonField);
+begin
+  V.VType := varString;
+  V.VAny := nil; // avoid GPF below
+  FastSetString(RawUtf8(V.VAny), Info.Value, Info.ValueLen);
+end;
+
+procedure TDocVariantParser.FieldValue(var V: TSynVarData; var Info: TGetJsonField;
+  AllowDouble: boolean);
+begin
+  if Info.WasString or
+     not GetVariantFromNotStringJson(Info.Value, V.Data, AllowDouble) then
+    TextValue(V, Info);
+end;
+
+procedure TDocVariantParser.NumberAsText(var V: TSynVarData; var Info: TGetJsonField);
+var
+  P: PUtf8Char;
+begin // it may be a double value, but we didn't allow them -> store as text
+  P := Info.Value;
+  repeat
+    inc(P);
+  until not (jcDigitFloatChar in JSON_CHARS[P^]); // -+.eE0..9
+  EndValue(Info, P);
+  TextValue(V, Info);
+end;
+
+function TDocVariantParser.TryCustom(var Value: variant; var Info: TGetJsonField;
+  Json: PUtf8Char; Embedded: boolean): boolean;
+var
+  t: ^TSynInvokeableVariantType;
+  n: integer;
+  P: PUtf8Char;
+  ending: AnsiChar;
+begin
+  t := pointer(SynVariantTryJsonTypes);
+  result := false;
+  if t = nil then
+    exit;
+  n := PDALen(PAnsiChar(t) - _DALEN)^ + _DAOFF;
+  repeat
+    P := Json;
+    if t^.TryJsonToVariant(P, Value, @ending) then // e.g. TBsonVariant
+    begin
+      if not Embedded then
+      begin
+        Info.Json := P;
+        Info.EndOfObject := ending;
+      end;
+      result := true;
+      exit;
+    end;
+    dec(n);
+    if n = 0 then
+      break;
+    inc(t);
+  until false;
+end;
+
+function TDocVariantParser.ParseValue(var Value: variant; var Info: TGetJsonField;
+  AllowDouble: boolean): PUtf8Char;
+var
+  V: TSynVarData absolute Value;
+  J: PUtf8Char;
+  embedded: boolean;
+begin
+  result := nil; // indicates not document value
+  if V.VType <> 0 then
+    VarClearProc(V.Data);
+  if Info.Json = nil then
+    exit;
+  Info.EndOfObject := ' ';
+  embedded := false;
+  J := GotoNextNotSpace(Info.Json);
+  case JSON_TOKENS[J^] of
+    jtFirstDigit: // '-', '0'..'9': numbers are directly processed
+      begin
+        Info.Value := J;
+        J := GetNumericVariantFromJson(J, V.Data, AllowDouble);
+        if J <> nil then
+          EndValue(Info, J)
+        else if AllowDouble then
+          Info.Json := nil // we expected the precision to be enough
+        else
+          NumberAsText(V, Info);
+        exit;
+      end;
+    jtDoubleQuote:
+      begin
+        Info.Json := J;
+        Info.GetJsonField;
+        if not (dvoJsonObjectParseWithinString in Options) then
+        begin
+          FieldValue(V, Info, AllowDouble);
+          exit;
+        end;
+        if (Info.Json = nil) or
+           (Info.Value = nil) then
+        begin
+          Info.Json := nil;
+          exit;
+        end;
+        J := Info.Value;
+        embedded := true;
+      end;
+    jtNullFirstChar:
+      if (PInteger(J)^ = NULL_LOW) and
+         (jcEndOfJsonValueField in JSON_CHARS[J[4]]) then
+      begin
+        Info.Value := J;
+        V.VType := varNull;
+        EndValue(Info, J + 4);
+        exit;
+      end;
+    jtFalseFirstChar:
+      if (PInteger(J + 1)^ = FALSE_LOW2) and
+         (jcEndOfJsonValueField in JSON_CHARS[J[5]]) then
+      begin
+        Info.Value := J;
+        V.VType := varBoolean;
+        V.VInteger := ord(false);
+        EndValue(Info, J + 5);
+        exit;
+      end;
+    jtTrueFirstChar:
+      if (PInteger(J)^ = TRUE_LOW) and
+         (jcEndOfJsonValueField in JSON_CHARS[J[4]]) then
+      begin
+        Info.Value := J;
+        V.VType := varBoolean;
+        V.VInteger := ord(true);
+        EndValue(Info, J + 4);
+        exit;
+      end;
+  end;
+  // complex input: give custom variant types the first opportunity
+  if not (fHasOptions in Flags) then
+  begin
+    Info.Json := nil;
+    exit;
+  end;
+  if (SynVariantTryJsonTypes <> nil) and
+     not (dvoJsonParseDoNotTryCustomVariants in Options) and
+     TryCustom(Value, Info, J, embedded) then
+    exit;
+  if J^ in ['{', '['] then
+  begin
+    if embedded then
+      include(Flags, fWithinString)
+    else
+      exclude(Flags, fWithinString);
+    result := J; // defer ordinary containers
+    exit;
+  end;
+  if not embedded then
+  begin
+    Info.Json := J;
+    Info.GetJsonField;
+  end;
+  FieldValue(V, Info, AllowDouble);
+end;
+
+function TDocVariantParser.NewContainer(Doc: PDocVariantData;
+  IsObject: boolean): PtrInt;
+var
+  P: PUtf8Char;
+begin
+  result := RootCapacity;
+  if result > 0 then
+    RootCapacity := 0 // consumed once, before any nested container
   else
-    intvalues := nil;
-  while Json^ in [#1 .. ' '] do
-    inc(Json);
-  case Json^ of
+    if Doc^.Has(dvoJsonParseDoNotGuessCount) then
+      if IsObject then
+        result := 4
+      else
+        result := 8
+    else
+    begin
+      P := Get.Json;
+      if IsObject then // guess the capacity - prefetch up to 64KB of input
+      begin
+        result := JsonObjectPropCount(P, P + JSON_PREFETCH);
+        if result < 0 then
+        begin
+          result := -result;
+          Doc^.Include(dvoJsonParseDoNotGuessCount); // for descendants only
+        end;
+      end
+      else
+        result := abs(JsonArrayCount(P, P + JSON_PREFETCH));
+      if result = 0 then
+        exit; // invalid input
+    end;
+  DynArrayNew(@Doc^.VValue, result, SizeOf(Doc^.VValue[0]));
+  if IsObject then
+    DynArrayNew(@Doc^.VName, result, SizeOf(Doc^.VName[0]));
+end;
+
+function TDocVariantParser.Grow(Doc: PDocVariantData; Count: PtrInt): PVariant;
+var
+  cap: PtrInt;
+begin
+  cap := NextGrow(Count); // caller filled the previous capacity
+  if Doc^.Has(dvoIsObject) then
+    DynArrayGrow(@Doc^.VName, cap, SizeOf(Doc^.VName[0]));
+  result := pointer(DynArrayGrow(@Doc^.VValue, cap, SizeOf(Doc^.VValue[0])));
+  inc(result, Count);
+end;
+
+function TDocVariantParser.Open(Doc: PDocVariantData): PtrInt;
+var
+  P: PUtf8Char;
+  ending: AnsiChar;
+begin
+  result := 0; // empty document or error (Get.Json=nil)
+  P := Get.Json;
+  if P = nil then
+    exit;
+  P := GotoNextNotSpace(P);
+  case P^ of
     '[':
       begin
-        repeat
-          inc(Json);
-          if Json^ = #0 then
-            exit;
-        until Json^ > ' ';
-        Include(dvoIsArray);
-        if Json^ = ']' then
-          // void but valid input array
-          Json := GotoNextNotSpace(Json + 1)
-        else
-        begin
-          if aCapacity <= 0 then // guess capacity if not supplied by caller
-            if Has(dvoJsonParseDoNotGuessCount) then
-              aCapacity := 8 // with a lot of nested objects -> best to ignore
-            else
-            begin
-              // guess of the Json array items count - prefetch up to 64KB of input
-              aCapacity := abs(JsonArrayCount(Json, Json + JSON_PREFETCH));
-              if aCapacity = 0 then
-                exit; // invalid content
-            end;
-          val := DynArrayNew(@VValue, aCapacity, SizeOf(VValue[0]));
-          n := 0;
-          info.Json := Json;
-          repeat
-            if n = aCapacity then
-            begin
-              // grow if our initial guess was aborted due to huge input
-              aCapacity := NextGrow(aCapacity);
-              val := pointer(DynArrayGrow(@VValue, aCapacity, SizeOf(VValue[0])));
-              inc(val, n);
-            end;
-            // unserialize the next item
-            JsonToAnyVariant(val^, info, @VOptions);
-            if info.Json = nil then
-              break; // invalid input
-            if intvalues <> nil then
-              intvalues.UniqueVariant(val^);
-            inc(val);
-            inc(n);
-          until info.EndOfObject = ']';
-          Json := info.Json;
-          if Json = nil then
-          begin
-            // invalid input
-            VValue := nil;
-            exit;
-          end;
-          // ok - but no SetLength(..,VCount) if NextGrow() on huge input
-          VCount := n;
-        end;
+        Doc^.Include(dvoIsArray);
+        ending := ']';
       end;
     '{':
       begin
-        repeat
-          inc(Json);
-          if Json^ = #0 then
-            exit;
-        until Json^ > ' ';
-        Include(dvoIsObject);
-        if Json^ = '}' then
-          // void but valid input object
-          Json := GotoNextNotSpace(Json + 1)
-        else
-        begin
-          if aCapacity <= 0 then // guess capacity if not supplied by caller
-            if Has(dvoJsonParseDoNotGuessCount) then
-              aCapacity := 4 // with a lot of nested documents -> best to ignore
-            else
-            begin
-              // guess of the Json object properties count - prefetch up to 64KB
-              aCapacity := JsonObjectPropCount(Json, Json + JSON_PREFETCH);
-              if aCapacity = 0 then
-                exit // invalid content (was <0 if early abort)
-              else if aCapacity < 0 then
-              begin // nested or huge objects are evil -> no more guess
-                aCapacity := -aCapacity;
-                Include(dvoJsonParseDoNotGuessCount);
-              end;
-            end;
-          if Has(dvoInternNames) then
-            intnames := DocVariantType.InternNames
-          else
-            intnames := nil;
-          val := DynArrayNew(@VValue, aCapacity, SizeOf(VValue[0]));
-          DynArrayNew(@VName, aCapacity, SizeOf(VName[0]));
-          n := 0;
-          info.Json := Json;
-          repeat
-            // see http://docs.mongodb.org/manual/reference/mongodb-extended-Json
-            Name := GetJsonPropName(info.Json, @NameLen);
-            if Name = nil then
-              break; // invalid input
-            if n = aCapacity then
-            begin
-              // grow if our initial guess was aborted due to huge input
-              aCapacity := NextGrow(aCapacity);
-              DynArrayGrow(@VName, aCapacity, SizeOf(VName[0]));
-              val := pointer(DynArrayGrow(@VValue, aCapacity, SizeOf(VValue[0])));
-              inc(val, n);
-            end;
-            JsonToAnyVariant(val^, info, @VOptions);
-            if info.Json = nil then
-              if info.EndOfObject = '}' then // valid object end
-                info.Json := @NULCHAR
-              else
-                break; // invalid input
-            if NameLen <> 0 then // TDocVariant doesn't support void "" names
-            begin
-              if intnames <> nil then
-                intnames.Unique(VName[n], Name, NameLen)
-              else
-                FastSetString(VName[n], Name, NameLen);
-              if intvalues <> nil then
-                intvalues.UniqueVariant(val^);
-              inc(n);
-              inc(val);
-            end;
-          until info.EndOfObject = '}';
-          Json := info.Json;
-          if (Name = nil) or
-             (Json = nil) then
-          begin
-            // invalid input
-            VName := nil;
-            VValue := nil;
-            exit;
-          end;
-          // ok - but no SetLength(..,VCount) if NextGrow() on huge input
-          VCount := n;
-        end;
+        Doc^.Include(dvoIsObject);
+        ending := '}';
       end;
     'n':
       begin
-        if PCardinal(Json)^ <> NULL_LOW then
-          exit; // only expects [..] {..} or null
-        Include(dvoIsObject);
-        inc(Json, 4); // case sensitive null = success as void object
+        if PCardinal(P)^ = NULL_LOW then
+        begin
+          Doc^.Include(dvoIsObject);
+          Get.Json := P + 4; // root null = void object
+        end
+        else
+          Get.Json := nil;
+        exit;
       end;
   else
+    Get.Json := nil;
     exit;
   end;
-  while Json^ in [#1 .. ' '] do
-    inc(Json);
-  if aEndOfObject <> nil then
-    aEndOfObject^ := Json^;
-  if Json^ <> #0 then
+  P := GotoNextNotSpace(P + 1);
+  if P^ = ending then
+  begin
+    Get.Json := P + 1; // empty but valid container
+    exit;
+  end;
+  if P^ = #0 then
+  begin
+    Get.Json := nil;
+    exit;
+  end;
+  Get.Json := P;
+  result := NewContainer(Doc, ending = '}');
+  if result = 0 then
+    Get.Json := nil;
+end;
+
+procedure TDocVariantParser.Close;
+var
+  P: PUtf8Char;
+begin
+  P := GotoNextNotSpace(Get.Json);
+  Get.EndOfObject := P^;
+  if P^ <> #0 then
+    P := GotoNextNotSpace(P + 1);
+  Get.Json := P;
+end;
+
+procedure TDocVariantParser.ParseWithinString(Doc: PDocVariantData; Json: PUtf8Char;
+  aOptions: TDocVariantOptions);
+var
+  saved: PUtf8Char;
+  ending: AnsiChar;
+begin // only a quoted document needs to suspend the outer cursor and delimiter
+  saved := Get.Json;
+  ending := Get.EndOfObject;
+  Get.Json := Json;
+  Parse(Doc, aOptions);
+  if Get.Json <> nil then
+  begin
+    Get.Json := saved;
+    Get.EndOfObject := ending;
+  end;
+end;
+
+procedure TDocVariantParser.Parse(Doc: PDocVariantData; aOptions: TDocVariantOptions);
+var
+  P, nam: PUtf8Char;
+  namlen: integer; // not PtrInt
+  n, cap: PtrInt;
+  val: PVariant;
+begin
+  Doc^.Init(aOptions);
+  if Depth >= DOCVARIANT_MAXDEPTH then
+  begin
+    Get.Json := nil;
+    Get.EndOfObject := ' ';
+    exit;
+  end;
+  inc(Depth);
+  cap := Open(Doc);
+  if cap > 0 then
+  begin
+    val := pointer(Doc^.VValue);
+    n := 0;
+    if Doc^.Has(dvoIsArray) then
+      repeat // keep a dedicated fast path for arrays
+        if n = cap then
+        begin
+          val := Grow(Doc, n);
+          cap := length(Doc^.VValue);
+        end;
+        P := ParseValue(val^, Get, fAllowDouble in Flags);
+        if P <> nil then
+          if fWithinString in Flags then
+            ParseWithinString(pointer(val), P, Doc^.VOptions)
+          else
+          begin
+            Get.Json := P;
+            Parse(pointer(val), Doc^.VOptions);
+          end;
+        if Get.Json = nil then
+          break;
+        if InternValues <> nil then
+          InternValues.UniqueVariant(val^);
+        inc(val);
+        inc(n);
+      until Get.EndOfObject = ']'
+    else
+      repeat // object property names and values
+        nam := GetJsonPropName(Get.Json, @namlen);
+        if nam = nil then
+        begin
+          Get.Json := nil;
+          break;
+        end;
+        if n = cap then
+        begin
+          val := Grow(Doc, n);
+          cap := length(Doc^.VValue);
+        end;
+        P := ParseValue(val^, Get, fAllowDouble in Flags);
+        if P <> nil then
+          if fWithinString in Flags then
+            ParseWithinString(pointer(val), P, Doc^.VOptions)
+          else
+          begin
+            Get.Json := P;
+            Parse(pointer(val), Doc^.VOptions);
+          end;
+        if Get.Json = nil then
+          if Get.EndOfObject = '}' then // existing object-end convention
+            Get.Json := @NULCHAR
+          else
+            break;
+        if namlen <> 0 then // TDocVariant doesn't support void "" names
+        begin
+          if InternNames <> nil then
+            InternNames.Unique(Doc^.VName[n], nam, namlen)
+          else
+            FastSetString(Doc^.VName[n], nam, namlen);
+          if InternValues <> nil then
+            InternValues.UniqueVariant(val^);
+          inc(val);
+          inc(n);
+        end;
+      until Get.EndOfObject = '}';
+    if Get.Json <> nil then
+      Doc^.VCount := n; // no SetLength(..,VCount) if NextGrow() on huge input
+  end;
+  if Get.Json <> nil then
+    Close
+  else
+  begin
+    Doc^.Void;
+    Get.EndOfObject := ' '; // never interpret a failed nested parse as object end
+  end;
+  dec(Depth);
+end;
+
+procedure TDocVariantParser.ParseDocument(Doc: PDocVariantData; Capacity: PtrInt);
+begin
+  Depth := 0;
+  RootCapacity := Capacity;
+  InternNames := nil;
+  InternValues := nil;
+  if Get.Json <> nil then
+  begin
+    if dvoInternNames in Options then
+      InternNames := DocVariantType.InternNames;
+    if dvoInternValues in Options then
+      InternValues := DocVariantType.InternValues;
+  end;
+  Parse(Doc, Options);
+end;
+
+procedure TDocVariantParser.ParseVariant(var Value: variant; var Info: TGetJsonField;
+  AllowDouble: boolean);
+var
+  P: PUtf8Char;
+  embedded: boolean;
+begin
+  if fAllowDouble in Flags then
+    AllowDouble := true;
+  P := ParseValue(Value, Info, AllowDouble);
+  if P = nil then
+    exit;
+  embedded := fWithinString in Flags; // keep caller's original value
+  Get.Json := P;
+  ParseDocument(pointer(@Value), 0);
+  if Get.Json = nil then
+  begin
+    TDocVariantData(Value).ClearFast;
+    Info.Json := nil;
+    Info.EndOfObject := ' ';
+  end
+  else if not embedded then
+  begin
+    Info.Json := Get.Json;
+    Info.EndOfObject := Get.EndOfObject;
+  end;
+end;
+
+function TDocVariantData.InitJsonInPlace(Json: PUtf8Char; aOptions: TDocVariantOptions;
+  aEndOfObject: PUtf8Char; aCapacity: PtrInt): PUtf8Char;
+var
+  parser: TDocVariantParser;
+begin
+  {%H-}parser.Init(@aOptions);
+  parser.Get.Json := Json;
+  parser.ParseDocument(@self, aCapacity);
+  result := parser.Get.Json;
+  if (result <> nil) and
+     (aEndOfObject <> nil) then
+    aEndOfObject^ := parser.Get.EndOfObject;
+end;
+
+function TDocVariantData.InitArrayFromResults(Json: PUtf8Char; JsonLen: PtrInt;
+  aOptions: TDocVariantOptions): boolean;
+var
+  J: PUtf8Char;
+  fieldcount, rowcount, capa, r, f: PtrInt;
+  info: TGetJsonField;
+  dv: PDocVariantData;
+  val: PVariant;
+  parser: TDocVariantParser;
+  proto: TDocVariantData; // object prototype with reused VName[]
+begin
+  result := false;
+  Init(aOptions, dvArray);
+  {%H-}parser.Init(@aOptions); // shared for all result cells
+  info.Json := GotoNextNotSpace(Json);
+  if IsNotExpandedBuffer(info.Json, Json + JsonLen, fieldcount, rowcount) then
+  begin
+    // A. Not Expanded (more optimized) format as array of values
+    // {"fieldCount":2,"values":["f1","f2","1v1",1v2,"2v1",2v2...],"rowCount":20}
+    // 1. check rowcount and fieldcount
+    if (rowcount < 0) or // IsNotExpandedBuffer() detected invalid input
+       (fieldcount = 0) then
+      exit;
+    // 2. initialize the object prototype with the trailing field names
+    proto.Init(aOptions, dvObject);
+    proto.Capacity := fieldcount;
+    for f := 1 to fieldcount do
+    begin
+      info.GetJsonField;
+      if not info.WasString then
+        exit; // should start with field names
+      proto.AddValueNameLen(info.Value, info.ValueLen, null); // set field name
+    end;
+    // 3. fill all nested objects from incoming values
+    dv := DynArrayNew(@VValue, rowcount, SizeOf(VValue[0]));
+    for r := 1 to rowcount do
+    begin
+      val := dv^.InitFrom(proto, {values=}false); // names byref + void values
+      for f := 1 to fieldcount do
+      begin
+        parser.ParseVariant(val^, info, false);
+        inc(val);
+      end;
+      if info.Json = nil then
+        exit;
+      inc(dv); // next object
+    end;
+  end
+  else
+  begin
+    // B. Expanded format as array of objects (each with field names)
+    // [{"f1":"1v1","f2":1v2},{"f2":"2v1","f2":2v2}...]
+    // 1. get first object (will reuse its field names)
+    info.Json := GotoFieldCountExpanded(info.Json);
+    if (info.Json = nil) or
+       (info.Json^ = ']') then
+      exit; // [] -> valid, but void data
+    info.Json := proto.InitJsonInPlace(info.Json, aOptions, @info.EndOfObject);
+    if info.Json = nil then
+      exit;
+    if info.EndOfObject = ']' then
+    begin
+      AddItem(variant(proto)); // single item array
+      result := true;
+      exit;
+    end;
+    rowcount := 0;
+    capa := 16;
+    dv := DynArrayNew(@VValue, capa, SizeOf(VValue[0]));
+    dv^ := proto;
+    // 2. get values (assume fields are always the same as in the first object)
     repeat
-      inc(Json)
-    until not (Json^ in [#1 .. ' ']);
-  result := Json; // indicates successfully parsed
+      J := info.Json;
+      while (J^ <> '{') and
+            (J^ <> ']') do // go to next object beginning
+        if J^ = #0 then
+          exit
+        else
+          inc(J);
+      inc(rowcount);
+      if J^ = ']' then
+        break;
+      info.Json := J + 1; // jmp '}'
+      if rowcount = capa then
+      begin
+        capa := NextGrow(capa);
+        dv := pointer(DynArrayGrow(@VValue, capa, SizeOf(VValue[0])));
+        inc(dv, rowcount);
+      end
+      else
+        inc(dv);
+      val := dv^.InitFrom(proto, {values=}false);
+      for f := 1 to proto.Count do
+      begin
+        info.Json := GotoEndJsonItemString(info.Json); // ignore field names
+        if info.Json = nil then
+          exit;
+        inc(info.Json); // ignore jcEndOfJsonFieldOr0
+        parser.ParseVariant(val^, info, false);
+        if info.Json = nil then
+          exit;
+        inc(val);
+      end;
+      if info.EndOfObject<> '}' then
+       exit;
+    until false;
+  end;
+  VCount := rowcount;
+  result := true;
+end;
+
+function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
+  aOptions: TDocVariantOptions): boolean;
+var
+  tmp: TSynTempBuffer;
+begin
+  tmp.Init(Json);
+  try
+    result := InitArrayFromResults(tmp.buf, tmp.len, aOptions);
+  finally
+    tmp.Done;
+  end;
+end;
+
+function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
+  aModel: TDocVariantModel): boolean;
+begin
+  result := InitArrayFromResults(Json, JSON_[aModel]);
 end;
 
 function TDocVariantData.InitJson(const Json: RawUtf8;
@@ -7622,7 +8015,7 @@ function TDocVariantData.InitJson(const Json: RawUtf8;
 var
   tmp: TSynTempBuffer;
 begin
-  tmp.Init(Json);
+  tmp.Init(Json); // local transient copy for in-place JSON values unescaping
   try
     result := InitJsonInPlace(tmp.buf, aOptions) <> nil;
   finally
@@ -8093,7 +8486,9 @@ begin
     if aName <> '' then
     begin
       if Length(VName) <> len then
-        SetLength(VName, len);
+        SetLength(VName, len)
+      else
+        EnsureUnique(VName); // as SetLength() does
       k := @VName[aIndex];
       MoveFast(k[0], k[1], result * SizeOf(pointer));
       PPointer(k)^ := nil; // avoid GPF
@@ -8408,7 +8803,7 @@ end;
 procedure TDocVariantData.AddOrUpdateFrom(const aDocVariant: Variant;
   aOnlyAddMissing: boolean);
 begin
-  AddOrUpdateFrom(_Safe(aDocVariant, dvObject)^);
+  AddOrUpdateFrom(_Safe(aDocVariant, dvObject)^, aOnlyAddMissing);
 end;
 
 procedure TDocVariantData.AddOrUpdateFrom(const Another: TDocVariantData;
@@ -8837,6 +9232,7 @@ begin
     qs.nameCompare := SortCompare
   else
     qs.nameCompare := @StrIComp;
+  InternalUniqueNames;
   qs.names := pointer(VName);
   qs.values := pointer(VValue);
   if SortCompareReversed then
@@ -8870,6 +9266,7 @@ begin
     SortCompare := @VariantCompare;
   qs.valueCompare := SortCompare;
   qs.valueComparer := nil;
+  InternalUniqueNames;
   qs.names := pointer(VName);
   qs.values := pointer(VValue);
   if SortCompareReversed then
@@ -8890,6 +9287,7 @@ begin
   qs.nameCompare := nil;
   qs.valueCompare := nil;
   qs.valueComparer := SortComparer;
+  InternalUniqueNames;
   qs.names := pointer(VName);
   qs.values := pointer(VValue);
   if SortComparerReversed then
@@ -9209,6 +9607,7 @@ begin
     exit;
   if VName <> nil then
   begin
+    InternalUniqueNames;
     DynArrayFakeLength(VName, VCount);
     DynArray(TypeInfo(TRawUtf8DynArray), VName).Reverse;
   end;
@@ -9524,6 +9923,7 @@ begin
       ndx := GetValueIndex(aFromPropName[prop]);
       if ndx < 0 then
         continue;
+      InternalUniqueNames;
       VName[ndx] := aToPropName[prop];
       inc(result);
     end;
@@ -9535,6 +9935,8 @@ begin
      Has(dvoIsObject) and
      (VCount > 0) then
   begin
+    if length(VName) <> VCount then
+      InternalUniqueNames;
     DynArrayFakeLength(VName, VCount);
     DynArrayFakeLength(VValue, VCount);
     result := VName; // truncate with no memory (re)allocation
@@ -9567,10 +9969,9 @@ begin
   for ndx := 0 to VCount - 1 do
     if not IdemPChar(pointer(VName[ndx]), Up) then
       exit; // all fields should match "p.####"
-  if aSepChar <> #0 then
-    inc(aNameLen); // #0 would match {"pa1":5,"pa2":"dfasdfa"}
-  for ndx := 0 to VCount - 1 do
-    system.delete(VName[ndx], 1, aNameLen);
+  EnsureUnique(VName); // could be shared with other documents
+  for ndx := 0 to VCount - 1 do // #0 would match {"pa1":5,"pa2":"dfasdfa"}
+    system.delete(VName[ndx], 1, aNameLen + ord(aSepChar <> #0));
   nested := self;
   Void; // same options (and dvObject)
   AddValueNameLen(aName, aNameLen, PVariant(@nested)^);
@@ -9672,6 +10073,85 @@ begin
   end;
   MoveFast(v[1], v[0], n * SizeOf(variant));
   TSynVarData(v[n]).VType := varEmpty; // avoid GPF
+end;
+
+procedure TDocVariantData.InternalDelete(Indexes: PIntegerArray; Index, DeleteCount: PtrInt);
+var
+  j, ndx: PtrInt;
+begin
+  if DeleteCount = VCount then
+  begin
+    Void;
+    exit;
+  end;
+  if VName <> nil then
+    EnsureUnique(VName); // as SetLength() does
+  EnsureUnique(VValue);
+  for j := DeleteCount - 1 downto 0 do // backwards as usual deletion
+  begin
+    if Indexes = nil then
+      ndx := Index + j
+    else
+      ndx := Indexes[j];
+    if VName <> nil then
+      FastAssignNew(VName[ndx]);
+    VarClear(VValue[ndx]);
+  end;
+  if Indexes = nil then
+  begin
+    if VName <> nil then
+      DynArrayCompactRange(pointer(VName), VCount, SizeOf(pointer), Index, DeleteCount);
+    DynArrayCompactRange(pointer(VValue), VCount, SizeOf(variant), Index, DeleteCount);
+  end
+  else
+  begin
+    if VName <> nil then
+      DynArrayCompactSeveral(pointer(VName), VCount, SizeOf(pointer), Indexes, DeleteCount);
+    DynArrayCompactSeveral(pointer(VValue), VCount, SizeOf(variant), Indexes, DeleteCount);
+  end;
+  dec(VCount, DeleteCount);
+end;
+
+function TDocVariantData.DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+begin
+  result := 0;
+  if (DeleteCount <= 0) or
+     (PtrUInt(Index) >= PtrUInt(VCount)) or
+     (DeleteCount > VCount - Index) then
+    exit;
+  if DeleteCount = 1 then
+    Delete(Index)
+  else
+    InternalDelete(nil, Index, DeleteCount);
+  result := DeleteCount;
+end;
+
+function TDocVariantData.DeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt): PtrInt;
+var
+  j, ndx, previous: PtrInt;
+begin
+  result := 0;
+  if (Indexes = nil) or
+     (DeleteCount <= 0) or
+     (DeleteCount > VCount) then
+    exit;
+  previous := -1;
+  for j := 0 to DeleteCount - 1 do
+  begin
+    ndx := Indexes[j];
+    if (ndx <= previous) or
+       (ndx >= VCount) then
+      exit;
+    previous := ndx;
+  end;
+  if previous - Indexes[0] + 1 = DeleteCount then
+    result := DeleteRange(Indexes[0], DeleteCount)
+  else
+  begin
+    InternalDelete(Indexes, Indexes[0], DeleteCount);
+    result := DeleteCount;
+  end;
 end;
 
 function TDocVariantData.Extract(aIndex: integer; var aValue: variant;
@@ -9833,31 +10313,38 @@ end;
 function TDocVariantData.DeleteByValue(const aValue: Variant;
   CaseInsensitive: boolean): integer;
 var
-  ndx: PtrInt;
+  j: PtrInt;
+  n: integer; // not PtrInt
+  v: PVarData;
+  ndx: TIntegerDynArray;
 begin
-  result := 0;
+  n := 0;
+  v := pointer(VValue);
   if VarIsEmptyOrNull(aValue) then
   begin
-    for ndx := VCount - 1 downto 0 do
-      if VarDataIsEmptyOrNull(@VValue[ndx]) then
-      begin
-        Delete(ndx);
-        inc(result);
-      end;
+    for j := 0 to VCount - 1 do
+    begin
+      if VarDataIsEmptyOrNull(v) then
+        AddInteger(ndx, n, j);
+      inc(v);
+    end;
   end
   else
-    for ndx := VCount - 1 downto 0 do
-      if FastVarDataComp(@VValue[ndx], @aValue, CaseInsensitive) = 0 then
-      begin
-        Delete(ndx);
-        inc(result);
-      end;
+    for j := 0 to VCount - 1 do
+    begin
+      if FastVarDataComp(v, @aValue, CaseInsensitive) = 0 then
+        AddInteger(ndx, n, j);
+      inc(v);
+    end;
+  result := DeleteSeveral(pointer(ndx), n);
 end;
 
 function TDocVariantData.DeleteByStartName(
   aStartName: PUtf8Char; aStartNameLen: integer): integer;
 var
   ndx: PtrInt;
+  n: integer; // not PtrInt
+  indexes: TIntegerDynArray;
   up: TByteToAnsiChar;
 begin
   result := 0;
@@ -9868,12 +10355,11 @@ begin
      (aStartNameLen = 0) then
     exit;
   UpperCopy255Buf(@up, aStartName, aStartNameLen)^ := #0;
-  for ndx := Count - 1 downto 0 do
-    if IdemPChar(pointer(names[ndx]), up) then
-    begin
-      Delete(ndx);
-      inc(result);
-    end;
+  n := 0;
+  for ndx := 0 to VCount - 1 do
+    if IdemPChar(pointer(VName[ndx]), up) then
+      AddInteger(indexes, n, ndx);
+  result := DeleteSeveral(pointer(indexes), n);
 end;
 
 function TDocVariantData.IsVoid: boolean;
@@ -10037,6 +10523,53 @@ begin
   result := true;
 end;
 
+function TDocVariantData.GetSetFromBooleans(aTypeInfo: PRttiInfo;
+  out aEnabled; out aDisabled; aDeleteFoundEntries: boolean): integer;
+var
+  r: TRttiCustom;
+  j, ndx: PtrInt;
+  v: PVarData;
+  enabled, disabled, bit: QWord;
+  found: array[0..ENUM_MAX - 1] of integer;
+begin
+  if (aTypeInfo = nil) or
+     (aTypeInfo^.Kind <> rkSet) then
+    EDocVariant.RaiseU('GetSetFromBooleans expects set RTTI');
+  r := Rtti.RegisterType(aTypeInfo);
+  if (r.Size = 0) or
+     (r.Cache.EnumMax >= ENUM_MAX) then
+    EDocVariant.RaiseU('GetSetFromBooleans expects a set up to 64 bits');
+  if (cardinal(VType) <> DocVariantVType) or
+     not IsObject then
+    EDocVariant.RaiseU('GetSetFromBooleans expects an object');
+  enabled := 0;
+  disabled := 0;
+  result := 0;
+  for j := 0 to VCount - 1 do
+  begin
+    ndx := r.GetEnumFromText(pointer(VName[j]), length(VName[j]));
+    if (ndx < PtrInt(r.Cache.EnumMin)) or
+       (ndx > PtrInt(r.Cache.EnumMax)) then
+      continue;
+    bit := QWord(1) shl ndx;
+    if ((enabled or disabled) and bit) <> 0 then
+      EDocVariant.RaiseUtf8('Duplicate set option "%"', [VName[j]]);
+    v := VarDataFromVariant(VValue[j]);
+    if v^.VType <> varBoolean then
+      EDocVariant.RaiseUtf8('Expected a boolean for "%"', [VName[j]]);
+    if v^.VBoolean then
+      enabled := enabled or bit
+    else
+      disabled := disabled or bit;
+    found[result] := j;
+    inc(result);
+  end;
+  MoveFast(enabled, aEnabled, r.Size);
+  MoveFast(disabled, aDisabled, r.Size);
+  if aDeleteFoundEntries then
+    DeleteSeveral(@found, result);
+end;
+
 function TDocVariantData.GetAsDocVariant(const aName: RawUtf8;
   out aValue: PDocVariantData; aSortedCompare: TUtf8Compare): boolean;
 var
@@ -10160,10 +10693,11 @@ begin
 end;
 
 function TDocVariantData.GetValueByPath(const aPath: RawUtf8;
-  out aValue: variant; aPathDelim: AnsiChar): boolean;
+  var aValue: variant; aPathDelim: AnsiChar): boolean;
 var
   Dest: TVarData;
 begin
+  VarClear(aValue); // "out aValue" may be buggy on some compilers
   result := false;
   if (@self = nil) or
      (cardinal(VType) <> DocVariantVType) or
@@ -11204,11 +11738,12 @@ begin
 end;
 
 procedure _JsonFmt(const Format: RawUtf8; const Args, Params: array of const;
-  Options: TDocVariantOptions; out Result: variant);
+  Options: TDocVariantOptions; var Result: variant);
 var
   temp: RawUtf8;
 begin
   FormatParams(Format, @Args[0], @Params[0], high(Args), high(Params), {json=}true, temp);
+  VarClear(result); // "out Result" may be buggy on some compilers
   if TDocVariantData(Result).InitJsonInPlace(pointer(temp), Options) = nil then
     TDocVariantData(Result).ClearFast;
 end;
@@ -11257,13 +11792,16 @@ end;
 function _ByRef(const DocVariant: variant; Options: TDocVariantOptions): variant;
 begin
   VarClear(result{%H-});
+  TDocVariantData(result).InitFast; // force VName=VValue=nil
   TDocVariantData(result) := _Safe(DocVariant)^; // fast byref copy
   TDocVariantData(result).SetOptions(Options);
 end;
 
-procedure _ByRef(const DocVariant: variant; out Dest: variant;
+procedure _ByRef(const DocVariant: variant; var Dest: variant;
   Options: TDocVariantOptions);
 begin
+  VarClear(Dest); // "out Dest" may be buggy on some compilers
+  TDocVariantData(Dest).InitFast; // force VName=VValue=nil
   TDocVariantData(Dest) := _Safe(DocVariant)^; // fast byref copy
   TDocVariantData(Dest).SetOptions(Options);
 end;
@@ -11343,173 +11881,10 @@ end;
 procedure JsonToAnyVariant(var Value: variant; var Info: TGetJsonField;
   Options: PDocVariantOptions; AllowDouble: boolean);
 var
-  V: TSynVarData absolute Value;
-  n: integer;
-  t: ^TSynInvokeableVariantType;
-  J, J2: PUtf8Char;
-  EndOfObject2: AnsiChar;
-  wasParsedWithinString: boolean;
-label
-  parse, parsed, astext, endobj;
+  parser: TDocVariantParser;
 begin
-  if V.VType <> 0 then
-    VarClearProc(V.Data);
-  if Info.Json = nil then
-    exit;
-  Info.EndOfObject := ' ';
-  if (Options <> nil) and
-     (dvoAllowDoubleValue in Options^) then
-    AllowDouble := true;
-  wasParsedWithinString := false;
-  J := Info.Json;
-  while J^ in [#1 .. ' '] do
-    inc(J);
-  case JSON_TOKENS[J^] of
-    jtFirstDigit:  // '-', '0'..'9': numbers are directly processed
-      begin
-        Info.Value := J;
-        J := GetNumericVariantFromJson(J, V.Data, AllowDouble);
-        if J = nil then
-        begin
-          // not a supported number
-          if AllowDouble then
-          begin
-            Info.Json := nil; // we expected the precision to be enough
-            exit;
-          end;
-          // it may be a double value, but we didn't allow them -> store as text
-          J := Info.Value;
-          repeat
-            inc(J);
-          until not (jcDigitFloatChar in JSON_CHARS[J^]); // -+.eE0..9
-          Info.ValueLen := J - Info.Value;
-          J := GotoNextNotSpace(J);
-          Info.EndOfObject := J^;
-          if J^ <> #0 then
-            inc(J);
-          Info.Json := J;
-          goto astext;
-        end;
-        // we parsed a full number as variant
-endobj: Info.ValueLen := J - Info.Value;
-        while J^ in [#1 .. ' '] do
-          inc(J);
-        Info.EndOfObject := J^;
-        if J^ <> #0 then
-          inc(J);
-        Info.Json := J;
-        exit;
-      end;
-    jtDoubleQuote:
-      begin
-        Info.Json := J;
-        if (Options <> nil) and
-           (dvoJsonObjectParseWithinString in Options^) then
-        begin
-          Info.GetJsonField;
-          J := Info.Value;
-          wasParsedWithinString := true;
-        end
-        else
-        begin
-          // parse string/numerical values (or true/false/null constants)
-parse:    Info.GetJsonField;
-parsed:   if Info.WasString or
-             not GetVariantFromNotStringJson(Info.Value, V.Data, AllowDouble) then
-          begin
-astext:     V.VType := varString;
-            V.VAny := nil; // avoid GPF below
-            FastSetString(RawUtf8(V.VAny), Info.Value, Info.Valuelen);
-          end;
-          exit;
-        end;
-      end;
-    jtNullFirstChar:
-      if (PInteger(J)^ = NULL_LOW) and
-         (jcEndOfJsonValueField in JSON_CHARS[J[4]]) then // #0#10#13 ,}]
-      begin
-        Info.Value := J;
-        V.VType := varNull;
-        inc(J, 4);
-        goto endobj;
-      end;
-    jtFalseFirstChar:
-      if (PInteger(J + 1)^ = FALSE_LOW2) and
-         (jcEndOfJsonValueField in JSON_CHARS[J[5]]) then // #0#10#13 ,}]
-      begin
-        Info.Value := J;
-        V.VType := varBoolean;
-        V.VInteger := ord(false);
-        inc(J, 5);
-        goto endobj;
-      end;
-    jtTrueFirstChar:
-      if (PInteger(J)^ = TRUE_LOW) and
-         (jcEndOfJsonValueField in JSON_CHARS[J[4]]) then // #0#10#13 ,}]
-      begin
-        Info.Value := J;
-        V.VType := varBoolean;
-        V.VInteger := ord(true);
-        inc(J, 4);
-        goto endobj;
-      end;
-  end;
-  // if we reach here, input Json may be some complex value
-  if Options = nil then
-  begin
-    Info.Json := nil;
-    exit; // clearly invalid basic JSON
-  end;
-  if not (dvoJsonParseDoNotTryCustomVariants in Options^) then
-  begin
-    // first call TryJsonToVariant() overriden method for any complex content
-    t := pointer(SynVariantTryJsonTypes);
-    if t <> nil then
-    begin
-      n := PDALen(PAnsiChar(t) - _DALEN)^ + _DAOFF; // call all TryJsonToVariant()
-      repeat
-        J2 := J;
-        // currently, only implemented by mormot.db.nosql.bson BsonVariantType
-        if t^.TryJsonToVariant(J2, Value, @EndOfObject2) then
-        begin
-          if not wasParsedWithinString then
-          begin
-            Info.EndOfObject := EndOfObject2;
-            Info.Json := J2;
-          end;
-          exit;
-        end;
-        dec(n);
-        if n = 0 then
-          break;
-        inc(t);
-      until false;
-    end;
-  end;
-  if J^ in ['{', '['] then
-  begin
-    // default Json parsing and conversion to TDocVariant instance
-    J := TDocVariantData(Value).InitJsonInPlace(J, Options^, @EndOfObject2);
-    if J = nil then
-    begin
-      TDocVariantData(Value).ClearFast;
-      Info.Json := nil;
-      exit; // error parsing
-    end;
-    if not wasParsedWithinString then
-    begin
-      Info.EndOfObject := EndOfObject2;
-      Info.Json := J;
-    end;
-  end
-  else // back to simple variant types
-    if wasParsedWithinString then
-      goto parsed
-    else
-    begin
-      Info.Json := J;
-      goto parse;
-    end;
+  {%H-}parser.Init(Options);
+  parser.ParseVariant(Value, Info, AllowDouble);
 end;
 
 function TextToVariantNumberTypeNoDouble(Json: PUtf8Char): cardinal;
@@ -11948,8 +12323,9 @@ begin
 end;
 
 procedure TextToVariant(const aValue: RawUtf8; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 begin
+  VarClear(aDest); // "out variant" may be buggy on some compilers
   try
     if GetVariantFromNotStringJson(pointer(aValue), TVarData(aDest), AllowVarDouble) then
       exit;
@@ -11959,8 +12335,9 @@ begin
 end;
 
 procedure TextBufferToVariant(aValue: PUtf8Char; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 begin
+  VarClear(aDest); // "out variant" may be buggy on some compilers
   try
     if GetVariantFromNotStringJson(aValue, TVarData(aDest), AllowVarDouble) then
       exit;
@@ -11969,7 +12346,7 @@ begin
   RawUtf8ToVariant(aValue, StrLen(aValue), aDest);
 end;
 
-function GetNextItemToVariant(var P: PUtf8Char; out Value: Variant;
+function GetNextItemToVariant(var P: PUtf8Char; var Value: Variant;
   Sep: AnsiChar; AllowDouble: boolean): boolean;
 var
   temp: RawUtf8;
@@ -12003,7 +12380,6 @@ begin
     end
     else if dvoAllowDoubleValue in TryCustomVariants^ then
       AllowDouble := true;
-  // handle simple text or numerical values
   VarClear(Value);
   // try any numerical or true/false/null value
   if wasString or
@@ -12214,6 +12590,7 @@ type
   protected
     fValue: PDocVariantData;
     fValueOwned: TVarData;
+    procedure CopyFrom(const dv: TDocVariantData);
   public
     constructor CreateOwned;
     constructor CreateCopy(const dv: TDocVariantData); reintroduce;
@@ -12225,6 +12602,7 @@ type
     function Kind: TDocVariantKind;
     function Model: TDocVariantModel;
     function Len: integer;
+    function Capacity: integer;
     procedure ToJson(W: TJsonWriter; Options: TTextWriterWriteObjectOptions); override;
     function Value: PDocVariantData;
     function AsList: IDocList;
@@ -12280,12 +12658,15 @@ type
     function Insert(position: integer; const value: RawUtf8): integer; overload;
     function ObjectsDicts: IDocDicts;
     function Pop(position: integer): variant;
-    function PopItem(out value: variant; position: integer): boolean; overload;
+    function PopItem(var value: variant; position: integer): boolean; overload;
     function PopItem(out value: IDocDict; position: integer): boolean; overload;
     function Del(position: integer): boolean;
+    function DeleteRange(position, count: PtrInt): PtrInt;
+    function DeleteSeveral(const positions: array of integer): PtrInt;
     function Reduce(const keys: array of RawUtf8): IDocList;
     function Remove(const value: variant): integer; overload;
     function Remove(const value: RawUtf8; caseinsens: boolean): integer; overload;
+    function RemoveAll(const value: variant; caseinsens: boolean): integer;
     procedure Reverse;
     procedure Sort(reverse: boolean; compare: TVariantCompare);
     procedure SortByKeyValue(const key: RawUtf8; reverse: boolean;
@@ -12361,7 +12742,7 @@ type
     function Exists(const key: RawUtf8): boolean;
     function Pop(const key: RawUtf8): variant; overload;
     function Pop(const key: RawUtf8; const default: variant): variant; overload;
-    function PopItem(out key: RawUtf8; out value: variant; position: integer): boolean;
+    function PopItem(var key: RawUtf8; var value: variant; position: integer): boolean;
     function Reduce(const keys: array of RawUtf8): IDocDict;
     function SetDefault(const key: RawUtf8): variant; overload;
     function SetDefault(const key: RawUtf8; const default: variant): variant; overload;
@@ -12375,6 +12756,7 @@ type
     {$ifdef HASIMPLICITOPERATOR}
     function GetV(const key: RawUtf8): TDocValue;
     function GetEnumerator: TDocDictEnumerator;
+    function Items: TDocDictEnumerator;
     function Keys: TDocKeyEnumerator;
     function Values: TDocValueEnumerator;
     {$endif HASIMPLICITOPERATOR}
@@ -12869,16 +13251,21 @@ begin
     cardinal(PWord(opt)^ + 1 shl ord(added)) shl 16; // VType+VOptions
 end;
 
-constructor TDocAny.CreateCopy(const dv: TDocVariantData);
-begin
-  fValue := @fValueOwned; // new arrays, but byref values
-  TSynVarData(fValueOwned).VType := TSynVarData(dv).VType; // VType+VOptions
+procedure TDocAny.CopyFrom(const dv: TDocVariantData);
+begin // new arrays (as expected by the setters), but byref values
   if dv.Count = 0 then
     exit;
   if dv.VName <> nil then
     DynArrayCopy(@fValue^.VName, @dv.VName, TypeInfo(TRawUtf8DynArray), @dv.Count);
   DynArrayCopy(@fValue^.VValue, @dv.VValue, TypeInfo(TVariantDynArray), @dv.Count);
-  TDocVariantData(fValueOwned).VCount := dv.Count;
+  fValue^.VCount := dv.Count;
+end;
+
+constructor TDocAny.CreateCopy(const dv: TDocVariantData);
+begin
+  fValue := @fValueOwned;
+  TSynVarData(fValueOwned).VType := TSynVarData(dv).VType; // VType+VOptions
+  CopyFrom(dv);
 end;
 
 constructor TDocAny.CreateByRef(dv: PDocVariantData);
@@ -12907,6 +13294,11 @@ end;
 function TDocAny.Len: integer;
 begin
   result := fValue^.VCount;
+end;
+
+function TDocAny.Capacity: integer;
+begin
+  result := fValue^.Capacity;
 end;
 
 procedure TDocAny.ToJson(W: TJsonWriter; Options: TTextWriterWriteObjectOptions);
@@ -12997,7 +13389,7 @@ begin
   if ndx >= n then
     EDocList.RaiseUtf8('Index % out of range (len=%)', [position, n]);
   result := @fValue^.VValue[ndx];
-  // setters should not call EnsureUnique() because is done in constructor
+  // setters should not call EnsureUnique() because is done by CopyFrom()
 end;
 
 function TDocList.GetItem(position: integer): variant;
@@ -13203,7 +13595,10 @@ end;
 procedure TDocList.Extend(const value: IDocList);
 begin
   if value <> nil then
-    fValue^.AddFrom(value.Value^);
+    if fValue^.VCount = 0 then
+      CopyFrom(value.Value^) // AddFrom() would share the values
+    else
+      fValue^.AddFrom(value.Value^);
 end;
 
 procedure TDocList.Extend(const value: array of const);
@@ -13278,7 +13673,7 @@ begin
     EDocList.RaiseUtf8('Pop index % out of range', [position]);
 end;
 
-function TDocList.PopItem(out value: variant; position: integer): boolean;
+function TDocList.PopItem(var value: variant; position: integer): boolean;
 begin
   result := fValue^.Extract(position, value);
 end;
@@ -13302,6 +13697,16 @@ begin
   result := fValue^.Delete(position);
 end;
 
+function TDocList.DeleteRange(position, count: PtrInt): PtrInt;
+begin
+  result := fValue^.DeleteRange(position, count);
+end;
+
+function TDocList.DeleteSeveral(const positions: array of integer): PtrInt;
+begin
+  result := fValue^.DeleteSeveral(pointer(@positions[0]), length(positions));
+end;
+
 function TDocList.Reduce(const keys: array of RawUtf8): IDocList;
 begin
   result := DocList(Model);
@@ -13320,6 +13725,11 @@ begin
   result := Index(value, caseinsens, 0);
   if result >= 0 then
     fValue^.Delete(result);
+end;
+
+function TDocList.RemoveAll(const value: variant; caseinsens: boolean): integer;
+begin
+  result := fValue^.DeleteByValue(value, caseinsens);
 end;
 
 procedure TDocList.Reverse;
@@ -13487,6 +13897,7 @@ end;
 
 procedure TDocDict.FromJson(var context: TJsonParserContext);
 begin
+  fSorted := nil;
   JL_IDocAny(context, fValue, jtObjectStart);
 end;
 
@@ -13834,7 +14245,7 @@ begin
     result := default;
 end;
 
-function TDocDict.PopItem(out key: RawUtf8; out value: variant;
+function TDocDict.PopItem(var key: RawUtf8; var value: variant;
   position: integer): boolean;
 begin
   result := fValue^.Extract(position, value, @key);
@@ -13878,13 +14289,18 @@ end;
 
 procedure TDocDict.Update(const keyvalues: array of const);
 begin
+  fSorted := nil;
   fValue^.Update(keyvalues);
 end;
 
 procedure TDocDict.Update(const source: IDocDict; addonlymissing: boolean);
 begin
+  fSorted := nil;
   if source <> nil then
-    fValue^.AddOrUpdateFrom(source.Value^, addonlymissing);
+    if fValue^.VCount = 0 then
+      CopyFrom(source.Value^) // AddOrUpdateFrom() would share the values
+    else
+      fValue^.AddOrUpdateFrom(source.Value^, addonlymissing);
 end;
 
 procedure TDocDict.Merge(const key: RawUtf8; const value: variant);
@@ -13895,6 +14311,7 @@ end;
 
 procedure TDocDict.Merge(const source: IDocDict);
 begin // MergeObject() work with fPathDelim=#0
+  fSorted := nil;
   if source <> nil then
     fValue^.MergeObject(PVariant(source.Value)^, fPathDelim);
 end;
@@ -13919,6 +14336,11 @@ begin
   result.Curr.Key.V := pointer(fValue^.VName);
   dec(result.Curr.Value.V); // for the first MoveNext
   dec(result.Curr.Key.V);
+end;
+
+function TDocDict.Items: TDocDictEnumerator;
+begin
+  result := GetEnumerator;
 end;
 
 function TDocDict.Keys: TDocKeyEnumerator;

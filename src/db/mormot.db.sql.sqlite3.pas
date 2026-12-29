@@ -105,8 +105,9 @@ type
     // - the caller should free the instance after use
     function NewStatement: TSqlDBStatement; override;
     /// begin a Transaction for this connection
-    // - current implementation do not support nested transaction with those
-    // methods: exception will be raised in such case
+    // - raises ESqlDBException if the associated SQLite3 database already
+    // has an active transaction, even if started by another connection,
+    // or if a previous logical transaction has not been finalized
     procedure StartTransaction; override;
     /// commit changes of a Transaction for this connection
     // - StartTransaction method must have been called before
@@ -464,6 +465,14 @@ begin
   try
     fDB.Lock;
     try
+      // TransactionBegin would roll back any pending changes
+      if fDB.TransactionActive then
+        ESqlDBException.RaiseUtf8(
+          '%.StartTransaction: transaction already active', [self]);
+      // inherited has incremented the count, even after an automatic rollback
+      if fTransactionCount <> 1 then
+        ESqlDBException.RaiseUtf8(
+          '%.StartTransaction: previous transaction not finalized', [self]);
       fDB.TransactionBegin;
     finally
       fDB.UnLock;
@@ -686,7 +695,7 @@ begin
     exit; // execution done in Step()
   if fShouldLogSQL then
     SqlLogBegin(sllSQL);
-  fDB.Lock;
+  fDB.LockAndFlushCache; // the TSqlDataBase JSON cache may be shared
   try
     // INSERT/UPDATE/DELETE (i.e. not SELECT) -> try to execute directly now
     repeat // Execute all steps of the first statement
@@ -776,7 +785,10 @@ begin
     //fStatement.Reset;
   end;
   try
-    fDB.Lock;
+    if fCurrentRow = 0 then
+      fDB.Lock(fSql) // the first step does all writes, e.g. with RETURNING
+    else
+      fDB.Lock;
     try
       result := fStatement.Step = SQLITE_ROW;
     finally
@@ -810,7 +822,9 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddProp(sqlite3.column_name(fStatement.Request, col)); // '"ColumnName":'
+    W.AddDirect('"');
+    W.AddJsonEscape(sqlite3.column_name(fStatement.Request, col));
+    W.AddDirect('"', ':'); // add '"ColumnName":'
     fStatement.FieldToJson(W,
       sqlite3.column_value(fStatement.Request, col), dsfForceBlobAsNull in fFlags);
     W.AddComma;

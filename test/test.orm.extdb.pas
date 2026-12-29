@@ -29,11 +29,17 @@ uses
   mormot.db.sql,
   mormot.db.sql.sqlite3,
   mormot.db.sql.oledb,
+  {$ifdef USEIBX}
+  mormot.db.sql.ibx,
+  {$endif USEIBX}
   mormot.db.nosql.bson,
+  mormot.db.raw.odbc,
   mormot.db.raw.sqlite3,
   mormot.db.raw.sqlite3.static,
+  mormot.db.raw.postgres,
   mormot.db.raw.duckdb,
   mormot.db.sql.duckdb,
+  mormot.db.sql.postgres,
   mormot.db.proxy,
   mormot.orm.base,
   mormot.orm.core,
@@ -50,6 +56,9 @@ uses
   mormot.rest.sqlite3,
   mormot.rest.http.server,
   mormot.rest.http.client,
+  {$ifdef FPC}
+  mormot.db.rad.ui.sql, // assume we have this unit on FPC
+  {$endif FPC}
   test.core.base,
   test.core.data,
   test.orm.sqlite3;
@@ -66,6 +75,10 @@ type
   protected
     fExternalModel: TOrmModel;
     fPeopleData: TOrmTable;
+    {$ifdef USEIBX}
+    procedure FailIbxRollback(Sender: TSqlDBConnection;
+      Event: TOnSqlDBProcessEvent);
+    {$endif USEIBX}
     /// regular Engine*() from another thread during a BATCH of this thread
     procedure BatchFromOtherThread(Sender: TObject);
     /// test an external DuckDB database via direct REST calls
@@ -89,6 +102,10 @@ type
     procedure NextIDSelectMaxFailure;
     /// SharedTransaction() when the actual Commit fails
     procedure SharedTransactionCommitFailure;
+    /// NewStatementPrepared() cache after a connection lost without Disconnect
+    procedure StatementCacheLostConnection;
+    /// split an external BATCH DELETE and clear the associated references
+    procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
     // - i.e. a RESTful direct access to an external DB
     procedure ExternalRecords;
@@ -190,9 +207,15 @@ uses
 {$endif OSWINDOWS}
 
 type
+  TSqlDBConnectionHook = class(TSqlDBConnection);
+
   // class hooks to access DMBS property for TTestExternalDatabase.AutoAdaptSQL
   TSqlDBConnectionPropertiesHook = class(TSqlDBConnectionProperties);
+  TSqlDBPostgresStatementHook = class(TSqlDBPostgresStatement);
   TRestStorageExternalHook = class(TRestStorageExternal);
+  {$ifdef FPC}
+  TSqlDataSetHook = class(TSqlDataSet); // PSReset is called by a provider
+  {$endif FPC}
 
   // a connection whose NewStatement always fails - as TSqlDBZeosConnection
   // does when its implicit Connect raises (e.g. database server unreachable)
@@ -202,6 +225,33 @@ type
   end;
 
   TSqlDBSQLite3ConnectionPropertiesNoStatement = class(TSqlDBSQLite3ConnectionProperties)
+  public
+    function NewConnection: TSqlDBConnection; override;
+  end;
+
+  // a connection which can be "lost" without any Disconnect, as e.g. when
+  // TSqlDBZeosConnection is closed by the driver after "server has gone away",
+  // and counting its statements to detect any reuse from the cache
+  TSqlDBSQLite3ConnectionLost = class(TSqlDBSQLite3Connection)
+  protected
+    procedure CacheChanged(Sender: TObject);
+  public
+    Lost: boolean;
+    Created, Destroyed, PublishedRefCount, BoundIDs: integer;
+    procedure WatchCachePublication;
+    function IsConnected: boolean; override;
+    function NewStatement: TSqlDBStatement; override;
+  end;
+
+  TSqlDBSQLite3StatementCounted = class(TSqlDBSQLite3Statement)
+  public
+    Num: integer; // 1,2,3... in creation order
+    procedure BindArray(Param: integer; ParamType: TSqlDBFieldType;
+      const Values: TRawUtf8DynArray; ValuesCount: integer); override;
+    destructor Destroy; override;
+  end;
+
+  TSqlDBSQLite3ConnectionPropertiesLost = class(TSqlDBSQLite3ConnectionProperties)
   public
     function NewConnection: TSqlDBConnection; override;
   end;
@@ -230,7 +280,7 @@ begin
   Done := true;
 end;
 
-function TSqlDBSQLite3ConnectionNoStatement.NewStatement: TSqlDBStatement;
+function TSqlDBSQLite3ConnectionNoStatement.{%H-}NewStatement: TSqlDBStatement;
 begin
   raise ESynLogSilent.Create('NewStatement failed');
 end;
@@ -238,6 +288,66 @@ end;
 function TSqlDBSQLite3ConnectionPropertiesNoStatement.NewConnection: TSqlDBConnection;
 begin
   result := TSqlDBSQLite3ConnectionNoStatement.Create(self);
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.WatchCachePublication;
+begin
+  PublishedRefCount := -1;
+  fCache.OnChange := CacheChanged;
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.CacheChanged(Sender: TObject);
+var
+  cache: TRawUtf8List;
+begin
+  cache := TRawUtf8List(Sender);
+  if cache.Count <> 0 then
+    PublishedRefCount :=
+      TSqlDBStatement(cache.Objects[cache.Count - 1]).RefCount;
+end;
+
+function TSqlDBSQLite3ConnectionLost.IsConnected: boolean;
+begin
+  result := not Lost and
+            inherited IsConnected;
+end;
+
+function TSqlDBSQLite3ConnectionLost.NewStatement: TSqlDBStatement;
+begin
+  Lost := false; // as TSqlDBZeosConnection.NewStatement reconnects
+  inc(Created);
+  result := TSqlDBSQLite3StatementCounted.Create(self);
+  TSqlDBSQLite3StatementCounted(result).Num := Created;
+end;
+
+procedure TSqlDBSQLite3StatementCounted.BindArray(Param: integer;
+  ParamType: TSqlDBFieldType; const Values: TRawUtf8DynArray; ValuesCount: integer);
+var
+  i: integer;
+begin
+  // emulate array binding of a single DELETE parameter on SQLite3
+  inherited BindArray(Param, ParamType, Values, ValuesCount);
+  inc(TSqlDBSQLite3ConnectionLost(Connection).BoundIDs, ValuesCount);
+  for i := 0 to ValuesCount - 1 do
+  begin
+    if i <> 0 then
+    begin
+      ExecutePrepared;
+      Reset;
+    end;
+    Bind(Param, GetInt64(pointer(Values[i])));
+  end;
+end;
+
+destructor TSqlDBSQLite3StatementCounted.Destroy;
+begin
+  inc(TSqlDBSQLite3ConnectionLost(Connection).Destroyed);
+  inherited Destroy;
+end;
+
+function TSqlDBSQLite3ConnectionPropertiesLost.NewConnection: TSqlDBConnection;
+begin
+  result := TSqlDBSQLite3ConnectionLost.Create(self);
 end;
 
 
@@ -258,8 +368,36 @@ var
   def: TSqlDBDefinition;
   Server: TRestServer;
   Ext: TRestStorageExternalHook;
+  Stmt: TSqlDBPostgresStatementHook;
   v: TRawUtf8DynArray;
   i: PtrInt;
+
+  procedure TestOdbcTime;
+  var
+    stamp: SQL_TIMESTAMP_STRUCT;
+    size: SqlLen;
+
+    procedure TestOne(kind: SqlSmallint; ms: boolean; const expected: RawUtf8);
+    var
+      tmp: TTemp32;
+      len: integer;
+    begin
+      len := stamp.ToIso8601(@tmp, kind, ms);
+      FastSetString(s, @tmp, len);
+      CheckEqual(s, expected);
+    end;
+
+  begin
+    stamp.From(EncodeDate(2024, 2, 29) + EncodeTime(9, 15, 30, 678), size);
+    TestOne(SQL_TYPE_DATE, false, '"2024-02-29"');
+    TestOne(SQL_TYPE_TIME, false, '"T09:15:30"');
+    TestOne(SQL_TYPE_TIME, true, '"T09:15:30.678"');
+    TestOne(SQL_TYPE_TIMESTAMP, false, '"2024-02-29T09:15:30"');
+    TestOne(SQL_TYPE_TIMESTAMP, true, '"2024-02-29T09:15:30.678"');
+    stamp.From(EncodeDate(2024, 2, 29), size); // midnight
+    TestOne(SQL_TYPE_TIME, false, '"T00:00:00"');
+    TestOne(SQL_TYPE_TIMESTAMP, false, '"2024-02-29"');
+  end;
 
   procedure Test(aDbms: TSqlDBDefinition; AdaptShouldWork: boolean;
     const SQLExpected: RawUtf8 = '');
@@ -274,6 +412,18 @@ var
           not AdaptShouldWork, SQLExpected + #13#10 + SQL);
   end;
 
+  procedure TestByteVariant;
+  var
+    rows: ISqlDBRows;
+    v: variant;
+  begin
+    v := 123456;
+    v := byte(12); // only the first byte of the previous integer is overwritten
+    rows := Props.Execute('select ?', [v]);
+    Check(rows.Step);
+    CheckEqual(rows.ColumnInt(0), 12, 'varByte');
+  end;
+
   procedure Test2(const Orig, Expected: RawUtf8);
   var
     db: TSqlDBDefinition;
@@ -283,7 +433,20 @@ var
       Test(db, true, Expected);
   end;
 
+  procedure TestBytea(const Expected: RawByteString);
+  var
+    bin: RawByteString;
+    n: integer;
+  begin
+    for n := 1 to 2 do // the same column could be read several times
+    begin
+      ByteaToBin(pointer(UniqueRawUtf8(s)), length(s), bin);
+      Check(bin = Expected, 'bytea');
+    end;
+  end;
+
 begin
+  TestOdbcTime;
   CheckEqual(ReplaceParamsByNames('', s), 0);
   CheckEqual(s, '');
   CheckEqual(ReplaceParamsByNames('toto titi', s), 0);
@@ -389,6 +552,12 @@ begin
   Check(PosEx(':IE', s) <> 0);
   Check(PosEx(':IF', s) = 0);
   CheckHash(s, $B2377655, 'excludes :IF :OF');
+  s := '\x61005c5C'; // default hexadecimal output of PostgreSQL 9.0+
+  TestBytea('a'#0'\\');
+  s := 'a\000\\\134'; // former escape output
+  TestBytea('a'#0'\\');
+  s := '\x';
+  TestBytea('');
   checkequal(BoundArrayToJsonArray(TRawUtf8DynArrayFrom([])), '');
   checkequal(BoundArrayToJsonArray(TRawUtf8DynArrayFrom(['1'])), '{1}');
   checkequal(BoundArrayToJsonArray(TRawUtf8DynArrayFrom(['''1'''])), '{"1"}');
@@ -414,6 +583,12 @@ begin
   s := '["a","''","c"]';
   Check(JsonArrayToBoundArray(UniqueRawUtf8(s), ftUtf8, ' ', false, v));
   CheckEqual(RawUtf8ArrayToCsv(v), '''a'','''''''',''c''');
+  s := '[null,"","null"]';
+  Check(JsonArrayToBoundArray(UniqueRawUtf8(s), ftUtf8, ' ', false, v));
+  CheckEqual(RawUtf8ArrayToCsv(v), 'null,'''',''null''');
+  s := '["2012-05-04T03:02:01",null]';
+  Check(JsonArrayToBoundArray(UniqueRawUtf8(s), ftDate, 'T', false, v));
+  CheckEqual(RawUtf8ArrayToCsv(v), '''2012-05-04T03:02:01'',null');
 
   Check(TSqlDBConnectionProperties.IsSQLKeyword(dUnknown, 'SELEct'));
   Check(not TSqlDBConnectionProperties.IsSQLKeyword(dUnknown, 'toto'));
@@ -442,6 +617,7 @@ begin
     Props := TSqlDBSQLite3ConnectionProperties.Create(
       SQLITE_MEMORY_DATABASE_NAME, '', '', '');
     try
+      TestByteVariant;
       OrmMapExternal(fExternalModel, TOrmPeopleExt, Props,
         'SampleRecord').MapField('LastChange', 'Changed');
       Ext := TRestStorageExternalHook.Create(
@@ -560,6 +736,20 @@ begin
         Test(dSQLite, false);
       finally
         Ext.Free;
+      end;
+      // PostgreSQL arrays have no \n \t \u.... as JSON - no server needed here
+      TSqlDBConnectionPropertiesHook(Props).fBatchSendingAbilities := [cCreate];
+      Stmt := TSqlDBPostgresStatementHook.Create(Props.MainConnection);
+      try
+        s := '["a","b",null]';
+        Stmt.BindArrayJson(1, ftUtf8, s, 3);
+        CheckEqual(RawUtf8(Stmt.fParams[0].VData), '{"a","b",null}');
+        s := '["a\nb","\u0041","C:\\new","\"",null]';
+        Stmt.BindArrayJson(1, ftUtf8, s, 5);
+        CheckEqual(BoundArrayToJsonArray(Stmt.fParams[0].VArray),
+          '{"a'#10'b","A","C:\\new","\"",null}');
+      finally
+        Stmt.Free;
       end;
     finally
       Props.Free;
@@ -882,6 +1072,40 @@ var
   i, n: integer;
   ids: array[0..3] of TID;
   res: TIDDynArray;
+  bak: boolean;
+
+  procedure TestReconnect;
+  const
+    SQL = 'select 1 from rdb$database';
+  var
+    conn: TSqlDBZeosConnection;
+    st: ISqlDBStatement;
+    direct: boolean;
+  begin
+    conn := Props.ThreadSafeConnection as TSqlDBZeosConnection;
+    conn.ClearStatementCache;
+    for direct := false to true do
+    begin
+      st := conn.NewStatementPrepared(SQL, true, true);
+      Check(scOnClient in st.Instance.Cache, 'Zeos cached');
+      conn.Database.Close; // driver closes without mORMot Disconnect
+      Check(not conn.Connected, 'Zeos driver closed');
+      if direct then
+        conn.Connect
+      else
+        with conn.NewStatement do
+          Free;
+      Check(conn.Connected, 'Zeos reconnected');
+      Check(not (scOnClient in st.Instance.Cache), 'Zeos stale cache cleared');
+      st := nil; // old statement may no longer be executable
+      st := conn.NewStatementPrepared(SQL, true, true);
+      st.ExecutePrepared;
+      Check(st.Step, 'Zeos fresh statement');
+      CheckEqual(st.ColumnInt(0), 1, 'Zeos fresh value');
+      st := nil;
+    end;
+  end;
+
 begin
   if not FileExists(FIREBIRDEMBEDDEDDLL) then
     exit;
@@ -900,7 +1124,13 @@ begin
         Server := TRestServerDB.Create(Model, SQLITE_MEMORY_DATABASE_NAME);
         try
           Server.CreateMissingTables;
-          Http := TRestHttpServer.Create(HTTP_DEFAULTPORT, Server);
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+          try
+            Http := TRestHttpServer.Create(HTTP_DEFAULTPORT, Server);
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+          end;
           Client := TRestHttpClient.Create('localhost', HTTP_DEFAULTPORT,
             TOrmModel.Create(Model));
           Client.Model.Owner := Client;
@@ -966,6 +1196,7 @@ begin
             Client.Free;
             Http.Free;
           end;
+          TestReconnect; // no more concurrent HTTP requests
         finally
           Server.Free;
         end;
@@ -1065,6 +1296,76 @@ procedure TTestExternalDatabase._SynDBRemote;
 var
   Props: TSqlDBConnectionProperties;
 
+  {$ifdef FPC}
+  procedure DoDataSet(proxy: TSqlDBConnectionProperties);
+  var
+    ds: TSqlDataSet;
+    long: string;
+
+    procedure Reopen(const sql, expected: string; size: integer);
+    begin
+      ds.Close;
+      ds.CommandText := sql;
+      ds.Open;
+      Check(ds.Fields[0].AsString = expected);
+      CheckEqual(ds.Fields[0].Size, size);
+    end;
+
+  begin
+    ds := TSqlDataSet.Create(nil);
+    try
+      ds.Connection := proxy;
+      // the size of a text is computed from the rows, and never reduced
+      Reopen('select ''Ada'' as Name', 'Ada', 3);
+      Reopen('select ''Evariste'' as Name', 'Evariste', 8);
+      Reopen('select ''Ada'' as Name', 'Ada', 8);
+      Reopen('select FirstName as Name from People where ID<0', '', 8);
+      Reopen('select 7 as Name', '7', 0);
+      long := StringOfChar('a', 70000);
+      Reopen('select ''' + long + ''' as Name', long, length(long));
+      // a custom size is not modified
+      ds.Close;
+      ds.FieldDefs.Items[0].Size := 5;
+      Reopen('select ''Ada'' as Name', 'Ada', 5);
+      Reopen('select ''Evariste'' as Name', 'Evari', 5);
+      Reopen('select ''Paris'' as City', 'Paris', 5);
+      ds.Close;
+      ds.FieldDefs.Clear;
+      with ds.FieldDefs.AddFieldDef do
+      begin
+        Name := 'City';
+        Size := 5; // the size which was computed just above
+      end;
+      Reopen('select ''Lisbon'' as City', 'Lisbo', 5);
+      // a memo field remains a memo
+      Reopen('select FirstName as Name from People where ID<0', '', 0);
+      Reopen('select ''Ada'' as Name', 'Ada', 0);
+      // the size of a number is not a custom size
+      Reopen('select 7 as City', '7', 0);
+      Reopen('select ''Paris'' as City', 'Paris', 5);
+      // IgnoreColumnDataSize=true forces a memo
+      Reopen('select ''Ada'' as Name', 'Ada', 3);
+      ds.Close;
+      ds.CommandText := '';
+      ds.From(proxy.Execute('select ''Evariste'' as Name', []).Instance,
+        {maxrows=}0, {ignorecolumndatasize=}true);
+      ds.Open;
+      Check(ds.Fields[0].AsString = 'Evariste');
+      CheckEqual(ds.Fields[0].Size, 0);
+      Reopen('select ''Ada'' as Name', 'Ada', 0);
+      // TClientDataSet.Refresh expects the previous sizes
+      Reopen('select ''Paris'' as City', 'Paris', 5);
+      TSqlDataSetHook(ds).PSReset;
+      Reopen('select ''Lisbon'' as City', 'Lisbo', 5);
+      Reopen('select 7 as City', '7', 5);
+      ds.KeepFieldDefs := false;
+      Reopen('select ''Lisbon'' as City', 'Lisbon', 6);
+    finally
+      ds.Free;
+    end;
+  end;
+  {$endif FPC}
+
   procedure DoTest(proxy: TSqlDBConnectionProperties; msg: PUtf8Char);
 
     procedure DoTests;
@@ -1079,6 +1380,8 @@ var
       fields, expected: TSqlDBColumnDefineDynArray;
       f, e: ^TSqlDBColumnDefine;
       json: RawUtf8;
+      csv: TRawByteStringStream;
+      tab: boolean;
       stmt: ISqlDBStatement;
 
       procedure DoInsert;
@@ -1092,6 +1395,128 @@ var
             'New Last', i + 1400, 1519]) = 1);
       end;
 
+      procedure CheckBinary(const expected: double);
+      var
+        bin: TRawByteStringStream;
+        rows: TSqlDBProxyStatementRandomAccess;
+      begin
+        bin := TRawByteStringStream.Create;
+        try
+          proxy.Execute('select 7 as Price union all select ?', [19.95]).
+            FetchAllToBinary(bin);
+          rows := TSqlDBProxyStatementRandomAccess.Create(
+            pointer(bin.DataString), length(bin.DataString));
+          try
+            Check(rows.GotoRow(1));
+            CheckSame(rows.ColumnDouble(0), expected);
+          finally
+            rows.Free;
+          end;
+        finally
+          bin.Free;
+        end;
+      end;
+
+      procedure DoExpressions;
+      const
+        SQL = 'select 7 as Price,null as Total,1.25 as Note,''a'' as Name,' +
+          'null as Void union all select 19.95,12.5,''-'',''bcd'',null ' +
+          'union all select 1,2,3,''ef'',null';
+      var
+        res: ISqlDBRows;
+        {$ifdef FPC}
+        ds: TBinaryDataSet;
+        query: TSqlDataSet;
+        max: integer;
+
+        procedure Reopen(keep: boolean; const sql, field, value: string);
+        begin
+          query.Close;
+          query.KeepFieldDefs := keep; // true for TClientDataSet.Refresh
+          query.CommandText := sql;
+          query.Open;
+          Check(query.FieldByName('Note').ClassNameIs(field));
+          Check(query.FieldByName('Note').AsString = value);
+        end;
+        {$endif FPC}
+
+      begin
+        // by default, all values of an expression have the type of the first row
+        CheckBinary(19);
+        // the option of the server does not change the content sent to a client
+        Props.PreserveRowColumnTypes := true;
+        if proxy <> Props then
+          CheckBinary(19);
+        Props.PreserveRowColumnTypes := false;
+        // PreserveRowColumnTypes=true keeps the type of each value
+        proxy.PreserveRowColumnTypes := true;
+        CheckBinary(19.95);
+        res := proxy.Execute(SQL, []);
+        CheckEqual(TrimU(res.FetchAllAsJson({expand=}true)),
+          '[{"Price":7,"Total":null,"Note":1.25,"Name":"a","Void":null},' +
+          '{"Price":19.95,"Total":12.5,"Note":"-","Name":"bcd","Void":null},' +
+          '{"Price":1,"Total":2,"Note":3,"Name":"ef","Void":null}]');
+        // same for the columns after an expression
+        proxy.ThreadSafeConnection.StartTransaction;
+        proxy.ExecuteNoResult(
+          'create table Rate (Value decimal(12,6),Day date)', []);
+        proxy.ExecuteNoResult(
+          'insert into Rate values (1,null),(1.234567,null)', []);
+        res := proxy.Execute('select ''a'' as Name,Value from Rate', []);
+        Check(res.Step and
+              res.Step);
+        CheckSame(res.ColumnDouble(1), 1.234567);
+        res := nil;
+        {$ifdef FPC}
+        for max := 2 to 3 do
+        begin
+          res := proxy.Execute(SQL, []);
+          Check(res.Step); // the first row is also part of the dataset
+          ds := ToDataSet(nil, res, max);
+          try
+            CheckEqual(ds.RecordCount, max);
+            CheckSame(ds.Fields[0].AsFloat, 7);
+            Check(ds.Fields[1].IsNull);
+            Check(ds.Fields[2].AsString = '1.25');
+            CheckEqual(ds.Fields[3].Size, 3);
+            Check(ds.Fields[4].IsNull);
+            ds.Next;
+            CheckSame(ds.Fields[0].AsFloat, 19.95);
+            CheckSame(ds.Fields[1].AsFloat, 12.5);
+            Check(ds.Fields[2].AsString = '-');
+          finally
+            ds.Free;
+          end;
+        end;
+        // the type of a column depends on the current rows
+        query := TSqlDataSet.Create(nil);
+        try
+          query.Connection := proxy;
+          Reopen(false, SQL, 'TWideStringField', '1.25');
+          Reopen(true, 'select 8 as Note', 'TWideStringField', '8');
+          Reopen(false, 'select 8 as Note', 'TLargeintField', '8');
+          Reopen(true, 'select null as Note', 'TLargeintField', '');
+          Reopen(true, 'select 2.0 as Note', 'TFloatField', '2');
+          Reopen(true, 'select 8 as Note', 'TFloatField', '8');
+          Reopen(false, 'select x''61'' as Note', 'TBlobField', 'a');
+          Reopen(true, 'select null as Note', 'TBlobField', '');
+          // there may be no row
+          Reopen(false, 'select ''a'' as Name,Value as Note from Rate ' +
+            'where Value=1', 'TLargeintField', '1');
+          Reopen(true, 'select ''a'' as Name,Value as Note from Rate ' +
+            'where Value=0', 'TLargeintField', '');
+          Reopen(false, 'select Day as Note from Rate', 'TDateTimeField', '');
+          Reopen(true, 'select Day as Note from Rate where Value=0',
+            'TDateTimeField', '');
+        finally
+          query.Free;
+        end;
+        {$endif FPC}
+        proxy.ThreadSafeConnection.Rollback;
+        proxy.PreserveRowColumnTypes := false;
+        CheckBinary(19); // the cached statements do not keep this option
+      end;
+
       function DoCount: integer;
       var
         res: ISqlDBRows;
@@ -1103,6 +1528,8 @@ var
         res.ReleaseRows;
       end;
 
+    const
+      SQL_ESCAPED_NAME = 'select 12 as "24"" screen"';
     var
       log: ISynLog;
     begin
@@ -1159,6 +1586,22 @@ var
        'niqueConstraint":false},{"IndexName":"IndexADestsSource","TypeDesc":"BTRE' +
        'E","Filter":"","KeyColumns":"Source","IncludedColumns":"","IsUnique":fals' +
        'e,"IsPrimaryKey":false,"IsUniqueConstraint":false}]');
+      // CSV export should double the inner quotes, and escape nothing else
+      csv := TRawByteStringStream.Create;
+      try
+        for tab := false to true do
+        begin
+          res := proxy.Execute(
+            'select 1 as ID,? as "24"" screen"', ['c:\dir'#10'"']);
+          CheckEqual(res.Instance.FetchAllToCsvValues(
+            csv, tab, ',', {bom=}false), 1);
+        end;
+        CheckEqual(csv.DataString,
+          '"ID","24"" screen"'#13#10'1,"c:\dir'#10'"""'#13#10 +
+          'ID'#9'24" screen'#13#10'1'#9'c:\dir'#10'"'#13#10, 'csv');
+      finally
+        csv.Free;
+      end;
       // the same statement instance should be executable several times
       stmt := proxy.NewThreadSafeStatementPrepared(
         'select count(*) from People where YearOfDeath=?', true, true);
@@ -1171,6 +1614,7 @@ var
         stmt.Instance.Reset;
       end;
       stmt := nil;
+      DoExpressions; // have no column type with SQLite3
       proxy.ExecuteNoResult('delete from people where ID>=?', [50000]);
       res := proxy.Execute('select * from People where YearOfDeath=?', [1519]);
       Check(res <> nil);
@@ -1210,6 +1654,12 @@ var
         Check(v^.I['id'] > 0);
         CheckEqual(v^.I['YearOfDeath'], 1519);
       end;
+      if proxy <> Props then // direct SQLite3 access does not use AddColumn()
+      begin
+        res := proxy.Execute('select 1 as ID,2 as "",3 as ""', []);
+        CheckEqual(TrimU(res.FetchAllAsJson({expand=}true)),
+          '[{"ID":1,"col_2":2,"col_3":3}]', 'unnamed');
+      end;
       SetLength(IDs, 50);
       FillIncreasing(pointer(IDs), 50000, length(IDs));
       proxy.ThreadSafeConnection.StartTransaction;
@@ -1223,14 +1673,58 @@ var
       CheckEqual(n1, n + length(IDs));
       proxy.ExecuteNoResult('delete from people where ID>=?', [50000]);
       CheckEqual(DoCount, n);
+      // column names may need some JSON escape, e.g. SELECT max("Unit Price")
+      res := proxy.Execute(SQL_ESCAPED_NAME, []);
+      CheckEqual(TrimU(res.FetchAllAsJson({expand=}true)),
+        '[{"24\" screen":12}]');
+      res := proxy.Execute(SQL_ESCAPED_NAME, []);
+      CheckEqual(TrimU(res.FetchAllAsJson({expand=}false)),
+        '{"fieldCount":1,"values":["24\" screen",12],"rowCount":1}');
+      stmt := proxy.NewThreadSafeStatementPrepared(
+        SQL_ESCAPED_NAME, true, true);
+      stmt.ExecutePrepared;
+      CheckEqual(stmt.StepAsJson, '{"24\" screen":12}');
+      stmt := nil;
     end;
 
   begin
     try
       DoTests;
+      {$ifdef FPC}
+      DoDataSet(proxy);
+      {$endif FPC}
     finally
       if proxy <> Props then
         proxy.Free;
+    end;
+  end;
+
+  procedure TestCopyRows;
+  var
+    source, dest: TSqlDBSQLite3ConnectionProperties;
+    rows: ISqlDBRows;
+  begin
+    source := TSqlDBSQLite3ConnectionProperties.Create(
+      SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+    dest := TSqlDBSQLite3ConnectionProperties.Create(
+      SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+    try
+      // SQLite3 stores 80 as INTEGER and 19.95 as REAL in a DECIMAL column
+      source.ExecuteNoResult(
+        'create table Invoice(Amount decimal(12,2),Note text)', []);
+      source.ExecuteNoResult(
+        'insert into Invoice values (80,null),(19.95,''paid'')', []);
+      dest.MainConnection.Connect;
+      rows := source.Execute('select Amount,Note from Invoice', []);
+      CheckEqual(dest.MainConnection.NewTableFromRows(
+        'Copy', rows.Instance, {withintransaction=}true), 2);
+      rows := dest.Execute('select Amount,Note from Copy', []);
+      CheckEqual(TrimU(rows.FetchAllAsJson({expand=}true)),
+        '[{"Amount":80,"Note":null},{"Amount":19.95,"Note":"paid"}]');
+      rows := nil;
+    finally
+      dest.Free;
+      source.Free;
     end;
   end;
 
@@ -1241,6 +1735,7 @@ const
 begin
   Run(BatchFromOtherThread, self, 'BatchFromOtherThread', true, false);
   Run(ExternalDuckDB, self, 'External DuckDB', true, false);
+  TestCopyRows;
   Props := TSqlDBSQLite3ConnectionProperties.Create('test.db3', '', '', '');
   try
     DoTest(Props, 'raw Props');
@@ -1331,20 +1826,253 @@ begin
   end;
 end;
 
+{$ifdef USEIBX}
+procedure TTestExternalDatabase.FailIbxRollback(Sender: TSqlDBConnection;
+  Event: TOnSqlDBProcessEvent);
+begin
+  // inherited Rollback has decremented the count before this notification
+  if Event = speRollback then
+    ESqlDBException.RaiseU('forced IBX rollback failure');
+end;
+{$endif USEIBX}
+
 procedure TTestExternalDatabase.SharedTransactionCommitFailure;
+
+  procedure CheckStartTransaction(owner: TSqlDBSQLite3Connection);
+  var
+    other: TSqlDBSQLite3ConnectionProperties;
+    c: TSqlDBSQLite3Connection;
+    db: TSqlDataBase;
+    saved: boolean;
+    rows: Int64;
+
+    procedure CheckRejected(aConn: TSqlDBConnection);
+    var
+      rejected: boolean;
+    begin
+      rejected := false;
+      try
+        aConn.StartTransaction;
+      except
+        on ESqlDBException do
+          rejected := true;
+      end;
+      Check(rejected, 'second BEGIN');
+    end;
+
+  begin
+    db := owner.DB;
+    other := TSqlDBSQLite3ConnectionProperties.Create(db);
+    try
+      c := other.MainConnection as TSqlDBSQLite3Connection;
+      c.Connect;
+      Check(c.DB = db);
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (10)');
+      // neither connection may discard the pending insert
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        CheckRejected(owner);
+        CheckRejected(c);
+        Check(other.SharedTransaction(2, transBegin) = nil, 'shared BEGIN');
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      CheckEqual(owner.TransactionCount, 1);
+      CheckEqual(c.TransactionCount, 0);
+      Check(db.TransactionActive);
+      owner.Commit;
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 1, 'first insert committed');
+      // retry the same session and nest via SharedTransaction
+      Check(other.SharedTransaction(2, transBegin) = c, 'retry');
+      Check(other.SharedTransaction(2, transBegin) = c, 'nested');
+      other.ExecuteNoResult('INSERT INTO p VALUES (20)', []);
+      Check(other.SharedTransaction(2, transCommitWithException) = c);
+      CheckEqual(c.TransactionCount, 1);
+      Check(db.TransactionActive);
+      Check(other.SharedTransaction(2, transRollback) = c);
+      CheckEqual(c.TransactionCount, 0);
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 1, 'second insert rolled back');
+      // SQLite may roll back on its own, leaving the logical count set
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (30)');
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          db.Execute('INSERT OR ROLLBACK INTO p VALUES (10)');
+          Check(false, 'OR ROLLBACK should raise');
+        except
+          on ESqlite3Exception do
+            Check(not db.TransactionActive, 'SQLite automatic rollback');
+        end;
+        CheckEqual(owner.TransactionCount, 1, 'stale logical transaction');
+        CheckRejected(owner);
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      CheckEqual(owner.TransactionCount, 1);
+      Check(not db.TransactionActive);
+      owner.Rollback; // finalize the logical transaction
+      CheckEqual(owner.TransactionCount, 0);
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (30)');
+      owner.Commit;
+      CheckEqual(owner.TransactionCount, 0);
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 2, 'BEGIN after logical rollback');
+    finally
+      other.Free;
+    end;
+  end;
+
+  procedure CheckSharedCache;
+  const
+    SQL = 'select Qty from Stock';
+  var
+    db: TSqlDataBase;
+    other: TSqlDBSQLite3ConnectionProperties;
+    rows: ISqlDBRows;
+  begin
+    db := TSqlDataBase.Create(SQLITE_MEMORY_DATABASE_NAME);
+    try
+      db.UseCache := true;
+      db.ExecuteAll('create table Stock(Qty integer);' +
+        'insert into Stock values (12)');
+      other := TSqlDBSQLite3ConnectionProperties.Create(db);
+      try
+        CheckEqual(TrimU(db.ExecuteJson(SQL, true)), '[{"Qty":12}]');
+        CheckEqual(other.ExecuteNoResult('update Stock set Qty=Qty-?', [3]), 1);
+        CheckEqual(TrimU(db.ExecuteJson(SQL, true)), '[{"Qty":9}]', 'update');
+        if sqlite3.VersionNumber >= 3035000000 then // RETURNING since 3.35
+        begin
+          rows := other.Execute(
+            'update Stock set Qty=Qty+? returning Qty', [10]);
+          Check(rows.Step);
+          CheckEqual(rows.ColumnInt(0), 19);
+          rows := nil;
+          CheckEqual(TrimU(db.ExecuteJson(SQL, true)),
+            '[{"Qty":19}]', 'returning');
+        end;
+      finally
+        other.Free;
+      end;
+    finally
+      db.Free;
+    end;
+  end;
+
 var
   props: TSqlDBSQLite3ConnectionProperties;
   conn: TSqlDBConnection;
   raised: boolean;
 
-  function Count(const table: RawUtf8): integer;
+  function Count(db: TSqlDBConnectionProperties; const table: RawUtf8): integer;
   begin
-    with props.Execute(FormatUtf8('select count(*) from %', [table]), []) do
+    with db.Execute(FormatUtf8('select count(*) from %', [table]), []) do
     begin
       CheckUtf8(Step, table);
       result := ColumnInt(0);
     end;
   end;
+
+  {$ifdef USEIBX}
+  procedure CheckIbxCurrency(db: TSqlDBConnectionProperties);
+  begin
+    with db.Execute('select cast(0.125 as numeric(4,4)) as a,' +
+      'cast(-100.0625 as decimal(9,4)) as b,' +
+      'cast(2.125 as decimal(18,4)) as c,' +
+      'cast(1.25 as decimal(9,2)) as d from rdb$database', []) do
+      if Check(Step) then
+      begin
+        Check(ColumnCurrency(0) = 0.125, 'NUMERIC(4,4)');
+        Check(ColumnCurrency(1) = -100.0625, 'DECIMAL(9,4)');
+        Check(ColumnCurrency(2) = 2.125, 'DECIMAL(18,4)');
+        Check(ColumnCurrency(3) = 1.25, 'DECIMAL(9,2)');
+      end;
+  end;
+
+  // Requires FBIntf and the embedded Firebird engine.
+  procedure CheckIbx;
+  var
+    db: TSqlDBIbxConnectionProperties;
+    c: TSqlDBIbxConnection;
+    fn: TFileName;
+    saved: boolean;
+  begin
+    fn := TemporaryFileName(GetCurrentDir);
+    db := TSqlDBIbxConnectionProperties.Create('', StringToUtf8(fn), '', '');
+    try
+      db.ExecuteNoResult('create table items(id integer primary key)', []);
+      c := db.MainConnection as TSqlDBIbxConnection;
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (1)', []);
+      c.Commit;
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (2)', []);
+      c.Rollback;
+      CheckEqual(c.TransactionCount, 0);
+      Check(not c.Transaction.InTransaction, 'IBX rollback');
+      c.Disconnect;
+      CheckEqual(Count(db, 'items'), 1, 'IBX after reconnect');
+      // a live transaction must not be committed just because its count is 0
+      Check(c.RollbackOnDisconnect);
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (3)', []);
+      TSqlDBConnectionHook(c).fTransactionCount := 0;
+      c.Disconnect;
+      CheckEqual(Count(db, 'items'), 1, 'IBX disconnect rollback');
+      // simulate a failure in inherited Rollback, including on disconnect
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (4)', []);
+      c.OnProcess := FailIbxRollback;
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          c.Rollback;
+          Check(false, 'IBX rollback should raise');
+        except
+          on ESqlDBException do
+            CheckEqual(c.TransactionCount, 1, 'IBX failed rollback counter');
+        end;
+        Check(c.Transaction.InTransaction);
+        try
+          c.Disconnect;
+          Check(false, 'IBX disconnect should raise');
+        except
+          on ESqlDBException do
+            CheckEqual(c.TransactionCount, 0, 'IBX disconnect counter');
+        end;
+      finally
+        c.OnProcess := nil;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      Check(not c.IsConnected, 'IBX detached after failed rollback');
+      CheckEqual(Count(db, 'items'), 1, 'IBX failed rollback not committed');
+      // keep explicitly configured commit-on-disconnect behavior
+      c.RollbackOnDisconnect := false;
+      try
+        c.StartTransaction;
+        db.ExecuteNoResult('insert into items values (5)', []);
+        c.Disconnect;
+        CheckEqual(Count(db, 'items'), 2, 'IBX disconnect commit');
+      finally
+        c.RollbackOnDisconnect := true;
+      end;
+      CheckIbxCurrency(db);
+    finally
+      db.Free;
+      DeleteFile(fn);
+    end;
+  end;
+  {$endif USEIBX}
 
 begin
   // a failed COMMIT (here a SQLite3 deferred foreign key) left the connection
@@ -1366,11 +2094,12 @@ begin
       Check(props.SharedTransaction(1, transCommitWithoutException) = nil, 'commit');
       CheckEqual(conn.TransactionCount, 0, 'counter');
       Check(not TSqlDBSQLite3Connection(conn).DB.TransactionActive, 'rolled back');
-      CheckEqual(Count('c'), 0, 'row rolled back');
+      CheckEqual(Count(props, 'c'), 0, 'row rolled back');
       // another transaction counted on the same connection is kept as such
       conn := props.SharedTransaction(1, transBegin);
       Check(conn <> nil, 'begin 2');
-      conn.StartTransaction;
+      // simulate a second counted level without issuing another SQLite3 BEGIN
+      inc(TSqlDBConnectionHook(conn).fTransactionCount);
       props.ExecuteNoResult('INSERT INTO p VALUES (1)', []);
       props.ExecuteNoResult('INSERT INTO c VALUES (999)', []);
       Check(props.SharedTransaction(1, transCommitWithoutException) = nil, 'commit 2');
@@ -1378,7 +2107,7 @@ begin
       Check(TSqlDBSQLite3Connection(conn).DB.TransactionActive, 'left to its owner');
       conn.Rollback;
       CheckEqual(conn.TransactionCount, 0, 'counter 2');
-      CheckEqual(Count('p'), 0, 'owner rolled back');
+      CheckEqual(Count(props, 'p'), 0, 'owner rolled back');
       // with exception: same cleaning, and the error is propagated
       conn := props.SharedTransaction(1, transBegin);
       props.ExecuteNoResult('INSERT INTO c VALUES (999)', []);
@@ -1398,9 +2127,81 @@ begin
     Check(props.SharedTransaction(1, transBegin) <> nil, 'begin again');
     Check(props.SharedTransaction(1, transRollback) <> nil, 'rollback');
     CheckEqual(conn.TransactionCount, 0, 'counter 4');
+    CheckStartTransaction(TSqlDBSQLite3Connection(conn));
   finally
     props.Free;
     DeleteFile('sharedtx.db3');
+  end;
+  // SynDB writes should flush the JSON cache of a shared TSqlDataBase
+  CheckSharedCache;
+  {$ifdef USEIBX}
+  CheckIbx;
+  {$endif USEIBX}
+end;
+
+procedure TTestExternalDatabase.StatementCacheLostConnection;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  conn: TSqlDBSQLite3ConnectionLost;
+  held: ISqlDBStatement;
+  reconnect: boolean;
+
+  function Run(const sql: RawUtf8; value: integer): integer; // returns Num
+  var
+    st: ISqlDBStatement;
+  begin
+    st := conn.NewStatementPrepared(sql, true, true);
+    st.Bind(1, value);
+    st.ExecutePrepared;
+    Check(st.Step, 'step');
+    CheckEqual(st.ColumnInt(0), value, sql);
+    result := TSqlDBSQLite3StatementCounted(st.Instance).Num;
+  end;
+
+begin
+  // when the connection was lost without any Disconnect (e.g. Zeos closes
+  // it on "server has gone away"), the cached statements were reused once
+  // NewStatement reconnected this instance: with Zeos, their parameters
+  // positions were cleared, so "select ?" was executed as "5select ?"
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    for reconnect := false to true do
+    begin
+      props.ReconnectAfterConnectionError := reconnect;
+      conn := props.NewConnection as TSqlDBSQLite3ConnectionLost;
+      try
+        conn.Connect;
+        CheckEqual(Run('select ?', 1), 1, 'prepared');
+        CheckEqual(Run('select ?', 2), 1, 'cached');
+        conn.Lost := true;
+        CheckEqual(Run('select ?', 3), 2, 'not reused after lost');
+        CheckEqual(conn.Destroyed, 1, 'lost statement released');
+        CheckEqual(Run('select ?', 4), 2, 'new statement cached');
+        // a statement still in use when the connection is lost
+        held := conn.NewStatementPrepared('select ?+1', true, true);
+        CheckEqual(conn.Created, 3, 'held');
+        conn.Lost := true;
+        CheckEqual(Run('select ?', 5), 4, 'not reused after lost 2');
+        CheckEqual(conn.Destroyed, 2, 'held not released');
+        held.Bind(1, 10);
+        held.ExecutePrepared;
+        Check(held.Step, 'held step');
+        CheckEqual(held.ColumnInt(0), 11, 'held value');
+        held := nil;
+        CheckEqual(conn.Destroyed, 3, 'held released by its owner');
+        // AddObject() notifies before the cache acquires its own reference:
+        // the caller must already hold one to prevent concurrent reuse/free.
+        conn.WatchCachePublication;
+        CheckEqual(Run('select ?*1', 6), 5, 'published');
+        Check(conn.PublishedRefCount > 0, 'caller reference before publication');
+      finally
+        held := nil;
+        conn.Free;
+      end;
+    end;
+  finally
+    props.Free;
   end;
 end;
 
@@ -1459,6 +2260,64 @@ begin
     end;
   finally
     model.Free;
+  end;
+end;
+
+procedure TTestExternalDatabase.BatchDelete;
+var
+  props: TSqlDBConnectionProperties;
+  model: TOrmModel;
+  server: TRestServerDB;
+  link: TOrmTestJoin;
+  batch: TRestBatch;
+  res: TIDDynArray;
+  i: integer;
+begin
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  model := TOrmModel.Create([TOrmPeopleExt, TOrmTestJoin]);
+  try
+    TSqlDBConnectionPropertiesHook(props).fBatchSendingAbilities := [cDelete];
+    props.BatchMaxSentAtOnce := 3;
+    OrmMapExternal(model, TOrmPeopleExt, props, 'BatchPeople');
+    server := TRestServerDB.Create(model, SQLITE_MEMORY_DATABASE_NAME);
+    try
+      server.Server.CreateMissingTables;
+      link := TOrmTestJoin.Create;
+      try
+        for i := 1 to 6 do
+        begin
+          props.ExecuteNoResult('insert into BatchPeople (ID) values (?)', [i]);
+          link.IDValue := 0;
+          link.People := TOrmPeopleExt(i);
+          CheckEqual(server.Orm.Add(link, true), i);
+        end;
+        batch := TRestBatch.Create(server.Orm, TOrmPeopleExt, 1000);
+        try
+          for i := 1 to 5 do
+            CheckEqual(batch.Delete(i), i - 1);
+          CheckEqual(server.Orm.BatchSend(batch, res), HTTP_SUCCESS);
+        finally
+          batch.Free;
+        end;
+        CheckEqual(TSqlDBSQLite3ConnectionLost(props.MainConnection).BoundIDs, 5);
+        CheckEqual(server.Orm.TableRowCount(TOrmPeopleExt), 1);
+        for i := 1 to 5 do
+        begin
+          Check(server.Orm.Retrieve(i, link));
+          CheckEqual(link.People.ID, 0);
+        end;
+        Check(server.Orm.Retrieve(6, link));
+        CheckEqual(link.People.ID, 6);
+      finally
+        link.Free;
+      end;
+    finally
+      server.Free;
+    end;
+  finally
+    model.Free;
+    props.Free;
   end;
 end;
 
@@ -1633,6 +2492,7 @@ const
 {$endif NOSQLITE3STATIC}
 
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // tests expects remote access
   DeleteFile('testpass.db3');
   Model := TOrmModel.Create([TOrmPeople]);
   try
@@ -2100,11 +2960,14 @@ begin
           Check(RJoin.FillTable.FieldType(0) = oftInteger);
           Check(RJoin.FillTable.FieldType(3) = oftUTF8Text);
           CheckEqual(RJoin.ID, BatchIDJoined[i]);
-          Check(PtrUInt(RJoin.People) > 1000);
-          CheckEqual(GetInteger(pointer(RJoin.Name)), RJoin.People.ID);
-          CheckEqual(length(RJoin.People.Value), 2);
-          Check(RJoin.People.Value[0] = 'text');
-          Check(RJoin.People.Value[1] = RJoin.People.YearOfDeath);
+          if Check(Assigned(RJoin.People)) then
+          begin
+            Check(PtrUInt(RJoin.People) > 1000);
+            CheckEqual(GetInteger(pointer(RJoin.Name)), RJoin.People.ID);
+            CheckEqual(length(RJoin.People.Value), 2);
+            Check(RJoin.People.Value[0] = 'text');
+            Check(RJoin.People.Value[1] = RJoin.People.YearOfDeath);
+          end;
           RJoin.ClearProperties;
           CheckEqual(RJoin.ID, 0);
           CheckEqual(RJoin.People.ID, 0);

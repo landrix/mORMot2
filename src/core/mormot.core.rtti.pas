@@ -920,6 +920,12 @@ type
     // within the SOA (e.g. as DTOs) calling RegisterFromText, and don't rely on
     // this RTTI, since it will be more cross-platform, and more customizable
     function RecordAllFields(out RecSize: PtrInt): TRttiRecordAllFields;
+    /// for rkRecordTypes: retrieve the type and offset of all fields of this
+    // record, e.g. to know how the compiler would store it into registers
+    // - available on all FPC versions, but with no field Name: use instead
+    // RecordAllFields for JSON serialization
+    // - on Delphi, will just redirect to RecordAllFields
+    function RecordFieldsLayout: TRttiRecordAllFields;
     /// for rkDynArray: get the dynamic array standard RTTI of the stored item
     // - returns nil if the item has no managed field
     // - caller should ensure the type is indeed a dynamic array
@@ -2335,6 +2341,7 @@ type
   // - rcfClassMayBeID is set e.g. for TOrm classes, which may be storing
   // not instances but IDs in published properties PtrInt
   // - rcfMultiLineStrings matches ptMultiLineStringTypes and arrays of RawUtf8
+  // - rcfHasOffsetGetProperties for records or classes with direct properties
   TRttiCustomFlag = (
     rcfIsManaged,
     rcfObjArray,
@@ -2354,7 +2361,8 @@ type
     rcfAutoCreateFields,
     rcfDisableStored,
     rcfClassMayBeID,
-    rcfMultiLineStrings);
+    rcfMultiLineStrings,
+    rcfHasOffsetGetProperties);
 
   /// define specific behaviors for a given TypeInfo/PRttIinfo
   // - as stored in TRttiCustom.Flags
@@ -2553,6 +2561,8 @@ type
       const Prefix, Suffix: RawUtf8);
     /// check if Data is nil or all List[] properties are void
     function IsVoid(Data: PAnsiChar): boolean;
+    /// faster IsVoid() if rcfHasOffsetGetProperties is defined
+    function IsVoidDirect(Data: PAnsiChar): boolean;
     /// finalize and fill with zero all properties of this class instance
     // - it will individually fill the properties, not the whole memory
     // as TRttiCustom.FinalizeAndClear would on a record
@@ -3216,7 +3226,8 @@ type
     // e.g. to tune the default mapping made by this method
     function AutoMap: PRttiMap;
     /// map two fields by name
-    // - if any field A or B name is '', this field will be ignored
+    // - if any field A or B name is '', this field will be ignored by ToA/ToB
+    // - replace any previous mapping of those fields, e.g. as made by AutoMap
     // - returns self to continue manual calls to Map() in a fluent interface
     function Map(const A, B: RawUtf8): PRttiMap; overload;
     /// map fields by A,B pairs of names
@@ -6041,7 +6052,10 @@ begin
   if (rc.ValueRtlClass <> vcNone) and
      (rc.ValueIterateCount(@Value) > 0) then
     exit; // e.g. TObjectList.Count or TCollection.Count > 0 = not void
-  result := rc.Props.IsVoid(pointer(Value)); // check object properties
+  if rcfHasOffsetGetProperties in rc.Flags then
+    result := rc.Props.IsVoidDirect(pointer(Value))
+  else
+    result := rc.Props.IsVoid(pointer(Value));
 end;
 
 function IsRecordDefaultOrVoid(Value: pointer; Info: PRttiInfo): boolean;
@@ -6049,7 +6063,13 @@ var
   rc: TRttiCustom;
 begin
   rc := Rtti.RegisterType(Info);
-  result := (rc <> nil) and rc.Props.IsVoid(Value); // check record fields
+  if rc <> nil then
+    if rcfHasOffsetGetProperties in rc.Flags then
+      result := rc.Props.IsVoidDirect(Value)
+    else
+      result := rc.Props.IsVoid(Value)
+  else
+    result := false;
 end;
 
 function SetValueFromExecutableCommandLine(var Value; ValueInfo: PRttiInfo;
@@ -6658,10 +6678,18 @@ function GetRttiInterface(aTypeInfo: PRttiInfo;
   out aDefinition: TRttiInterface): integer;
 var
   getter: TGetRttiInterface;
+  m: PRttiMethod;
+  n: integer;
 begin
   getter := TGetRttiInterface.Create;
   try
-    getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));
+    getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));    
+    m := pointer(getter.Definition.Methods);
+    for n := 1 to getter.MethodCount do 
+    begin // Level was incremented from the farthest ancestor
+      m^.HierarchyLevel := getter.Level - m^.HierarchyLevel;
+      inc(m);
+    end;
     aDefinition := getter.Definition;
   finally
     getter.Free;
@@ -7100,10 +7128,16 @@ end;
 
 function DynArrayNew(Dest: PPointer; Count, ItemSize: PtrInt): pointer;
 begin
-  result := AllocMem(Count * ItemSize +  SizeOf(TDynArrayRec));
-  PDynArrayRec(result)^.refCnt := 1;
-  PDynArrayRec(result)^.length := Count;
-  inc(PDynArrayRec(result));
+  if (Count < 0) or
+     (ItemSize <= 0) then
+    result := nil // paranoid - prefer GPF to wrong allocation
+  else
+  begin
+    result := AllocMem(Count * ItemSize +  SizeOf(TDynArrayRec));
+    PDynArrayRec(result)^.refCnt := 1;
+    PDynArrayRec(result)^.length := Count;
+    inc(PDynArrayRec(result));
+  end;
   Dest^ := result;
 end;
 
@@ -8141,9 +8175,9 @@ end;
 function TRttiCustomProp.GetValueText(Data: pointer): RawUtf8;
 begin
   if (Prop = nil) or
-     (OffsetSet >= 0) then
+     (OffsetGet >= 0) then
     // direct retrieve value from memory (classes and records)
-    Value.ValueGetText(PAnsiChar(Data) + OffsetSet, result)
+    Value.ValueGetText(PAnsiChar(Data) + OffsetGet, result)
   else
     // need a class property getter
     result := Prop.GetValueText(Data);
@@ -8662,7 +8696,7 @@ begin
     SetCase(p^.Name, pointer(p^.fOrigName), length(p^.fOrigName), NewCase);
     if NestedClasses then // recursive change case
       if p^.Value.Props.Count <> 0 then // e.g. class/record
-        p^.Value.Props.NameChangeCase(NewCase, NestedEnums)
+        p^.Value.Props.NameChangeCase(NewCase, NestedClasses, NestedEnums)
       else if p^.Value.ArrayRtti.PropsCount <> 0 then // e.g. TObjArray
         p^.Value.ArrayRtti.Props.NameChangeCase(NewCase, NestedClasses, NestedEnums);
     if NestedEnums and
@@ -8718,7 +8752,7 @@ end;
 function TRttiCustomProps.FromTextPrepare(const PropName: RawUtf8): integer;
 begin
   if PropName = '' then
-    ERttiException.RaiseUtF8('FromTextPrepare: Void property name', []);
+    ERttiException.RaiseU('FromTextPrepare: Void property name');
   if Find(PropName) <> nil then
     ERttiException.RaiseUtf8('Duplicated % property name', [PropName]);
   result := Count;
@@ -8741,7 +8775,8 @@ begin
   CountNonVoid := FromNames(pointer(List), Count, NamesAsJsonArray);
   if Count = 0 then
     exit;
-  result := [rcfHasNestedProperties, rcfHasOffsetSetJsonLoadProperties];
+  result := [rcfHasNestedProperties, rcfHasOffsetSetJsonLoadProperties,
+             rcfHasOffsetGetProperties];
   SetLength(Managed, Count);
   n := 0;
   p := pointer(List);
@@ -8751,11 +8786,13 @@ begin
        (p^.OffsetGet >= 0) then
     begin
       if not Assigned(p^.Value.fCopy) then
-        ERttiException.RaiseUtf8('Paranoid managed Value.Copy', []);
+        ERttiException.RaiseU('Paranoid managed Value.Copy');
       include(result, rcfHasNestedManagedProperties);
       Managed[n] := p;
       inc(n);
     end;
+    if p^.OffsetGet < 0 then
+      exclude(result, rcfHasOffsetGetProperties);
     if (p^.OffsetSet < 0) or
        (not Assigned(p^.Value.fJsonLoad)) then
       exclude(result, rcfHasOffsetSetJsonLoadProperties);
@@ -8907,11 +8944,30 @@ var
   i: integer;
 begin
   p := pointer(List);
-  result := (p = nil) or (Data = nil);
+  result := (p = nil) or
+            (Data = nil);
   if result then
     exit;
   for i := 1 to Count do
     if p^.ValueIsVoid(Data) then
+      inc(p)
+    else
+      exit;
+  result := true;
+end;
+
+function TRttiCustomProps.IsVoidDirect(Data: PAnsiChar): boolean;
+var
+  p: PRttiCustomProp;
+  i: integer;
+begin
+  p := pointer(List);
+  result := (p = nil) or
+            (Data = nil);
+  if result then
+    exit;
+  for i := 1 to Count do
+    if p^.Value.ValueIsVoid(Data + p^.OffsetGet) then
       inc(p)
     else
       exit;
@@ -9244,6 +9300,7 @@ begin // called on Delphi 7/2007 on weak types or from custom text definitions
         if fCache.ValueClass = nil then // should have been set by caller
           ERttiException.RaiseUtf8('%.NoRttiSetAndRegister(ptClass)?', [self]);
         fCache.Size := SizeOf(pointer);
+        fFinalize := @_ObjClear; // only needed for TObject
       end;
   else
     ERttiException.RaiseUtf8('Unexpected %.CreateWithoutRtti(%)',
@@ -9293,6 +9350,7 @@ begin
     else
       ShortStringToAnsi7String(fCache.Info.Name^, fName);
     end;
+  exclude(fFlags, rcfHasOffsetGetProperties);
   fFlags := fFlags + fProps.AdjustAfterAdded;
   if (fArrayRtti <> nil) and
      (rcfIsManaged in fArrayRtti.Flags) then
@@ -9449,12 +9507,12 @@ begin
   else
   case Parser of
     ptCurrency:
-      PInt64(Data)^ := StrToCurr64(pointer(Text)); // no temp Double conversion
+      PInt64(Data)^ := StrToCurr64Exp(pointer(Text)); // no temp Double
     ptRawUtf8:
       PRawUtf8(Data)^ := Text; // very common case
     ptGuid:
       if Text = '' then
-        FillZero(PHash128(@result)^)
+        FillZero(PHash128(Data)^)
       else
         result := RawUtf8ToGuid(Text, PGuid(Data)^);
     else if Cache.Kind = rkFloat then
@@ -9582,7 +9640,8 @@ end;
 procedure TRttiCustom.PropsClear;
 begin
   Props.InternalClear;
-  fFlags := fFlags - [rcfHasNestedProperties, rcfHasNestedManagedProperties];
+  fFlags := fFlags - [rcfHasNestedProperties, rcfHasNestedManagedProperties,
+                      rcfHasOffsetGetProperties];
 end;
 
 function TRttiCustom.PropFindByPath(var Data: pointer; FullName: PUtf8Char;
@@ -9677,9 +9736,9 @@ begin
     exit;
   fCustomNames := nil;
   if (NewCase <> scNoTrim) and
-     (Cache.EnumMin = 0) and
-     ((Kind = rkEnumeration) and (Cache.Size in [1, 2])) or // up to 65536 items
-     ((Kind = rkSet) and (Cache.Size <> 0)) then            // up to 64-bit
+     (((Kind = rkEnumeration) and (Cache.EnumMin = 0) and
+       (Cache.Size in [1, 2])) or // up to 65536 items
+      ((Kind = rkSet) and (Cache.Size <> 0))) then // up to 64-bit
     Cache.EnumInfo.GetEnumNames(fCustomNames, NewCase);
   fCache.EnumCustomText := pointer(fCustomNames);
 end;
@@ -10433,21 +10492,21 @@ const
   _TypeNames: PAnsiChar = // fast brute force search in L1 cache
     #7'RawUtf8'#5'array'#6'TArray'#6'record'#5'TGuid'#6'PtrInt'#7'PtrUInt' +
     #6'string'#7'integer'#8'cardinal'#7'longint'#8'longword'#9'TFileName' +
-    #7'RawBlob'#13'RawByteString'#7'SpiUtf8'#4'byte'#4'word'#7'boolean' +
+    #13'RawByteString'#4'byte'#4'word'#7'boolean' +
     #9'TDateTime'#11'TDateTimeMS'#5'TDate'#6'double'#8'currency'#6'single' +
     #5'Int64'#5'QWord'#7'variant' +
     {$ifdef UNICODE} #13'UnicodeString' {$else} #10'AnsiString' {$endif};
-  _TypeParser: array[0 .. 29] of TRttiParserType = (
+  _TypeParser: array[0 .. 27] of TRttiParserType = (
     ptNone, ptRawUtf8, ptArray, ptArray, ptRecord, ptGuid,
     {$ifdef CPU64} ptInt64, ptQWord, {$else} ptInteger, ptCardinal, {$endif}
     ptString, ptInteger, ptCardinal, ptInteger, ptCardinal, ptString,
-    ptRawByteString, ptRawByteString, ptRawUtf8, ptByte, ptWord, ptBoolean,
+    ptRawByteString, ptByte, ptWord, ptBoolean,
     ptDateTime, ptDateTimeMS, ptDateTime, ptDouble, ptCurrency, ptSingle,
     ptInt64, ptQWord, ptVariant, ptString);
 
 function KnownParserType(Name: PUtf8Char; NameLen: PtrInt): TRttiParserType;
   {$ifdef HASINLINE} inline; {$endif}
-begin
+begin // note: SpiUtf8/RawBlob <> ptRawUtf8/ptRawByteString can't show here
   result := _TypeParser[FindShortStringListNoTrim(@_TypeNames[0],
     pred(high(_TypeParser)), Name, NameLen) + 1]; // most used simple types
 end;
@@ -10739,8 +10798,29 @@ begin
 end;
 
 function TRttiMap.Map(const A, B: RawUtf8): PRttiMap;
+var
+  ndxA, ndxB: PtrInt;
+  p: PRttiCustomProp;
 begin
-  result := _Map(aRtti.Props.FindIndex(A), bRtti.Props.FindIndex(B));
+  ndxA := aRtti.Props.FindIndex(A);
+  ndxB := bRtti.Props.FindIndex(B);
+  if (ndxA >= 0) and
+     ((ndxB >= 0) or
+      (B = '')) then
+  begin
+    p := a2b[ndxA];
+    if p <> nil then // reset the opposite direction, e.g. as set by AutoMap
+      b2a[(PtrUInt(p) - PtrUInt(bRtti.Props.List)) div SizeOf(p^)] := nil;
+  end;
+  if (ndxB >= 0) and
+     ((ndxA >= 0) or
+      (A = '')) then
+  begin
+    p := b2a[ndxB];
+    if p <> nil then
+      a2b[(PtrUInt(p) - PtrUInt(aRtti.Props.List)) div SizeOf(p^)] := nil;
+  end;
+  result := _Map(ndxA, ndxB);
 end;
 
 function TRttiMap.Map(const ABPairs: array of RawUtf8): PRttiMap;

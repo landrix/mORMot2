@@ -175,6 +175,8 @@ const
   HTTP_RANGENOTSATISFIABLE = 416;
   /// HTTP Status Code for "I'm a teapot"
   HTTP_TEAPOT = 418;
+  /// HTTP Status Code for "Misdirected Request"
+  HTTP_MISDIRECTED_REQUEST = 421;
   /// HTTP Status Code for "Unprocessable Content"
   HTTP_UNPROCESSABLE_CONTENT = 422;
   /// HTTP Status Code for "Upgrade Required"
@@ -212,6 +214,9 @@ const
   // - as defined in the corresponding RFC
   // - could be used e.g. with IdemPChar() to retrieve the Content-Type value
   HEADER_CONTENT_TYPE_UPPER = 'CONTENT-TYPE: ';
+
+  /// HTTP header name including the colon, without assuming whitespace
+  HEADER_CONTENT_TYPE_NAME_UPPER = 'CONTENT-TYPE:';
 
   /// HTTP header name for the client IP, in upper case
   // - as defined in our HTTP server classes
@@ -1442,6 +1447,18 @@ type
     // - returns true if any '-name' or '--name' or '/name' do appear
     function Option(const name: array of RawUtf8;
       const description: RawUtf8 = ''): boolean; overload;
+    /// search for a switch with an optional value
+    // - matches either Option(name) or Get(name, value), with a single option
+    // description and the same & shortcut handling as Option()
+    // - value is left unchanged if absent or specified as a plain option
+    // - a non-empty parameter value is accepted only if value is still empty,
+    // e.g. to share a value with ArgU() or other flags
+    // - duplicate switches and unexpected values are reported by DetectUnknown
+    function Flag(const name: RawUtf8; var value: RawUtf8;
+      const description: RawUtf8 = ''): boolean; overload;
+    /// search for one or several switches with an optional shared value
+    function Flag(const name: array of RawUtf8; var value: RawUtf8;
+      const description: RawUtf8 = ''): boolean; overload;
     /// search for "-parametername" and return its RawUtf8 "parametervalue"
     // - returns true if '-name' or '--name' or '/name' do appear with a value
     // - if name contains a & character, will also register the following char,
@@ -2031,6 +2048,9 @@ type
   PWinRegistryKind = ^TWinRegistryKind;
   TWinRegistryKinds = set of TWinRegistryKind;
 
+  /// Delphi for WinARM seems to fail PWideChar constant alignment
+  TWideConst = {$ifdef WINARMDELPHI} SynUnicode {$else} PWideChar {$endif};
+
   /// direct access to the Windows Registry
   // - could be used as alternative to TRegistry, which doesn't behave the same on
   // all Delphi versions, and is enhanced on FPC (e.g. which supports REG_MULTI_SZ)
@@ -2049,7 +2069,7 @@ type
     function ReadOpen(root: TWinRegistryRoot; const keyname: RawUtf8;
       closefirst: boolean = false): boolean;
     /// start low-level read access to a Windows Registry node but not enumerate
-    function ReadOpenValue(root: TWinRegistryRoot; keyname: PWideChar): boolean;
+    function ReadOpenValue(root: TWinRegistryRoot; const keyname: TWideConst): boolean;
     /// start low-level read access to a Windows Registry node after ReadOpen()
     // - overload to ReadOpen(closefirst=true) with Join() keynames concatenation
     function ReadReOpen(root: TWinRegistryRoot; const keynames: array of RawByteString;
@@ -2060,41 +2080,45 @@ type
     // - in respect to Delphi's TRegistry, will properly handle REG_MULTI_SZ
     // (return the first value of the multi-list) - use ReadData() to retrieve
     // all REG_MULTI_SZ values as one blob or ReadStrings() as RawUtf8 array
-    function ReadString(entry: PWideChar; andtrim: boolean = true): RawUtf8;
+    function ReadString(const entry: TWideConst; andtrim: boolean = true): RawUtf8;
     /// read a UTF-8 string from the Windows Registry after ReadOpen()
     // - alternative to ReadString() allowing the key name as UTF-8
     function ReadStringU(const entry: RawUtf8; andtrim: boolean = true): RawUtf8;
     /// read one or several UTF-8 string from the Windows Registry after ReadOpen()
     // - will properly decode REG_MULTI_SZ values, but also plain REG_SZ
-    function ReadStrings(entry: PWideChar; andtrim: boolean = true): TRawUtf8DynArray;
+    function ReadStrings(const entry: TWideConst; andtrim: boolean = true): TRawUtf8DynArray;
     /// read a RTL string from the Windows Registry after ReadOpen()
-    function ReadFileName(entry: PWideChar): TFileName;
+    function ReadFileName(const entry: TWideConst): TFileName;
     /// read a Windows Registry content after ReadOpen()
     // - works with any kind of key, but was designed for REG_BINARY
-    function ReadData(entry: PWideChar): RawByteString;
+    function ReadData(const entry: TWideConst): RawByteString;
     /// read a Windows Registry 32-bit REG_DWORD value after ReadOpen()
-    function ReadDword(entry: PWideChar): cardinal;
+    function ReadDword(const entry: TWideConst): cardinal;
     /// read a Windows Registry 64-bit REG_QWORD value after ReadOpen()
-    function ReadQword(entry: PWideChar): QWord;
+    function ReadQword(const entry: TWideConst): QWord;
     /// read a Windows Registry content as binary buffer after ReadOpen()
     // - just a wrapper around RegQueryValueExW() API call
-    function ReadBuffer(entry: PWideChar; data: pointer; datalen: DWord;
+    function ReadBuffer(const entry: TWideConst; data: pointer; datalen: DWord;
       kind: PWinRegistryKind = nil): boolean;
     /// read a Windows Registry content as binary buffer after ReadOpen()
     // - return true and allocate and fill data.buf/len - caller should make data.Done
-    function ReadTempBuffer(entry: PWideChar; var data: TSynTempBuffer;
+    function ReadTempBuffer(const entry: TWideConst; var data: TSynTempBuffer;
       allowed: TWinRegistryKinds = []; kind: PWinRegistryKind = nil): boolean;
     /// read a Windows Registry content as binary buffer after ReadOpen()
     // - alternative to ReadBuffer() allowing the key name as UTF-8
     function ReadBufferU(const entry: RawUtf8; data: pointer; datalen: DWord): boolean;
     /// read a Windows Registry content as length-specified buffer after ReadOpen()
     // - returns the number of bytes written to Data
-    function ReadMax(entry: PWideChar; data: pointer; maxdatalen: DWord): DWord;
+    function ReadMax(const entry: TWideConst; data: pointer; maxdatalen: DWord): DWord;
     /// retrieve a Windows Registry content size as binary bytes after ReadOpen()
     // - returns -1 if the entry is not found
-    function ReadSize(entry: PWideChar; kind: PWinRegistryKind = nil): integer;
+    function ReadSize(const entry: TWideConst; kind: PWinRegistryKind = nil): integer;
     /// enumeration of all sub-entries names of a Windows Registry key
     function ReadEnumEntries: TRawUtf8DynArray;
+    /// enumeration of all value names of a Windows Registry key
+    // - unlike ReadEnumEntries(), which enumerates subkeys
+    // - returns nil if the key has no values or enumeration failed
+    function ReadEnumValueNames: TRawUtf8DynArray;
   end;
 
 /// rough detection of 'c:\windows' and 'c:\program files' folders
@@ -2116,11 +2140,11 @@ function IsUacVirtualizationEnabled: boolean;
 
 /// quickly retrieve a RTL string/TFileName value (not RawUtf8) from Registry
 // - could be used if TWinRegistry is overkill, e.g. for a single value
-function ReadRegString(Root: TWinRegistryRoot; Path, Value: PWideChar): string;
+function ReadRegString(Root: TWinRegistryRoot; const Path, Value: TWideConst): string;
 
 /// quickly retrieve a 32-bit integer value from Registry
 // - could be used if TWinRegistry is overkill, e.g. for a single value
-function ReadRegDWord(Root: TWinRegistryRoot; Path, Value: PWideChar): cardinal;
+function ReadRegDWord(Root: TWinRegistryRoot; const Path, Value: TWideConst): cardinal;
 
 /// convenient late-binding of any external library function
 // - thread-safe wrapper around LoadLibray + GetProcAddress once over a pointer
@@ -2171,6 +2195,7 @@ const
   ERROR_OLD_WIN_VERSION     = Windows.ERROR_OLD_WIN_VERSION;
   ERROR_IO_PENDING          = Windows.ERROR_IO_PENDING;
   ERROR_OPERATION_ABORTED   = Windows.ERROR_OPERATION_ABORTED;
+  ERROR_NOT_FOUND           = 1168; // not defined in FPC
 
   // see http://msdn.microsoft.com/en-us/library/windows/desktop/aa383770
   ERROR_WINHTTP_TIMEOUT                 = 12002;
@@ -2361,35 +2386,35 @@ type
     /// disable whole ICU library loading and force regular RTL iconv usage
     Disabled: boolean;
     /// Initialize an ICU text converter for a given encoding
-    ucnv_open: function (converterName: PAnsiChar; var err: SizeInt): pointer; cdecl;
+    ucnv_open: function(converterName: PAnsiChar; var err: SizeInt): pointer; cdecl;
     /// finalize the ICU text converter for a given encoding
-    ucnv_close: procedure (converter: pointer); cdecl;
+    ucnv_close: procedure(converter: pointer); cdecl;
     /// reset the ICU text converter for a given encoding
-    ucnv_reset: procedure (converter: pointer); cdecl;
+    ucnv_reset: procedure(converter: pointer); cdecl;
     /// customize the ICU text converter substitute char
-    ucnv_setSubstChars: procedure (converter: pointer;
+    ucnv_setSubstChars: procedure(converter: pointer;
       subChars: PAnsiChar; len: byte; var err: SizeInt); cdecl;
     /// enable the ICU text converter fallback
-    ucnv_setFallback: procedure (cnv: pointer; usesFallback: LongBool); cdecl;
+    ucnv_setFallback: procedure(cnv: pointer; usesFallback: LongBool); cdecl;
     /// ICU text conversion from UTF-16 to a given encoding
-    ucnv_fromUChars: function (cnv: pointer; dest: PAnsiChar; destCapacity: cardinal;
+    ucnv_fromUChars: function(cnv: pointer; dest: PAnsiChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; var err: SizeInt): cardinal; cdecl;
     /// ICU text conversion from a given encoding to UTF-16
-    ucnv_toUChars: function (cnv: pointer; dest: PWideChar; destCapacity: cardinal;
+    ucnv_toUChars: function(cnv: pointer; dest: PWideChar; destCapacity: cardinal;
       src: PAnsiChar; srcLength: cardinal; var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text conversion to uppercase
-    u_strToUpper: function (dest: PWideChar; destCapacity: cardinal;
+    u_strToUpper: function(dest: PWideChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; locale: PAnsiChar;
       var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text conversion to lowercase
-    u_strToLower: function (dest: PWideChar; destCapacity: cardinal;
+    u_strToLower: function(dest: PWideChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; locale: PAnsiChar;
       var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text comparison
-    u_strCompare: function (s1: PWideChar; length1: cardinal;
+    u_strCompare: function(s1: PWideChar; length1: cardinal;
       s2: PWideChar; length2: cardinal; codePointOrder: LongBool): cardinal; cdecl;
     /// ICU UTF-16 text comparison with options, e.g. for case-insensitivity
-    u_strCaseCompare: function (s1: PWideChar; length1: cardinal;
+    u_strCaseCompare: function(s1: PWideChar; length1: cardinal;
       s2: PWideChar; length2: cardinal; options: cardinal;
       var err: SizeInt): cardinal; cdecl;
     /// get the ICU data folder
@@ -2398,6 +2423,10 @@ type
     u_setDataDirectory: procedure(directory: PAnsiChar); cdecl;
     /// initialize the ICU library
     u_init: procedure(var status: SizeInt); cdecl;
+    /// ICU simple (single code point) uppercase mapping
+    u_toupper: function(c: integer): integer; cdecl;
+    /// ICU simple (single code point) lowercase mapping
+    u_tolower: function(c: integer): integer; cdecl;
     /// try to initialize a specific version of the ICU library
     // - first finalize any existing loaded instance
     // - returns true if was successfully loaded and setup
@@ -2511,9 +2540,23 @@ var
   // - this unit will make sd.Done in its finalization section
   sd: TSystemD;
 
+/// a wrapper to the Linux getrandom() syscall
+// - returns false if the kernel is unsupported (before 3.17) or if the
+// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
+// - used e.g. by function FillSystemRandom() if available, since it makes a
+// single syscall, and /dev/urandom may be not available from some chroot
+function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
+
+/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
+// - returns false if the kernel is unsupported (before 2.6.9) or on failure
+function LinuxSetProcessName(const NewName: RawUtf8): boolean;
+
+{$endif OSLINUX}
+
+{$ifdef OSLINUXANDROID}
 /// a wrapper to the Linux eventfd() syscall
 // - returns 0 if the kernel does not support eventfd2 (before 2.6.27) or if the
-// platform is not validated yet (only Linux i386/x86_64/aarch64 by now)
+// platform is not validated yet (only FPC Linux i386/x86_64/aarch64 by now)
 // - returns a file descriptor handle on success, to be eventually closed
 function LinuxEventFD(nonblocking, semaphore: boolean): integer;
 
@@ -2530,19 +2573,7 @@ procedure LinuxEventFDWrite(fd: integer; count: QWord);
 /// wrapper to wait for a eventfd() file read
 // - return true if was notified for reading, or false on timeout
 function LinuxEventFDWait(fd: integer; ms: integer): boolean; inline;
-
-/// a wrapper to the Linux getrandom() syscall
-// - returns false if the kernel is unsupported (before 3.17) or if the
-// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
-// - used e.g. by function FillSystemRandom() if available, since it makes a
-// single syscall, and /dev/urandom may be not available from some chroot
-function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
-
-/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
-// - returns false if the kernel is unsupported (before 2.6.9) or on failure
-function LinuxSetProcessName(const NewName: RawUtf8): boolean;
-
-{$endif OSLINUX}
+{$endif OSLINUXANDROID}
 
 var
   /// allow runtime-binding of complex OS API calls
@@ -2683,6 +2714,11 @@ type
 // - on Win32, reset the FPU flags after load as required with some libraries
 // - consider inheriting TSynLibrary if you want to map a set of API functions
 function LibraryOpen(const LibraryName: TFileName): TLibHandle;
+
+/// return an application-local candidate for a shared library bare name
+// - on Android, use the native module folder, not the writable data folder
+// - if not found, also try the bare name via the system library loader
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
 
 /// raw cross-platform library unloading function
 // - alternative to FreeLibrary() Windows API and FPC RTL
@@ -2826,7 +2862,7 @@ type
   /// some minimal cross-platform error values (maybe merged) as enumerate
   TSystemError = (
     seSuccess,           // No error
-    seInvalidParameter,  // EINVAL, ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, etc.
+    seInvalidParameter,  // EINVAL, ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, etc
     seFileNotFound,      // ENOENT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
     seAlreadyExists,     // EEXIST, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS
     seAccessDenied,      // EACCES, EPERM, ERROR_ACCESS_DENIED
@@ -2834,8 +2870,8 @@ type
     seOutOfMemory,       // ENOMEM, ERROR_NOT_ENOUGH_MEMORY
     seInvalidHandle,     // EBADF, ERROR_INVALID_HANDLE
     sePermissionDenied,  // EPERM, ERROR_WRITE_PROTECT, ERROR_CANNOT_MAKE
-    seBusy,              // EBUSY, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, etc.
-    seIOError,           // EIO, ERROR_READ_FAULT, ERROR_WRITE_FAULT, etc.
+    seBusy,              // EBUSY, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, etc
+    seIOError,           // EIO, ERROR_READ_FAULT, ERROR_WRITE_FAULT, etc
     seDirectoryNotEmpty, // ENOTEMPTY, ERROR_DIR_NOT_EMPTY
     seNameTooLong,       // ENAMETOOLONG, ERROR_FILENAME_EXCED_RANGE
     seNotADirectory,     // ENOTDIR, ERROR_DIRECTORY
@@ -2942,11 +2978,11 @@ function SetSystemTime(utctime: TUnixTime): boolean;
 function GetDesktopWindow: PtrUInt;
   {$ifdef OSWINDOWS} stdcall; {$else} inline; {$endif}
 
-/// returns the curent system code page for AnsiString types
+/// returns the effective code page for plain AnsiString values
 // - as used to initialize CurrentAnsiConvert in mormot.core.unicode unit
-// - calls GetACP() Win32 API value on Delphi, or DefaultSystemCodePage on FPC -
-// i.e. GetSystemCodePage() on POSIX (likely to be CP_UTF8) or the value used
-// by the LCL for its "string" types (also typically be CP_UTF8 even on Windows)
+// - follows the RTL DefaultSystemCodePage, including any override
+// - falls back to GetACP() on Delphi Windows if needed
+// - typically CP_UTF8 on POSIX, or with the Lazarus LCL on Windows
 function Unicode_CodePage: integer;
   {$ifdef FPC} inline; {$endif}
 
@@ -3308,13 +3344,15 @@ function DateTimeToWindowsFileTime(DateTime: TDateTime): integer;
 // - why did Delphi define this slow RTL function as inlined in SysUtils.pas?
 function DeleteFile(const aFileName: TFileName): boolean;
 
-/// redefined here to avoid warning to include "Windows" in uses clause
-// and support FileName longer than MAX_PATH
+/// rename a file or directory, also supporting names longer than MAX_PATH
+// - on Windows, fails if the destination already exists
+// - on POSIX, may replace an existing destination
+// - use ReplaceFile() for portable file replacement semantics
 function RenameFile(const aOld, aNew: TFileName): boolean;
 
-/// same as DeleteFile(aNew) + RenameFile(aOld, aNew)
-// - use MoveFileExW() Windows API in an atomic way, but plain RenameFile() on
-// POSIX since libc __rename() already delete and replace any existing file
+/// atomically move a file over an existing destination, if any
+// - uses MoveFileExW() on Windows, and rename() on POSIX
+// - source and destination should be on the same filesystem
 function ReplaceFile(const aOld, aNew: TFileName): boolean;
 
 /// redefined here to avoid warning to include "Windows" in uses clause
@@ -3606,7 +3644,7 @@ function AppendToFile(const Content: RawUtf8; const FileName: TFileName;
 // - return by default GetSystemPath(spTemp) + 'exename_xxxxxxxx.tmp'
 // - return the first non-existing file name: caller would ensure it is writable
 function TemporaryFileName(FolderName: TFileName = '';
-  ExeName: RawUtf8 = ''): TFileName;
+  ExeName: RawUtf8 = ''; const Ext: TFileName = 'tmp'): TFileName;
 
 /// extract a path from a file name like ExtractFilePath function
 // - but cross-platform, i.e. detect both '\' and '/' on all platforms
@@ -3936,16 +3974,17 @@ type
   TProcessInfo = object
   {$endif USERECORDWITHMETHODS}
   private
-    {$ifdef OSWINDOWS}
+    {$ifndef OSBSDDARWIN}
     fSysPrevIdle, fSysPrevKernel, fSysPrevUser,
     fDiffIdle, fDiffKernel, fDiffUser, fDiffTotal: Int64;
-    {$endif OSWINDOWS}
+    {$endif OSBSDDARWIN}
   public
     /// initialize the system/process resource tracking
     function Init: boolean;
     /// to be called before PerSystem() or PerProcess() iteration
     function Start: boolean;
     /// percent of current Idle/Kernel/User CPU usage for all processes
+    // - on POSIX, returns the values since boot if Start was never called
     function PerSystem(out Idle, Kernel, User: single): boolean;
     /// retrieve CPU and RAM usage for a given process
     function PerProcess(PID: cardinal; Now: PDateTime;
@@ -4069,7 +4108,11 @@ procedure DebuggerBreak;
 
 /// return the time and memory usage information about a given process
 // - under Windows, is a wrapper around GetProcessTimes/GetProcessMemoryInfo
-// - on POSIX, is not implemented yet, and return false
+// - on Linux, will parse /proc/[pid]/stat with WorkKB = RSS and VirtualKB = VSZ
+// - Linux memory values are saturated at High(cardinal) KB
+// - KernelTime and UserTime are in the same unit than RetrieveSystemTimes(),
+// i.e. 100ns on Windows and clock ticks on Linux
+// - on BSD and Mac, is not implemented yet, and return false
 function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
   out WorkKB, VirtualKB: cardinal): boolean;
 
@@ -4077,7 +4120,22 @@ function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
 // - under Windows, is a wrapper around GetSystemTimes() kernel API call
 // - will use /proc/stat on Linux, or kern.cp_time sysctl on BSD
 // - returned KernelTime includes IdleTime, as with GetSystemTimes() WinAPI
+// - on Linux, IdleTime includes iowait and steal (CPU unavailable to the guest),
+// and KernelTime also accounts for irq and softirq; guest is already in user/nice
 function RetrieveSystemTimes(out IdleTime, KernelTime, UserTime: Int64): boolean;
+
+{$ifdef OSLINUXANDROID}
+/// parse the first (aggregate cpu) line of a #0-terminated /proc/stat buffer
+// - same units and semantics as RetrieveSystemTimes(), with zero outputs on error
+function ParseLinuxProcStat(P: PAnsiChar;
+  out IdleTime, KernelTime, UserTime: Int64): boolean;
+
+/// parse fields 14, 15, 23 and 24 of a #0-terminated /proc/[pid]/stat buffer
+// - same units and semantics as RetrieveProcessInfo(), with zero outputs on error
+// - PageSize is the system page size, in bytes
+function ParseLinuxPidStat(P: PAnsiChar; PageSize: cardinal;
+  out KernelTime, UserTime: Int64; out WorkKB, VirtualKB: cardinal): boolean;
+{$endif OSLINUXANDROID}
 
 /// return the system-wide time usage information as 'U:#.## K:#.##' percents
 // - calling RetrieveSystemTimes() on all platforms
@@ -4096,6 +4154,24 @@ procedure RetrieveSysInfoText(var text: ShortString);
 
 /// used by RetrieveSysInfoText() from text = ''
 procedure AppendSysInfo(var text: ShortString);
+
+type
+  /// runtime overrides of mormot.core.fpcx64mm compilation flags
+  // - both units must keep these definitions in sync
+  TFpcMMOption = (
+    mmoNoReportMemoryLeaks,
+    mmoNoReportObjectLeaks,
+    mmoNoFullCleanup);
+  TFpcMMOptions = set of TFpcMMOption;
+  PFpcMMOptions = ^TFpcMMOptions;
+
+/// access the fpcx64mm runtime options without a direct unit dependency
+// - e.g. Include(GetFpcMMOptions^, mmoNoReportMemoryLeaks) before shutdown
+// - on other memory managers, returns a dummy global set with no actual effect
+// - options only disable compiled features and should be changed outside
+// concurrent access, typically at project startup
+// - mmoNoFullCleanup does not prevent cleanup needed for leak reporting
+function GetFpcMMOptions: PFpcMMOptions;
 
 /// retrieve low-level information about current memory usage
 // - as used e.g. by TSynMonitorMemory or GetMemoryInfoText
@@ -4140,16 +4216,15 @@ function GetDiskPartitions: TDiskPartitions;
 // - consider TAesPrng.GetEntropy() from mormot.crypt.core instead
 procedure XorOSEntropy(var e: THash512Rec);
 
-/// low-level function returning some random binary from the Operating System
+/// low-level function returning entropy material from the Operating System
 // - on Windows, calls ProcessPrng() since Windows 8 or fallback to RtlGenRandom()
-// - on POSIX, following "man urandom", only up to 256 bytes (2048-bits) are
-// retrieved from /dev/urandom or /dev/random or Linux 3.17+ getrandom syscall,
-// then any Len > 256 will be padded with "L'Ecuyer" gsl_rng_taus2 - so you
-// may consider that the output Buffer is always filled with randomness
-// - AllowBlocking=false would try /dev/random if /dev/urandom did fail
-// - you should not have to call this low-level procedure, but faster and broader
-// TAesPrng from mormot.crypt.core - also consider the TSystemPrng class or
-// TAesPrng.FillRandomTrusted() wrapper method if you require an audited source
+// - on POSIX, retrieves at most 256 bytes from getrandom() or /dev/urandom,
+// or 16 bytes from /dev/random; any tail is non-cryptographic L'Ecuyer padding
+// - the complete buffer is entropy material, not necessarily CSPRNG output
+// - AllowBlocking=true permits /dev/random if /dev/urandom cannot be opened;
+// even with false, getrandom() or a BSD random device may block at startup
+// - returns false on OS failure, with a non-cryptographic fallback buffer
+// - use TAesPrng.Fill() from mormot.crypt.core for cryptographic random bytes
 // - if you need some entropy source, consider TAesPrng.GetEntropy() instead
 function FillSystemRandom(Buffer: PByteArray; Len: integer; AllowBlocking: boolean): boolean;
 
@@ -4251,8 +4326,9 @@ procedure ConsoleWaitForEnterKey(doCheckSynchronize: boolean = false);
 function ConsoleReadBody: RawByteString;
 
 var
-  /// local RTL wrapper - mormot.core.unicode.pas would inject its own process
+  // local RTL wrappers - mormot.core.unicode.pas would inject its own process
   DoWideCharToUtf8Temp: function(w: PWideChar; wc: PtrInt; var u: TSynTempBuffer): PUtf8Char;
+  DoValidUtf8: function(source: PUtf8Char; len: PtrInt): boolean;
 
 {$ifdef OSWINDOWS}
 
@@ -4339,6 +4415,14 @@ function PosixFileNames(const Folder: TFileName; Recursive: boolean;
 // - Windows does not allow to change the process name at all
 function PosixSetProcessName(const Name: RawUtf8): boolean;
 
+/// change POSIX file permissions, e.g. $1ed for octal 0755
+function PosixFileSetMode(const FileName: TFileName;
+  Mode: cardinal): boolean;
+
+/// check if a POSIX process group with ID > 1 still exists
+// - an inaccessible group is considered to exist
+function PosixProcessGroupExists(GroupID: integer): boolean;
+
 {$ifdef OSLINUXANDROID}
 var
   /// the UID of the current POSIX User retrieved at startup from aux vectors
@@ -4405,6 +4489,9 @@ var
   /// return the RTTI text of a given enumerate as mormot.core.rtti GetEnumName()
   // - this unit defaults to minimal code, but overriden by mormot.core.rtti.pas
   GetEnumNameRtti: function(Info: pointer; Value: integer): PShortString;
+
+/// internal function to be used if mormot.core.text.pas is not available
+procedure UuidToText(const u: TGuid; var result: RawUtf8);
 
 /// direct conversion of a UTF-8 encoded string into a console OEM-encoded string
 // - under Windows, will use GetConsoleOutputCP() codepage, following CP_OEM
@@ -4639,7 +4726,7 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     /// leave an exclusive reentrant lock
     procedure UnLock;
-      {$ifdef HASINLINE} inline; {$endif}
+      {$ifdef HASSAFEINLINE} inline; {$endif}
     /// wait until any Lock in another thread is released
     // - don't wait when called from a the main re-entrant Lock thread
     procedure WaitUnlocked;
@@ -6254,13 +6341,16 @@ function HandleCtrlC(const OnClose: TThreadMethod): boolean;
 /// define a Windows Job with the flags to close associated processes together
 // - warning: parent process should include the CREATE_BREAKAWAY_FROM_JOB flag
 // - will create a new Job with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and
-// JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// (by default) JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// - allowBreakaway=false disables explicit CREATE_BREAKAWAY_FROM_JOB;
+// use both options=false for strict process-tree containment
 // - allowSilentBreakaway=true will set JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 // to avoid any unexpected behavior in sensitive child process (which may not
 // include CREATE_BREAKAWAY_FROM_JOB themselves, e.g. ServiceUI.exe)
 // - you should later call CloseHandle() on the returned handle, if not 0 
 function CreateJobToClose(parentpid: cardinal; const ctxt: ShortString;
-  allowSilentBreakaway: boolean = false): THandle;
+  allowSilentBreakaway: boolean = false;
+  allowBreakaway: boolean = true): THandle;
 
 /// associate a process to a Windows Job created by CreateJobToClose()
 // - is called usually just after CreateJobToClose()
@@ -6442,8 +6532,8 @@ type
   // - roWinCheckSynchronize will call CheckSynchronize() from the main thread
   // - by default, the child stdin and stderr are inherited from the current
   // process: roStdinNull reads stdin from the null device, and roStdinPipe from
-  // TExternalProcess.Write; roStderrMerge redirects stderr to stdout, and
-  // roStderrPipe to TExternalProcess.OnError/ReadErrorAvailable
+  // TExternalProcess.Write; roStderrMerge redirects stderr to stdout, roStderrNull
+  // to the null device, and roStderrPipe to TExternalProcess.OnError/ReadErrorAvailable
   // - RunRedirect() ignores roStdinPipe and roStderrPipe
   TRunOptions = set of (
     roEnvAddExisting,
@@ -6455,6 +6545,7 @@ type
     roStdinNull,
     roStdinPipe,
     roStderrMerge,
+    roStderrNull,
     roStderrPipe);
 
 const
@@ -6475,6 +6566,15 @@ const
 type
   /// the low-level OS API type for executing processes arguments
   TRunArg = {$ifdef OSPOSIX} RawUtf8 {$else} TFileName {$endif};
+
+{$ifdef OSWINDOWS}
+/// quote one Windows process argument as CommandLineToArgvW() expects
+// - escapes double quotes and the preceding or trailing backslashes
+// - AlwaysQuote=true also quotes simple values, e.g. for SCM executable paths
+// - AlwaysQuote=false only quotes empty values or those with space/tab/quote
+// - for native command lines, not escaping for cmd.exe or PowerShell syntax
+function WinQuoteCommandArg(const arg: TRunArg; AlwaysQuote: boolean = true): TRunArg;
+{$endif OSWINDOWS}
 
 /// like SysUtils.ExecuteProcess, but allowing not to wait for the process to finish
 // - optional env value follows 'n1=v1'#0'n2=v2'#0'n3=v3'#0#0 Windows layout
@@ -6575,7 +6675,12 @@ type
   /// the execution state of a TExternalProcess instance
   TExternalProcessState = (epsNotStarted, epsRunning, epsExited, epsFailed);
   TExternalProcessFlag = (fOutputEof, fTerminated, fAborted, fKilling,
-    fThreaded, fZombie, fKeepOutput, fKeepError);
+    fThreaded, fZombie, fKeepOutput, fKeepError,
+    fOutputCallbackFailed, fErrorCallbackFailed);
+
+  /// background output callbacks which raised an exception
+  TExternalProcessCallbackFailure = (epcfOutput, epcfError);
+  TExternalProcessCallbackFailures = set of TExternalProcessCallbackFailure;
 
   /// execute an external process with redirected standard input and output
   // - stdin/stdout/stderr redirection is defined by the Start() options, by
@@ -6594,18 +6699,20 @@ type
   // instance is released - and on Windows, when the current process ends:
   // on Linux, FreeBSD and MacOS, the ended process is then not reaped
   // before this instance is released, so that its process group is kept
+  // - on Windows, Start() fails if roCloseChildren cannot be enforced,
+  // and explicit/silent breakaway from its job is disabled
   // - RunRedirect() is implemented over this class on POSIX, from the calling
   // thread, but still uses RunCommandWin() on Windows
   TExternalProcess = class(TSynPersistent)
   protected
-    fSafe: TLightLock;                // protect fState/fExitCode/fInternalFlags
+    fSafe: TLightLock;                // protect fState/fExitCode
     fOutputSafe: TLightLock;          // protect fOutput/fError
-    fState: TExternalProcessState;               // 8-bit
-    fInternalFlags: set of TExternalProcessFlag; // 8-bit
-    fOptions: TRunOptions;                       // 16-bit
+    fState: TExternalProcessState;    // 8-bit
+    fOptions: TRunOptions;            // 16-bit
     fThreadDone: integer;             // set by the background thread when done
     fPid: cardinal;
     fExitCode: integer;
+    fInternalFlags: cardinal;         // 32-bit atomic bitmask
     // POSIX descriptors are signed, but THandle is unsigned on Delphi POSIX
     {$ifdef OSWINDOWS}
     fStdin, fStdout, fStderr, fWakeUpRead, fWakeUpWrite, fProcess, fJob: THandle;
@@ -6614,9 +6721,12 @@ type
     {$endif OSWINDOWS}
     fOnOutput, fOnError: TOnRedirect;
     fOutput, fError: RawUtf8;
+    fStdinContent: RawByteString;
+    fStdinPosition: PtrInt; // one-based while the pump owns stdin
     fStdinSafe: TOSLightLock;         // Write() may block: use an OS lock
     procedure SetFlag(f: TExternalProcessFlag; v: boolean = true);
     function IsSet(f: TExternalProcessFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     // OS-specific methods
     function DoStart(const cmd: TRunArg; const args: array of TRunArg;
       const env: TRunArg; const wrkdir: TFileName; options: TRunOptions;
@@ -6628,7 +6738,11 @@ type
     procedure DoCloseStdin;
     procedure DoClose;
     procedure DoWakeUp;
+    function DoWriteSome(p: pointer; len: integer): integer;
     // cross-platform methods
+    procedure SetStdinContent(const data: RawByteString);
+    procedure EndStdinContent;
+    function PumpStdin: boolean;
     function StartThread: boolean;
     procedure DoOutput(p: pointer; len: PtrInt; iserror: boolean);
     function WaitExit(endtix: Int64): boolean;
@@ -6696,9 +6810,15 @@ type
     // - returns the exit code, or -1 on timeout
     // - also waits for the end of output, so for any child process which
     // inherited the process stdout or stderr
+    // - see CallbackFailures for any background callback exception
     function WaitFor(waitms: cardinal = INFINITE): integer;
     /// check if the process is still running
     function Running: boolean;
+    /// background callbacks which failed so far (both streams may fail)
+    // - failed callbacks are no longer called, but their pipes are drained
+    // - WaitFor() and ExitCode still report the child process status
+    // - check after WaitFor() has completed to get the final callback status
+    function CallbackFailures: TExternalProcessCallbackFailures;
     /// the exit code of the process, once ended
     // - is -1 before, and negative if the process was terminated by a signal
     // on POSIX, following the RTL WaitProcess() function convention
@@ -6714,14 +6834,24 @@ type
     /// the options used by Start()
     property Options: TRunOptions
       read fOptions;
+    /// optional input to send while reading the process output
+    // - set before Start() with roStdinPipe, even for empty input, to close
+    // stdin after the last byte or when the output reaches EOF
+    // - the pump owns stdin until then: do not call Write(),
+    // WriteAndCloseStdin() or CloseStdin() with this property
+    property StdinContent: RawByteString
+      read fStdinContent write SetStdinContent;
     /// optional callback receiving the stdout content
     // - should be set before Start(), and is called from the background thread
     // - the content is not appended to the ReadAvailable buffer, and the
     // function result is ignored
+    // - on exception, further output for this callback is discarded and
+    // CallbackFailures records the failure; the other stream is unaffected
     property OnOutput: TOnRedirect
       read fOnOutput write fOnOutput;
     /// optional callback receiving the stderr content, with roStderrPipe
     // - should be set before Start(), and is called from the background thread
+    // - callback exceptions are handled as for OnOutput
     property OnError: TOnRedirect
       read fOnError write fOnError;
   end;
@@ -6889,7 +7019,7 @@ begin
   result := ShortToUuid(tmp, uuid); // may call mormot.core.text
 end;
 
-procedure UuidToText(const u: TGuid; var result: RawUtf8); // internal call
+procedure UuidToText(const u: TGuid; var result: RawUtf8);
 var
   tmp: ShortString;
 begin
@@ -7634,13 +7764,17 @@ end;
 
 function Unicode_CodePage: integer;
 begin
-  {$ifdef FPC}
-  // = GetSystemCodePage on POSIX, Lazarus may override to be CP_UTF8 on Windows
+  {$ifdef WINDELPHI}
+  {$ifdef UNICODE}
+  // honor SetMultiByteConversionCodePage() code page override of Delphi RTL
   result := DefaultSystemCodePage;
+  if result = CP_ACP then
+  {$endif UNICODE}
+    result := GetACP; // resolve the actual Windows ANSI code page (even on ARM)
   {$else}
-  // Delphi always uses the main Windows System Code Page
-  result := GetACP;
-  {$endif FPC}
+  // RTL default code page, typically CP_UTF8 on POSIX or Lazarus
+  result := DefaultSystemCodePage;
+  {$endif WINDELPHI}
 end;
 
 function Unicode_CompareString(PW1, PW2: PWideChar; L1, L2: PtrInt;
@@ -8553,8 +8687,8 @@ begin
      (FileSize(FileName) > BackupOverMaxSize) then
   begin
     bak := FileName + '.bak';
-    DeleteFile(bak);
-    RenameFile(FileName, bak);
+    if not ReplaceFile(FileName, bak) then
+      exit; // do not truncate the existing file on rotation failure
     h := INVALID_HANDLE_VALUE;
   end
   else
@@ -8574,7 +8708,8 @@ end;
 var
   _TmpCounter: integer; // global thread-safe counter for this process
 
-function TemporaryFileName(FolderName: TFileName; ExeName: RawUtf8): TFileName;
+function TemporaryFileName(FolderName: TFileName; ExeName: RawUtf8;
+  const Ext: TFileName): TFileName;
 var
   retry: integer;
 begin
@@ -8589,8 +8724,8 @@ begin
   for retry := 1 to 10 do // no endless loop
   begin
     // thread-safe unique file name generation
-    result := Format('%s%s_%x.tmp',
-      [FolderName, ExeName, InterlockedIncrement(_TmpCounter)]);
+    result := Format('%s%s_%x.%s',
+      [FolderName, ExeName, InterlockedIncrement(_TmpCounter), Ext]);
     if not FileExists(result) then
       exit;
   end;
@@ -9047,7 +9182,7 @@ var
 
 procedure SynRaiseExceptObj(P: PExceptionRecord);
 begin
-  // preserve SysUtils.Exception.RaisingException(), third-party hooks, etc.
+  // preserve SysUtils.Exception.RaisingException(), third-party hooks, etc
   if Assigned(OldRaiseExceptObjProc) then
     OldRaiseExceptObjProc(P);
   if (P <> nil) and
@@ -9752,6 +9887,26 @@ begin
   AppendShortCharSafe(' ', dest);
 end;
 
+var
+  FpcMMOptionsDummy: TFpcMMOptions;
+
+function GetFpcMMOptions: PFpcMMOptions;
+begin
+  {$ifdef FPC}
+  {$ifdef ASMX64}
+  // same magic marker as RetrieveMemoryManagerInfo in mormot.core.log
+  with System.GetHeapStatus do
+    if PShortString(@TotalAddrSpace)^ = 'fpcx64mm' then
+    begin
+      result := PPointer(@TotalFree)^;
+      if result <> nil then
+        exit;
+    end;
+  {$endif ASMX64}
+  {$endif FPC}
+  result := @FpcMMOptionsDummy;
+end;
+
 function GetMemoryInfoText: TShort31;
 var
   info: TMemoryInfo;
@@ -10013,7 +10168,7 @@ function TSynLibrary.TryLoadResolve(const aLibrary: array of TFileName;
   const Prefix: RawUtf8; ProcName: PPAnsiChar; Entry: PPointer;
   RaiseExceptionOnFailure: ExceptionClass; SilentError: PString): boolean;
 begin
-  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure) and
+  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure, SilentError) and
       ResolveAll(ProcName, Entry, Prefix, RaiseExceptionOnFailure, SilentError);
 end;
 
@@ -10029,6 +10184,15 @@ begin
     exit; // nothing to free
   LibraryClose(fHandle);
   fHandle := 0;
+end;
+
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
+begin
+  {$ifdef OSANDROID}
+  result := ExtractFilePath(Executable.InstanceFileName) + LibraryName;
+  {$else}
+  result := Executable.ProgramFilePath + LibraryName;
+  {$endif OSANDROID}
 end;
 
 function TSynLibrary.TryLoadLibrary(const aLibrary: array of TFileName;
@@ -10843,6 +11007,30 @@ function TExecutableCommandLine.Option(const name: array of RawUtf8;
   const description: RawUtf8): boolean;
 begin
   result := Find(name, clkOption, description) >= 0;
+end;
+
+function TExecutableCommandLine.Flag(const name: RawUtf8; var value: RawUtf8;
+  const description: RawUtf8): boolean;
+begin
+  result := Flag(UnAmp(name), value, description);
+end;
+
+function TExecutableCommandLine.Flag(const name: array of RawUtf8;
+  var value: RawUtf8; const description: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := Option(name, description);
+  if result then
+    exit; // any duplicate parameter will be reported by DetectUnknown
+  i := Find(name, clkParam);
+  result := i >= 0;
+  if result then
+    if (value = '') and
+       (fValues[i] <> '') then
+      value := fValues[i]
+    else
+      fRetrieved[clkParam][i] := false; // unexpected or empty value
 end;
 
 function TExecutableCommandLine.Get(const name: RawUtf8; out value: RawUtf8;
@@ -13856,7 +14044,7 @@ begin
         NotifyThreadEnded(); // release the TSynLog thread number
     end;
   finally
-    fOwner.SetFlag(fOutputEof); // e.g. on OnOutput exception: don't WaitFor EOF
+    fOwner.SetFlag(fOutputEof); // also on unexpected pump exception
     LockedInc32(@fOwner.fThreadDone); // with a barrier: last access to fOwner
   end;
 end;
@@ -13870,20 +14058,28 @@ begin
 end;
 
 procedure TExternalProcess.SetFlag(f: TExternalProcessFlag; v: boolean);
+var
+  mask: cardinal;
 begin
-  fSafe.Lock;
+  mask := cardinal(1) shl ord(f);
   if v then
-    include(fInternalFlags, f)
+    LockedSet32(fInternalFlags, mask, 0)
   else
-    exclude(fInternalFlags, f);
-  fSafe.UnLock;
+    LockedSet32(fInternalFlags, 0, mask);
 end;
 
 function TExternalProcess.IsSet(f: TExternalProcessFlag): boolean;
 begin
-  fSafe.Lock;
-  result := f in fInternalFlags;
-  fSafe.UnLock;
+  result := LockedHas32(fInternalFlags, cardinal(1) shl ord(f));
+end;
+
+function TExternalProcess.CallbackFailures: TExternalProcessCallbackFailures;
+begin
+  result := [];
+  if IsSet(fOutputCallbackFailed) then
+    include(result, epcfOutput);
+  if IsSet(fErrorCallbackFailed) then
+    include(result, epcfError);
 end;
 
 constructor TExternalProcess.Create;
@@ -13956,6 +14152,34 @@ begin
             StartThread;
 end;
 
+procedure TExternalProcess.SetStdinContent(const data: RawByteString);
+begin
+  fStdinContent := data;
+  fStdinPosition := 1;
+end;
+
+procedure TExternalProcess.EndStdinContent;
+begin
+  DoCloseStdin;
+  fStdinContent := '';
+  fStdinPosition := 0;
+end;
+
+function TExternalProcess.PumpStdin: boolean;
+var
+  n: PtrInt;
+begin
+  n := length(fStdinContent) - fStdinPosition + 1;
+  if n > 0 then
+    n := DoWriteSome(@fStdinContent[fStdinPosition], MinPtrInt(n, 4096));
+  result := n > 0;
+  if result then
+    inc(fStdinPosition, n);
+  if (n < 0) or
+     (fStdinPosition > length(fStdinContent)) then
+    EndStdinContent;
+end;
+
 procedure TExternalProcess.Pump;
 begin
   while not IsSet(fTerminated) and
@@ -13966,12 +14190,20 @@ end;
 procedure TExternalProcess.DoOutput(p: pointer; len: PtrInt; iserror: boolean);
 var
   cb: TOnRedirect;
+  failed: TExternalProcessFlag;
   u: RawUtf8;
+  abort: boolean;
 begin
   if iserror then
-    cb := fOnError
+  begin
+    cb := fOnError;
+    failed := fErrorCallbackFailed;
+  end
   else
+  begin
     cb := fOnOutput;
+    failed := fOutputCallbackFailed;
+  end;
   if (iserror and IsSet(fKeepError)) or
      (not iserror and IsSet(fKeepOutput)) then
   begin
@@ -13985,10 +14217,19 @@ begin
       fOutputSafe.UnLock;
     end;
   end;
-  if Assigned(cb) then
+  if Assigned(cb) and
+     not IsSet(failed) then
   begin
     FastSetString(u, p, len);
-    if cb(u, fPid) and
+    try
+      abort := cb(u, fPid);
+    except
+      if not IsSet(fThreaded) then
+        raise; // synchronous RunRedirect() keeps its exception behavior
+      SetFlag(failed);
+      exit; // do not stop draining either pipe
+    end;
+    if abort and
        not IsSet(fKilling) then
       SetFlag(fAborted); // only used by Redirect()
   end;

@@ -159,7 +159,7 @@ end;
 
 ### External Libraries (mormot.lib.*)
 
-**14 units** wrapping external libraries:
+**15 units** wrapping external libraries:
 
 | Unit | External Library |
 |------|------------------|
@@ -177,6 +177,7 @@ end;
 | `mormot.lib.win7zip` | 7-Zip library wrapper |
 | `mormot.lib.lizard` | Lizard compression |
 | `mormot.lib.zstd` | Zstandard compression |
+| `mormot.lib.bzip2` | BZip2 compression (pure pascal decompression) |
 
 ### Cryptography (mormot.crypt.*)
 
@@ -497,25 +498,30 @@ uses
   mormot.db.sql,
   mormot.db.sql.postgres;
 
+procedure WriteUser(Props: TSqlDBConnectionProperties; ID: Int64);
 var
-  Props: TSqlDBPostgresConnectionProperties;
   Conn: TSqlDBConnection;
-  Stmt: TSqlDBStatement;
+  Stmt: ISqlDBStatement;  // Interface - released when this procedure returns
+begin
+  Conn := Props.ThreadSafeConnection;
+  Stmt := Conn.NewStatementPrepared('SELECT * FROM users WHERE id=?', true);
+  Stmt.Bind(1, ID);
+  Stmt.ExecutePrepared;
+  while Stmt.Step do
+    WriteLn(Stmt.ColumnUtf8(0));
+end;
+
+var
+  Props: TSqlDBConnectionProperties;
 begin
   Props := TSqlDBPostgresConnectionProperties.Create(
     'localhost:5432', 'mydb', 'user', 'pass');
-  Conn := Props.ThreadSafeConnection;
-
-  Stmt := Conn.NewStatementPrepared('SELECT * FROM users WHERE id=?', true);
   try
-    Stmt.Bind(1, 42);
-    Stmt.ExecutePrepared;
-    while Stmt.Step do
-      WriteLn(Stmt.ColumnUtf8(0));
+    WriteUser(Props, 42);
   finally
-    Stmt.Free;
+    Props.Free;  // no statement is active any more
   end;
-end;
+end.
 ```
 
 ---

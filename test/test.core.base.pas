@@ -175,6 +175,18 @@ type
     property values: TComplexNumberObjArray read fValues write fValues;
   end;
 
+  /// TStream returning only a few bytes per Read, as a slow network source
+  // - used e.g. by TTestCoreBase.MultiPartDecoder to validate the incremental
+  // decoding of any content split at unpredictable positions
+  TTrickleStream = class(TStreamWithNoSeek)
+  protected
+    fData: RawByteString;
+    fMax: PtrInt;
+  public
+    constructor Create(const aData: RawByteString; aMax: PtrInt); reintroduce;
+    function Read(var Buffer; Count: Longint): Longint; override;
+  end;
+
 // sorting function to order by StrIComp(TOrmPeople.FirstName)
 function TOrmPeopleCompareByFirstName(const A, B): integer;
 
@@ -201,8 +213,17 @@ type
     /// test the TDynArrayHashed object and methods (dictionary features)
     // - this test will create an array of 200,000 items to test speed
     procedure TDynArrayHashedSlow(Context: TObject);
+    /// exercise stable bulk compaction and both hash maintenance algorithms
+    procedure DoTDynArrayDeleteSeveral;
+    /// exercise dictionary bulk removal with and without timeouts
+    procedure DoTSynDictionaryDeleteSeveral;
+    /// exercise dictionary expiration and callback fallback
+    procedure DoTSynDictionaryDeleteDeprecated;
+    /// keep duplicate keys loaded from JSON or binary, even after expiration
+    procedure DoTSynDictionaryLoadDuplicates;
     /// test the TSynDictionary class
     procedure TSynDictionarySlow(Context: TObject);
+    function BulkCanDelete(const aKey, aValue; aIndex: integer): boolean;
     /// test UTF-8 and Win-Ansi conversion (from or to, through RawUnicode)
     procedure Utf8Slow(Context: TObject);
     /// test the TSynTimeZone class and its cross-platform local time process
@@ -216,6 +237,8 @@ type
     /// test RunRedirect() function
     procedure DoRunRedirect(Dummy: TObject);
     /// test TExternalProcess class
+    procedure CheckStdinContent;
+    procedure CheckExternalProcessCallbacks;
     procedure DoTExternalProcess(Sender: TObject);
   published
     /// test RecordCopy(), TRttiMap and TRttiFilter
@@ -269,6 +292,8 @@ type
     procedure Bits;
     /// the fast .ini file content direct access
     procedure IniFiles;
+    /// portable file replacement and safe backup rotation
+    procedure Files;
     /// validate Unicode / Ansi Charset conversion methods
     procedure Charsets;
     /// test UrlEncode() and UrlDecode() functions
@@ -381,7 +406,9 @@ const
     6291416, 6291417, 6291418);
 var
   i: PtrInt;
-  p: pointer;
+  n: PtrUInt;
+  crc: cardinal;
+  p, q: pointer;
 begin
   for i := 0 to high(Sizes) do
   begin
@@ -392,6 +419,23 @@ begin
       FreeMem(p);
     end;
   end;
+  // FPCMM_LARGECACHE: a reused large block was not zeroed by the OS
+  p := GetMem(1 shl 20);
+  FillCharFast(p^, 1 shl 20, $a5);
+  FreeMem(p);
+  p := AllocMem(1 shl 20);
+  Check(IsZero(p, 1 shl 20), 'AllocMem');
+  // and growing into a reused block should keep the whole content
+  n := MemSize(p);
+  FillIncreasing(p, 1, n shr 2);
+  crc := crc32c(0, p, n);
+  q := GetMem(n + n shr 1);
+  FillCharFast(q^, n + n shr 1, $5a);
+  FreeMem(q);
+  ReallocMem(p, n + n shr 1);
+  Check(MemSize(p) >= n + n shr 1, 'ReallocMem');
+  CheckEqual(crc32c(0, p, n), crc, 'ReallocMem');
+  FreeMem(p);
 end;
 
 {$endif FPC_X64MM}
@@ -789,6 +833,21 @@ begin
 end;
 
 procedure TTestCoreBase.Curr64;
+
+  procedure CheckDouble(const d: double; expected: Int64);
+  var
+    c: currency;
+  begin
+    DoubleToCurrency(d, c);
+    CheckEqual(PInt64(@c)^, expected, 'out');
+    DoubleToCurrency(d, PCurrency(@c));
+    CheckEqual(PInt64(@c)^, expected, 'pointer');
+    c := DoubleToCurrency(d);
+    CheckEqual(PInt64(@c)^, expected, 'function');
+    Check(VariantToCurrency(d, c));
+    CheckEqual(PInt64(@c)^, expected, 'variant');
+  end;
+
 var
   tmp: string[63];
   i, err: Integer;
@@ -796,6 +855,32 @@ var
   V2: TSynExtended;
   i64: Int64;
   v: RawUtf8;
+  arr: TCurrencyDynArray;
+const
+  // numbers with an exponent, as written from a double, and their currency
+  EXPTXT: array[0..28] of RawUtf8 = (
+    '1.23456789E7', '1.0E7', '5.0E-4', '-5.0E-4', '1e-05', '1E+2', '0E5', '12E',
+    '.5E1', ' - 1.5e0',
+    '1.2345678901199999E9', '-1.2345678901199999e+9', '12345E-2',
+    '1.2345678901234499999999E9', '1.23456789003125E9', '-1.23456789003125E9',
+    '1.23456789003124999E9', '3.0000000000003003E11', '-9.2233720368547758E14',
+    '1E15', '-1E300', '5.551115123125783e-17', '9.223372036854775807E14',
+    '-9.223372036854775808E14', '9.2233720368547758075E14',
+    '-9.2233720368547758085E14', '-9223.372036854775809E11',
+    '-1.2345678901234567895E14', '-0.49999E-4');
+  EXPVAL: array[0..28] of Int64 = (
+    123456789000, 100000000000, 5, -5, 0, 1000000, 0, 120000,
+    50000, -15000,
+    12345678901200, -12345678901200, 1234500,
+    12345678901234, 12345678900313, -12345678900313,
+    12345678900312, 3000000000000300, -9223372036854775800,
+    MAX_INT64, MIN_INT64, 0, MAX_INT64,
+    MIN_INT64, MAX_INT64,
+    MIN_INT64, MIN_INT64,
+    -1234567890123456790, 0);
+  DECTXT: array[0..11] of RawUtf8 = (
+    '', '-', '.', '0', '12', '-12.', '+.5', ' - 0.0123', '1.2345', '-1.99999',
+    '1.2345678', '12 EUR');
 begin
   Check(TruncTo2Digits(1) = 1);
   Check(TruncTo2Digits(1.05) = 1.05);
@@ -845,6 +930,22 @@ begin
   Check(StrToCurr64(pointer(Curr64ToStr(12345600))) = 12345600);
   Check(StrToCurr64(pointer(Curr64ToStr(12345670))) = 12345670);
   Check(StrToCurr64(pointer(Curr64ToStr(12345678))) = 12345678);
+  for i := 0 to high(EXPTXT) do
+    CheckEqual(StrToCurr64Exp(pointer(EXPTXT[i])), EXPVAL[i], EXPTXT[i]);
+  for i := 0 to high(DECTXT) do // same as StrToCurr64() with no exponent
+    CheckEqual(StrToCurr64Exp(pointer(DECTXT[i])),
+      StrToCurr64(pointer(DECTXT[i])), DECTXT[i]);
+  Check(DynArrayLoadJson(arr, '[1.23456789E7,"5.0E-4",-1.5,null]',
+    TypeInfo(TCurrencyDynArray)));
+  if CheckEqual(length(arr), 4) then
+  begin
+    CheckEqual(PInt64(@arr[0])^, 123456789000, 'json number');
+    CheckEqual(PInt64(@arr[1])^, 5, 'json string');
+    CheckEqual(PInt64(@arr[2])^, -15000);
+    CheckEqual(PInt64(@arr[3])^, 0);
+  end;
+  Check(Rtti.RegisterType(TypeInfo(currency)).ValueSetText(@V1, '1.0E7'));
+  CheckEqual(PInt64(@V1)^, 100000000000, 'ValueSetText');
   tmp[0] := AnsiChar(Curr64ToPChar(1, @tmp[1]));
   Check(tmp = '0.0001');
   tmp[0] := AnsiChar(Curr64ToPChar(12, @tmp[1]));
@@ -853,6 +954,22 @@ begin
   Check(tmp = '0.0123');
   tmp[0] := AnsiChar(Curr64ToPChar(1234, @tmp[1]));
   Check(tmp = '0.1234');
+  for i := -5000 to 5000 do
+  begin
+    CheckDouble(i / 100, i * 100); // 19.99 * 10000 = 199899.99999999997
+    i64 := Int64(i) * 1234567;     // 4 decimals, up to +/- 617283.5
+    CheckDouble(i64 / 10000, i64);
+    CheckDouble((i * 10 - 4) / 100000, i); // 5 decimals
+    CheckDouble((i * 10 + 4) / 100000, i);
+  end;
+  CheckDouble(1234567.891249, 12345678912);
+  CheckDouble(1234567.891251, 12345678913);
+  CheckDouble(-1234567.891249, -12345678912);
+  CheckDouble(-1234567.891251, -12345678913);
+  CheckDouble(0.03125, 312); // exact half = round to even, as x87 does
+  CheckDouble(0.09375, 938);
+  CheckDouble(-0.03125, -312);
+  CheckDouble(-0.09375, -938);
   for i := 0 to 5000 do
   begin
     if i < 500 then
@@ -869,6 +986,7 @@ begin
     CheckSame(V1, V2, 1E-4);
     i64 := StrToCurr64(pointer(v));
     CheckEqual(PInt64(@V1)^, i64);
+    CheckEqual(StrToCurr64Exp(pointer(v)), i64);
   end;
 end;
 
@@ -1024,14 +1142,123 @@ begin
   Check(not EqualFileNameNotNull(fn, '/Var/toto.ext'));
 end;
 
+type
+  TIniFileSettingsTest = class(TSynJsonFileSettings)
+  private
+    fTimeout: integer;
+    fText: RawUtf8;
+  published
+    property Timeout: integer
+      read fTimeout write fTimeout;
+    property Text: RawUtf8
+      read fText write fText;
+  end;
+
+
 procedure TTestCoreBase.IniFiles;
 var
   Content, S, N, V: RawUtf8;
   Si, Ni, Vi, i, j: integer;
   fs, fd, f2: TFileName;
   P: PUtf8Char;
+  Len: PtrInt;
 const
   VUP: array[0..3] of PAnsiChar = ('VALUE', 'value', 'value2', nil);
+
+  procedure TestSettings;
+  const
+    GENERAL = '[General]'#10'; general comment'#10'Name=abc';
+    LDAP = '[ldap_search]'#10'; timeout in seconds'#10;
+    OTHER = #10#10'[Second]'#10'Timeout=1'#10'Text=second'#10;
+  var
+    a, b: TIniFileSettingsTest;
+    fn: TFileName;
+    before, after, expected: RawUtf8;
+    k: integer;
+  begin
+    fn := WorkDir + 'test-settings.ini';
+    a := TIniFileSettingsTest.Create;
+    b := TIniFileSettingsTest.Create;
+    try
+      // missing section in an existing INI with no trailing line feed
+      Check(FileFromString(GENERAL, fn));
+      a.Timeout := 30;
+      a.Text := 'one=1';
+      Check(not a.LoadFromFile(fn, 'ldap_search'));
+      Check(fsoWriteIni in a.SettingsOptions);
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      Check(PosEx(GENERAL + #10, after) = 1, 'preserve existing INI');
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '30');
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'one=1');
+      Check(not a.SaveIfNeeded, 'unchanged new section');
+      // existing section: keep comments, unknown keys, order and separators
+      before := GENERAL + #10#10 + LDAP +
+        'Timeout = 30'#10#10'; keep text comment = yes'#10 +
+        'Text: one=1'#10'Custom=keep' + OTHER;
+      Check(FileFromString(before, fn));
+      Check(a.LoadFromFile(fn, 'ldap_search'));
+      CheckEqual(a.Timeout, 30);
+      CheckEqual(a.Text, 'one=1');
+      Check(b.LoadFromFile(fn, 'Second'));
+      Check(not a.SaveIfNeeded, 'unchanged commented INI');
+      CheckEqual(RawUtf8FromFile(fn), before);
+      a.Timeout := 60;
+      a.Text := 'a=b=c';
+      Check(a.SaveIfNeeded);
+      expected := GENERAL + #10#10 + LDAP +
+        'Timeout = 60'#10#10'; keep text comment = yes'#10 +
+        'Text: a=b=c'#10'Custom=keep' + OTHER;
+      CheckEqual(RawUtf8FromFile(fn), expected);
+      // another instance loaded before a.SaveIfNeeded() must not revert it
+      b.Timeout := 2;
+      Check(b.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(GetSectionContent(after, 'ldap_search'),
+        GetSectionContent(expected, 'ldap_search'));
+      CheckEqual(FindIniEntry(after, 'Second', 'Timeout'), '2');
+      Check(not a.SaveIfNeeded, 'unrelated section changed');
+      CheckEqual(RawUtf8FromFile(fn), after);
+      // multiline text containing '=' is not a set of INI entries
+      a.Text := 'one=1'#10'two=2';
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Text', #0), #0);
+      CheckEqual(TrimRight(GetSectionContent(after, 'Text')), a.Text);
+      a.Text := 'one=3'#10'three=4';
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(TrimRight(GetSectionContent(after, 'Text')), a.Text);
+      CheckEqual(FindIniEntry(after, 'Second', 'Timeout'), '2');
+      Check(b.LoadFromFile(fn, 'ldap_search'));
+      CheckEqual(b.Timeout, a.Timeout);
+      CheckEqual(TrimRight(b.Text), a.Text);
+      Check(not a.SaveIfNeeded, 'unchanged multiline section');
+      // the extension alone selects INI for a missing or empty file
+      for k := 0 to 1 do
+      begin
+        DeleteFile(fn);
+        fn := TemporaryFileName(WorkDir, 'test-settings', 'ini');
+        if k = 1 then
+          Check(FileFromString('', fn));
+        a.SettingsOptions := [];
+        a.Timeout := 7;
+        a.Text := 'default';
+        Check(not a.LoadFromFile(fn, 'ldap_search'));
+        Check(fsoWriteIni in a.SettingsOptions);
+        Check(a.SaveIfNeeded);
+        after := RawUtf8FromFile(fn);
+        CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '7');
+        CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'default');
+        Check(not a.SaveIfNeeded);
+      end;
+    finally
+      b.Free;
+      a.Free;
+      DeleteFile(fn);
+    end;
+  end;
+
 begin
   Content := '';
   for i := 1 to 1000 do
@@ -1107,6 +1334,128 @@ begin
   Check(S = '567890');
   Check(not FindNameValue(Content, 'H', S));
   Check(S = '');
+  // HTTP field values with optional whitespace, including empty values
+  Content := 'X-Test:'#9'one'#9'two '#9#13#10;
+  Check(FindNameValue(Content, 'X-TEST:', S));
+  CheckEqual(S, 'one'#9'two');
+  Content := 'X-Test:'#9' '#13#10'X-Next: next'#13#10;
+  Check(FindNameValue(Content, 'X-TEST:', S));
+  CheckEqual(S, '');
+  Content := 'Authorization: Basic other'#13#10 +
+             'authorization:'#9'Bearer token'#13#10;
+  P := FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'BEARER ');
+  Check(P <> nil);
+  CheckEqual(GetNextLine(P, P, true), 'token');
+  Check(FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'DIGEST ') = nil);
+  Content := 'X-Test:'#9'one'#9'two '#9#13#10;
+  P := FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len);
+  Check(P = PUtf8Char(pointer(Content)) + 8);
+  CheckEqual(Len, 7);
+  Content := 'X-Test:'#9' '#13#10'X-Next: next';
+  P := FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len);
+  Check((P <> nil) and
+        (Len = 0));
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-MISSING:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test: first'#13#10'x-test: second';
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test: '#10'X-Test: second';
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test: first'#13'x-test:';
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test-Other: ignored'#13#10'x-test: last';
+  P := FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len);
+  Check((Len = 4) and
+        IdemPChar(P, 'LAST'));
+  Check(FindNameValuePointerUnique(nil, 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  // relaxed INI syntax: update only the value, never duplicate the key
+  Content := '[Test]'#13#10'; keep me = yes'#13#10 +
+    #9'Name'#9'= old '#13#10'Other: old'#13#10'Blank = '#13#10 +
+    '[Other]'#13#10'Name=untouched';
+  UpdateIniEntry(Content, 'test', 'name', 'new=value');
+  UpdateIniEntry(Content, 'test', 'Other', 'new');
+  UpdateIniEntry(Content, 'test', 'Blank', 'x');
+  CheckEqual(Content, '[Test]'#13#10'; keep me = yes'#13#10 +
+    #9'Name'#9'= new=value '#13#10'Other: new'#13#10'Blank = x'#13#10 +
+    '[Other]'#13#10'Name=untouched');
+  S := Content;
+  UpdateIniEntry(Content, 'test', 'NAME', 'new=value');
+  CheckEqual(Content, S, 'unchanged INI entry');
+  UpdateIniEntry(Content, 'test', 'Blank', '');
+  CheckEqual(FindIniEntry(Content, 'test', 'Blank', #0), '');
+  // empty sections must not consume the next section
+  Content := '[Empty]'#10'[Next]'#10'Name=value'#10;
+  CheckEqual(GetSectionContent(Content, 'Empty'), '');
+  CheckEqual(GetSectionContent(Content, 'Next'), 'Name=value'#10);
+  UpdateIniEntry(Content, 'Empty', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Empty', 'Name'), 'new');
+  CheckEqual(GetSectionContent(Content, 'Next'), 'Name=value'#10);
+  // insertion after an unterminated header or value at EOF
+  Content := '[Last]';
+  UpdateIniEntry(Content, 'Last', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'new');
+  Content := '[Last]'#10'Name=old';
+  UpdateIniEntry(Content, 'New', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'old');
+  CheckEqual(FindIniEntry(Content, 'New', 'Name'), 'new');
+  TestSettings;
+end;
+
+procedure TTestCoreBase.Files;
+var
+  src, dst, bak, lnk: TFileName;
+begin
+  src := TemporaryFileName(WorkDir, 'replace-file-test');
+  dst := src + '.dst';
+  bak := dst + '.bak';
+  lnk := src + '.lnk';
+  try
+    Check(FileFromString('old', dst));
+    Check(FileFromString('new', src));
+    Check(ReplaceFile(src, dst));
+    Check(not FileExists(src));
+    Check(StringFromFile(dst) = 'new');
+    Check(not ReplaceFile(src, dst)); // missing source must preserve target
+    Check(StringFromFile(dst) = 'new');
+    Check(FileFromString('older', bak));
+    Check(AppendToFile('next', dst, 1)); // rotate over an existing backup
+    Check(StringFromFile(bak) = 'new');
+    Check(StringFromFile(dst) = 'next');
+    Check(DeleteFile(bak));
+    if Check(CreateDir(bak)) then // a directory cannot be replaced by a file
+    begin
+      Check(not AppendToFile('lost', dst, 1));
+      Check(StringFromFile(dst) = 'next'); // failed rotation must not truncate
+    end;
+    Check(not FileIsSymLink(''));
+    Check(not FileIsSymLink(lnk), 'missing');
+    Check(not FileIsSymLink(dst), 'regular file');
+    Check(not FileIsSymLink(WorkDir), 'folder');
+    if FileSymLink(lnk, dst) then // may need specific priviledges on Windows
+    begin
+      Check(FileIsSymLink(lnk), 'link');
+      Check(not FileIsSymLink(dst), 'target');
+      Check(StringFromFile(lnk) = 'next');
+      Check(DeleteFile(dst));
+      Check(FileIsSymLink(lnk), 'dangling link');
+    end
+    else
+      {$ifdef OSPOSIX}
+      Check(false, 'FileSymLink');
+      {$else}
+      AddConsole('FileSymLink not allowed');
+      {$endif OSPOSIX}
+  finally
+    DeleteFile(lnk);
+    RemoveDir(bak);
+    DeleteFile(bak);
+    DeleteFile(dst);
+    DeleteFile(src);
+  end;
 end;
 
 procedure TTestCoreBase.Soundex;
@@ -1431,6 +1780,7 @@ var
 const
   CITIES_MAX = 200000;
 begin
+  DoTDynArrayDeleteSeveral;
   // default Init() will hash and compare binary content before string, i.e. firmID
   AmountDA.Init(TypeInfo(TAmountDynArray), AmountCollection);
   Check(AmountDA.Info.Parser = ptDynArray);
@@ -1445,6 +1795,11 @@ begin
   AmountDA.ForceReHash;
   for i := 1 to length(AmountCollection) do
     Check(AmountDA.FindHashed(i) = i - 1);
+  i := 100;
+  Check(AmountDA.FindHashedAndDelete(i) = 99);
+  Check(AmountDA.FindHashed(i) < 0);
+  i := 99;
+  Check(AmountDA.FindHashed(i) = 98);
   // default Init() will hash and compare the WHOLE binary content, i.e. 8 bytes
   AmountIDA1.Init(TypeInfo(TAmountIDynArray), AmountICollection);
   Check(AmountIDA1.Info.Parser = ptDynArray);
@@ -1540,7 +1895,7 @@ begin
   // add CITIES_MAX items
   for i := 1 to 2000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     CheckEqual(ACities.FindHashedAndUpdate(City, true), i + 2, 'multiple ReHash');
@@ -1549,7 +1904,7 @@ begin
   ACities.Capacity := CITIES_MAX + 30; // will trigger HASH_PO2
   for i := 2001 to CITIES_MAX do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     if i = 8703 then
@@ -1559,12 +1914,12 @@ begin
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     Check(ACities.FindHashed(N) = i + 2);
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     j := ACities.FindHashed(N);
     Check(j >= 0);
     if i and 127 = 0 then
@@ -1576,7 +1931,7 @@ begin
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     j := ACities.FindHashed(N);
     if i and 127 = 0 then
       Check(j < 0, 'deteled')
@@ -1587,9 +1942,24 @@ begin
       CheckSame(Cities[j].Longitude, i * 6.13);
     end;
   end;
+  // delete the last item without shifting any remaining hash indexes
+  N := mormot.core.text.IntToString(integer(CITIES_MAX));
+  j := ACities.Count - 1;
+  Check(ACities.FindHashedAndDelete(N) = j);
+  Check(ACities.FindHashed(N) < 0);
+  N := mormot.core.text.IntToString(integer(CITIES_MAX - 1));
+  Check(ACities.FindHashed(N) = j - 1);
 end;
 
 type
+  TTestPipeStream = class(TPipeStreamAbstract)
+  public
+    Notifications: array[boolean] of integer;
+    NotifyLocked: boolean;
+  protected
+    procedure Notify(wr: boolean); override;
+  end;
+
   TPipeThread = class(TLoggedThread)
   protected
     Pipe: TPipeStream;
@@ -1640,9 +2010,20 @@ begin
   end;
 end;
 
+procedure TTestPipeStream.Notify(wr: boolean);
+begin
+  inc(Notifications[wr]);
+  if fLock.TryLock then
+    fLock.UnLock
+  else
+    NotifyLocked := true;
+end;
+
 procedure TTestCoreBase.TStreamSlow(Context: TObject);
 var
+  group: TRawByteStringGroup;
   P: TPipeStream;
+  A: TTestPipeStream;
   R, W: TPipeThread;
   s1, s2: TStream;
   S, D: RawUtf8;
@@ -1654,6 +2035,58 @@ var
   tmp: TBuffer1K; // small 1K buffer to stress (should be e.g. 64KB in practice)
 begin
   S := RandomAnsi7(100000);
+  // same ring buffer without any TSynEvent: asynchronous readiness edges
+  A := TTestPipeStream.Create(8);
+  try
+    A.Options := [psoReadNonBlocking, psoWriteNonBlocking];
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 0, 'empty pipe');
+    CheckEqual(A.Notifications[false], 0);
+    CheckEqual(A.Write(pointer(S)^, 3), 3);
+    CheckEqual(A.Notifications[false], 1, 'empty -> readable');
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[3], 8), 5, 'partial write');
+    CheckEqual(A.Notifications[false], 1, 'already readable');
+    CheckEqual(A.Pending, A.Capacity);
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[8], 1), 0, 'full pipe');
+    CheckEqual(A.Read(tmp, 5), 5);
+    CheckEqual(crc32c(0, @tmp, 5), crc32c(0, pointer(S), 5));
+    CheckEqual(A.Notifications[true], 1, 'full -> writable');
+    CheckEqual(A.Read(tmp, 1), 1);
+    CheckEqual(crc32c(0, @tmp, 1), crc32c(0, PAnsiChar(pointer(S)) + 5, 1));
+    CheckEqual(A.Notifications[true], 1, 'already writable');
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[8], 6), 6, 'wrap around');
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 8);
+    CheckEqual(crc32c(0, @tmp, 8), crc32c(0, PAnsiChar(pointer(S)) + 6, 8));
+    CheckEqual(A.Notifications[true], 2);
+    CheckEqual(A.Pending, 0);
+    CheckEqual(A.Position, 14);
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 0);
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[14], 1), 1);
+    CheckEqual(A.Notifications[false], 2, 'readable again');
+    A.Abort;
+    Check(A.Closed);
+    CheckEqual(A.Notifications[false], 3, 'abort reader');
+    CheckEqual(A.Notifications[true], 3, 'abort writer');
+    CheckEqual(A.Read(tmp, 1), -1);
+    CheckEqual(A.Write(tmp, 1), -1);
+    A.Abort;
+    CheckEqual(A.Notifications[false], 3, 'idempotent abort');
+    CheckEqual(A.Notifications[true], 3);
+    Check(not A.NotifyLocked, 'notifications outside the pipe lock');
+  finally
+    A.Free;
+  end;
+  // without non-blocking options the default WaitNotify() still never waits
+  A := TTestPipeStream.Create(8);
+  try
+    CheckEqual(A.Read(tmp, 1), 0);
+    CheckEqual(A.Write(pointer(S)^, 9), 8);
+    CheckEqual(A.Write(tmp, 1), 0);
+    A.ExpectedSize := 8;
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 8);
+    CheckEqual(A.Read(tmp, 1), 0, 'expected size reached');
+  finally
+    A.Free; // also tests implicit Abort in the abstract destructor
+  end;
   // validate TBufferedStreamReader
   D := S;
   s1 := TRawByteStringStream.Create(S);
@@ -1682,6 +2115,15 @@ begin
   finally
     s1.Free;
   end;
+  // compact a group large enough to shrink its internal array
+  group.Clear;
+  for i := 1 to 256 do
+    group.Add('ab');
+  group.Compact;
+  CheckEqual(group.Count, 1);
+  CheckEqual(length(group.AsText), 512);
+  group.Add('cd');
+  CheckEqual(length(group.AsText), 514);
   // basic integrity from two threads
   P := TPipeStream.Create(512);
   R := TPipeThread.Create({suspended=}true, nil, nil, TSynLog, 'rd');
@@ -1841,6 +2283,562 @@ begin
     PChar(pointer(TFV(A).Detailed)), PChar(pointer(TFV(B).Detailed)));
 end;
 
+type
+  TBulkDeleteObject = class
+    ID: integer;
+    Destroyed: PInteger;
+    destructor Destroy; override;
+  end;
+  TBulkDeleteObjArray = array of TBulkDeleteObject;
+
+destructor TBulkDeleteObject.Destroy;
+begin
+  inc(Destroyed^);
+  inherited Destroy;
+end;
+
+function BulkCollisionHash(const Item; Hasher: THasher): cardinal;
+begin
+  result := $ffffffff; // last bucket for PO2/Lemire, same bucket on all targets
+end;
+
+function BulkDeleteTwo(const Item, Target): integer;
+begin
+  result := ord((integer(Item) <> integer(Target)) and
+                (integer(Item) <> integer(Target) + 2));
+end;
+
+procedure TTestCoreBase.DoTDynArrayDeleteSeveral;
+var
+  a, shared: TRawUtf8DynArray;
+  integers: TIntegerDynArray;
+  h: TDynArrayHashed;
+  target: integer;
+  match: RawUtf8;
+  records: TAmountDynArray;
+  objects: TBulkDeleteObjArray;
+  d: TDynArray;
+  ndx: TIntegerDynArray;
+  i, destroyed, count: integer;
+  o: TBulkDeleteObject;
+
+  procedure TestHashed(n, shape: integer; rehash: boolean);
+  var
+    values, indexes: TIntegerDynArray;
+    h: TDynArrayHashed;
+    count, i, j, k: integer;
+  begin
+    if n = 32 then
+      h.Init(TypeInfo(TIntegerDynArray), values, BulkCollisionHash,
+        nil, nil, @count)
+    else
+      h.InitSpecific(TypeInfo(TIntegerDynArray), values, ptInteger, @count);
+    h.Capacity := n;
+    h.Count := n;
+    for i := 0 to n - 1 do
+      values[i] := i;
+    h.ForceReHash;
+    SetLength(indexes, 4);
+    case shape of
+      0: // scattered
+        begin
+          indexes[0] := 0;
+          indexes[1] := 3;
+          indexes[2] := n div 2;
+          indexes[3] := n - 1;
+        end;
+      1: // contiguous middle
+        for i := 0 to 3 do
+          indexes[i] := n div 2 + i;
+      2: // contiguous tail
+        for i := 0 to 3 do
+          indexes[i] := n - 4 + i;
+    end;
+    h.DynArray^.Sorted := true;
+    CheckEqual(h.DeleteSeveral(nil, 0, rehash), 0);
+    CheckEqual(h.DeleteSeveral(pointer(indexes), 4, rehash), 4);
+    CheckEqual(count, n - 4);
+    Check(h.DynArray^.Sorted);
+    j := 0;
+    k := 0;
+    for i := 0 to n - 1 do
+      if (k < 4) and
+         (i = indexes[k]) then
+      begin
+        CheckEqual(h.FindHashed(i), -1);
+        inc(k);
+      end
+      else
+      begin
+        CheckEqual(values[j], i);
+        CheckEqual(h.FindHashed(i), j);
+        inc(j);
+      end;
+    // clear via the bulk API, then verify the hash is usable again
+    SetLength(indexes, count);
+    for i := 0 to count - 1 do
+      indexes[i] := i;
+    CheckEqual(h.DeleteSeveral(pointer(indexes), length(indexes), rehash),
+      n - 4);
+    CheckEqual(count, 0);
+    i := n + 1;
+    CheckEqual(h.FindHashed(i), -1);
+    CheckEqual(h.FindHashedAndUpdate(i, true), 0);
+    CheckEqual(h.FindHashed(i), 0);
+  end;
+
+begin
+  // exercise both 16-bit (where available) and 32-bit hash tables
+  for i := 0 to 2 do
+  begin
+    TestHashed(10000, i, false);
+    TestHashed(10000, i, true);
+    TestHashed(100000, i, false);
+    TestHashed(100000, i, true);
+  end;
+  TestHashed(32, 0, false); // deliberate collisions, including wraparound
+  // select the LAST matching items, with no mutation during the scan
+  SetLength(a, 5);
+  a[0] := 'x';
+  a[1] := 'a';
+  a[2] := 'x';
+  a[3] := 'b';
+  a[4] := 'x';
+  shared := a;
+  d.Init(TypeInfo(TRawUtf8DynArray), a);
+  d.Compare := SortDynArrayAnsiString;
+  match := 'x';
+  CheckEqual(d.FindAndDeleteAll(match, nil, 0), 0);
+  CheckEqual(d.FindAndDeleteAll(match, nil, -1), 0);
+  CheckEqual(d.FindAndDeleteAll(match, nil, 2), 2);
+  CheckEqual(length(a), 3);
+  CheckEqual(a[0], 'x');
+  CheckEqual(a[1], 'a');
+  CheckEqual(a[2], 'b');
+  CheckEqual(length(shared), 5);
+  CheckEqual(shared[2], 'x');
+  CheckEqual(shared[4], 'x');
+  CheckEqual(d.FindAndDeleteAll(match, nil), 1);
+  CheckEqual(d.FindAndDeleteAll(match, nil, MaxInt), 0);
+  CheckEqual(a[0], 'a');
+  CheckEqual(a[1], 'b');
+  // known unique keys, sparse scattered deletion without a full rehash
+  h.InitSpecific(TypeInfo(TIntegerDynArray), integers, ptInteger);
+  h.Count := 40;
+  for i := 0 to 39 do
+    integers[i] := i;
+  h.ForceReHash;
+  target := 5;
+  CheckEqual(h.FindAndDeleteAll(target, BulkDeleteTwo, MaxInt, true), 2);
+  CheckEqual(h.Count, 38);
+  CheckEqual(h.FindHashed(target), -1);
+  target := 7;
+  CheckEqual(h.FindHashed(target), -1);
+  target := 8;
+  CheckEqual(h.FindHashed(target), 6);
+  SetLength(ndx, 3);
+  ndx[0] := 0;
+  ndx[1] := 2;
+  ndx[2] := 5;
+  SetLength(a, 6);
+  for i := 0 to 5 do
+    a[i] := Int32ToUtf8(i);
+  shared := a;
+  d.Init(TypeInfo(TRawUtf8DynArray), a);
+  CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+  CheckEqual(length(a), 3);
+  CheckEqual(a[0], '1');
+  CheckEqual(a[1], '3');
+  CheckEqual(a[2], '4');
+  CheckEqual(length(shared), 6);
+  for i := 0 to 5 do
+    CheckEqual(shared[i], Int32ToUtf8(i));
+  // managed record fields and an external count/capacity
+  d.Init(TypeInfo(TAmountDynArray), records, @count);
+  d.Capacity := 12;
+  d.Count := 6;
+  for i := 0 to 5 do
+  begin
+    records[i].firmID := i;
+    records[i].amount := Int32ToUtf8(i);
+  end;
+  CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+  CheckEqual(count, 3);
+  for i := 0 to count - 1 do
+    CheckEqual(records[i].amount, Int32ToUtf8(records[i].firmID));
+  CheckEqual(records[0].firmID, 1);
+  CheckEqual(records[1].firmID, 3);
+  CheckEqual(records[2].firmID, 4);
+  // owned objects are destroyed exactly once
+  {$ifndef HASDYNARRAYTYPE}
+  Rtti.RegisterObjArray(TypeInfo(TBulkDeleteObjArray), TBulkDeleteObject);
+  {$endif HASDYNARRAYTYPE}
+  destroyed := 0;
+  d.Init(TypeInfo(TBulkDeleteObjArray), objects);
+  try
+    d.Count := 6;
+    for i := 0 to 5 do
+    begin
+      o := TBulkDeleteObject.Create;
+      o.ID := i;
+      o.Destroyed := @destroyed;
+      objects[i] := o;
+    end;
+    CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+    CheckEqual(destroyed, 3);
+    CheckEqual(objects[0].ID, 1);
+    CheckEqual(objects[1].ID, 3);
+    CheckEqual(objects[2].ID, 4);
+    // NoFinalize permits explicitly transferring ownership
+    o := objects[0];
+    d.NoFinalize := true;
+    try
+      CheckEqual(d.DeleteSeveral(pointer(ndx), 1), 1);
+      CheckEqual(destroyed, 3);
+      o.Free;
+    finally
+      d.NoFinalize := false;
+    end;
+  finally
+    d.Clear;
+  end;
+  CheckEqual(destroyed, 6);
+end;
+
+function TTestCoreBase.BulkCanDelete(const aKey, aValue;
+  aIndex: integer): boolean;
+var
+  key: integer;
+begin
+  key := PInteger(@aKey)^;
+  CheckEqual(key, aIndex); // descending callback order leaves these indexes intact
+  CheckEqual(PRawUtf8(@aValue)^, Int32ToUtf8(key));
+  result := key and 1 = 0;
+end;
+
+procedure TTestCoreBase.DoTSynDictionaryDeleteDeprecated;
+const
+  N = 1000;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  timeouts: TCardinalDynArray;
+  i, j, expected, mode, step: integer;
+  value: RawUtf8;
+  callback: boolean;
+begin
+  for mode := 0 to 2 do
+  begin
+    callback := mode = 2;
+    if mode = 1 then
+      step := 20 // sparse scattered expiration: use index mapping
+    else
+      step := 3; // dense expiration: rehash, or callback fallback
+    dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
+      TypeInfo(TRawUtf8DynArray), false, 60);
+    try
+      dict.Capacity := N + 100;
+      for i := 0 to N - 1 do
+      begin
+        value := Int32ToUtf8(i);
+        CheckEqual(dict.Add(i, value), i);
+      end;
+      if mode = 1 then // a successful unique load must allow mapping too
+        Check(dict.LoadFromBinary(dict.SaveToBinary));
+      // deterministic timestamps; no Sleep(), no wall-clock dependency
+      timeouts := dict.TimeOut;
+      for i := 0 to N - 1 do
+        timeouts[i] := TIX + 1;
+      timeouts := nil;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX - 1) * 1000), 0);
+      timeouts := dict.TimeOut;
+      expected := 0;
+      for i := 0 to N - 1 do
+        if i mod step = 0 then
+        begin
+          timeouts[i] := TIX - 1;
+          if not callback or
+             (i and 1 = 0) then
+            inc(expected);
+        end
+        else if i mod step = 1 then
+          timeouts[i] := TIX // equal is not expired
+        else
+          timeouts[i] := 0; // zero is never expired
+      timeouts := nil;
+      if callback then
+        dict.OnCanDeleteDeprecated := BulkCanDelete;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), expected);
+      CheckEqual(dict.Count, N - expected);
+      j := 0;
+      for i := 0 to N - 1 do
+        if (i mod step = 0) and
+           (not callback or
+            (i and 1 = 0)) then
+          CheckEqual(dict.Find(i), -1)
+        else
+        begin
+          CheckEqual(dict.Find(i), j);
+          Check(dict.FindAndCopy(i, value, false));
+          CheckEqual(value, Int32ToUtf8(i));
+          case i mod step of
+            0: CheckEqual(dict.TimeOut[j], TIX - 1);
+            1: CheckEqual(dict.TimeOut[j], TIX);
+          else
+            CheckEqual(dict.TimeOut[j], 0);
+          end;
+          inc(j);
+        end;
+      // same tick is throttled, even if an entry has meanwhile expired
+      timeouts := dict.TimeOut;
+      for i := 0 to j - 1 do
+        timeouts[i] := TIX - 1;
+      timeouts := nil;
+      dict.OnCanDeleteDeprecated := nil;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), 0);
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX + 1) * 1000), j);
+      CheckEqual(dict.Count, 0);
+      Check(length(dict.TimeOut) = 0);
+      i := N;
+      value := 'after';
+      CheckEqual(dict.Add(i, value), 0);
+      Check(dict.FindAndCopy(i, value, false));
+      CheckEqual(value, 'after');
+    finally
+      dict.Free;
+    end;
+  end;
+end;
+
+procedure TTestCoreBase.DoTSynDictionaryDeleteSeveral;
+const
+  N = 1000;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  requested: TIntegerDynArray;
+  timeouts: TCardinalDynArray;
+  timed: boolean;
+  i, j: integer;
+  value: RawUtf8;
+begin
+  for timed := false to true do
+  begin
+    dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
+      TypeInfo(TRawUtf8DynArray), false, 60 * ord(timed));
+    try
+      if timed then
+        dict.ThreadUse := uRWLock
+      else
+        dict.ThreadUse := uNoLock;
+      dict.Capacity := N + 100;
+      for i := 0 to N - 1 do
+      begin
+        value := Int32ToUtf8(i);
+        CheckEqual(dict.Add(i, value), i);
+      end;
+      if timed then
+      begin
+        timeouts := dict.TimeOut;
+        for i := 0 to N - 1 do
+          timeouts[i] := TIX + i;
+        timeouts := nil;
+      end;
+      CheckEqual(dict.DeleteSeveral(nil, 0), 0);
+      CheckEqual(dict.DeleteSeveral(nil, 1), 0);
+      SetLength(requested, 5);
+      requested[0] := N - 1;
+      requested[1] := 0;
+      requested[2] := N - 1; // repeated key
+      requested[3] := 7; // odd key; explicit deletion ignores callback
+      requested[4] := -1; // missing key
+      dict.OnCanDeleteDeprecated := BulkCanDelete;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 3);
+      dict.OnCanDeleteDeprecated := nil;
+      CheckEqual(dict.Count, N - 3);
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 0);
+      // dense contiguous deletion triggers one full rehash
+      SetLength(requested, 490);
+      for i := 0 to high(requested) do
+        requested[i] := 10 + i;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 490);
+      CheckEqual(dict.Count, N - 493);
+      j := 0;
+      for i := 0 to N - 1 do
+        if (i = 0) or (i = 7) or (i = N - 1) or
+           ((i >= 10) and (i < 500)) then
+          CheckEqual(dict.Find(i), -1)
+        else
+        begin
+          CheckEqual(dict.Find(i), j);
+          Check(dict.FindAndCopy(i, value, false));
+          CheckEqual(value, Int32ToUtf8(i));
+          if timed then
+            CheckEqual(dict.TimeOut[j], TIX + i);
+          inc(j);
+        end;
+      CheckEqual(j, dict.Count);
+      if not timed then
+        CheckEqual(length(dict.TimeOut), 0);
+      // all requests include both retained and already deleted keys
+      SetLength(requested, N);
+      for i := 0 to N - 1 do
+        requested[i] := i;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), N), N - 493);
+      CheckEqual(dict.Count, 0);
+      CheckEqual(length(dict.TimeOut), 0);
+      i := N;
+      value := 'after';
+      CheckEqual(dict.Add(i, value), 0);
+      Check(dict.FindAndCopy(i, value, false));
+      CheckEqual(value, 'after');
+      CheckEqual(dict.DeleteSeveral(@i, 1), 1);
+      CheckEqual(dict.Count, 0);
+      // extraction must hold the exclusive lock through both array deletions
+      i := 1;
+      value := 'first';
+      CheckEqual(dict.Add(i, value), 0);
+      i := 2;
+      value := 'second';
+      CheckEqual(dict.Add(i, value), 1);
+      if timed then
+      begin
+        timeouts := dict.TimeOut;
+        timeouts[1] := TIX;
+        timeouts := nil;
+      end;
+      i := 1;
+      Check(dict.FindAndExtract(i, value));
+      CheckEqual(value, 'first');
+      Check(not dict.FindAndExtract(i, value));
+      i := 2;
+      CheckEqual(dict.Find(i, false), 0);
+      if timed then
+        CheckEqual(dict.TimeOut[0], TIX);
+      Check(dict.FindAndExtract(i, value));
+      CheckEqual(value, 'second');
+      CheckEqual(dict.Count, 0);
+      Check(length(dict.TimeOut) = 0);
+    finally
+      dict.Free;
+    end;
+  end;
+end;
+
+procedure TTestCoreBase.DoTSynDictionaryLoadDuplicates;
+const
+  N = 40;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  keys, values, copied, requested: TRawUtf8DynArray;
+  timeouts: TCardinalDynArray;
+  json, key, value: RawUtf8;
+  binary: RawByteString;
+  ci, frombinary: boolean;
+  i, j: integer;
+begin
+  SetLength(keys, N);
+  SetLength(values, N);
+  for ci := false to true do
+  begin
+    // three equal keys, including case-insensitive equivalence
+    keys[0] := 'a';
+    keys[1] := 'a';
+    if ci then
+      keys[1] := 'A';
+    keys[2] := 'a';
+    for i := 3 to N - 1 do
+      keys[i] := Int32ToUtf8(i);
+    json := '{';
+    for i := 0 to N - 1 do
+    begin
+      values[i] := Int32ToUtf8(i);
+      if i <> 0 then
+        json := json + ',';
+      json := json + '"' + keys[i] + '":"' + values[i] + '"';
+    end;
+    json := json + '}';
+    // same serialization as TSynDictionary.SaveToBinary, but allow duplicates
+    binary := AlgoSynLZ.Compress(
+      DynArraySave(keys, TypeInfo(TRawUtf8DynArray)) +
+      DynArraySave(values, TypeInfo(TRawUtf8DynArray)));
+    for frombinary := false to true do
+    begin
+      dict := TSynDictionary.Create(TypeInfo(TRawUtf8DynArray),
+        TypeInfo(TRawUtf8DynArray), ci);
+      try
+        if frombinary then
+          Check(dict.LoadFromBinary(binary))
+        else
+          Check(dict.LoadFromJson(json));
+        CheckEqual(dict.Count, N);
+        CheckEqual(dict.SaveToJson, json);
+        Check(length(dict.TimeOut) = 0);
+        // non-expiring loads may contain duplicate keys too. The sparse
+        // removal must rehash, preserving the other equivalent entries.
+        SetLength(requested, 3);
+        requested[0] := 'a';
+        requested[1] := '10';
+        if ci then
+          requested[2] := 'A'
+        else
+          requested[2] := 'a';
+        CheckEqual(dict.DeleteSeveral(pointer(requested), 3), 2);
+        CheckEqual(dict.Count, N - 2);
+        key := 'a';
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, '1');
+        key := '10';
+        CheckEqual(dict.Find(key), -1);
+        dict.TimeOutSeconds := 60; // clears the dictionary before enabling timeout
+        CheckEqual(dict.Count, 0);
+        if frombinary then
+          Check(dict.LoadFromBinary(binary))
+        else
+          Check(dict.LoadFromJson(json));
+        CheckEqual(dict.Count, N);
+        CheckEqual(dict.SaveToJson, json); // retain every loaded entry and its order
+        key := 'a';
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, '0');
+        // expire the first two duplicate keys (5% density): a mapped deletion
+        // would lose the third duplicate during collision chain repair
+        timeouts := dict.TimeOut;
+        for i := 0 to N - 1 do
+          timeouts[i] := TIX + 1;
+        timeouts[0] := TIX - 1;
+        timeouts[1] := TIX - 1;
+        timeouts := nil;
+        CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), 2);
+        CheckEqual(dict.Count, N - 2);
+        dict.CopyValues(copied);
+        CheckEqual(length(copied), N - 2);
+        for i := 2 to N - 1 do
+        begin
+          j := i - 2;
+          CheckEqual(copied[j], values[i]);
+          CheckEqual(dict.Find(keys[i]), j);
+          Check(dict.FindAndCopy(keys[i], value, false));
+          CheckEqual(value, values[i]);
+          CheckEqual(dict.TimeOut[j], TIX + 1);
+        end;
+        // the next expiration can empty the dictionary, and insertion works
+        CheckEqual(dict.DeleteDeprecated(Int64(TIX + 2) * 1000), N - 2);
+        CheckEqual(dict.Count, 0);
+        Check(length(dict.TimeOut) = 0);
+        key := 'a';
+        value := 'reused';
+        CheckEqual(dict.Add(key, value), 0);
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, 'reused');
+      finally
+        dict.Free;
+      end;
+    end;
+  end;
+end;
+
 procedure TTestCoreBase._TDynArray;
 var
   AI, AI2: TIntegerDynArray;
@@ -1885,8 +2883,8 @@ const
     F.Minor := i + 1;
     F.Release := i + 2;
     F.Build := i + 3;
-    F.Main := IntToString(i + 1000);
-    F.Detailed := IntToString(2000 - i);
+    F.Main := mormot.core.text.IntToString(i + 1000);
+    F.Detailed := mormot.core.text.IntToString(2000 - i);
     F.BuildDateTime := BUILDDATETIME;
     F.BuildYear := i + 2011;
   end;
@@ -1899,7 +2897,7 @@ const
     for i := 0 to AFP.Count - 1 do
     begin
       Check(AF2[i].value = i);
-      Check(AF2[i].Text = IntToString(i));
+      Check(AF2[i].Text = mormot.core.text.IntToString(i));
       Fill(F1, i * 2);
       Fill(F2, i * 2 + 1);
       Check(RecordEquals(F1, AF2[i].V1, TypeInfo(TFV)));
@@ -1927,6 +2925,38 @@ const
     for i := 0 to 16256 do
       Check(IA[i] = i * 5);
     CheckHash(D.SaveTo, $55A23EC0, 'test64k');
+  end;
+
+  procedure TestBinaryArrayBounds;
+  var
+    a: TRawUtf8DynArray;
+    b: TIntegerDynArray;
+
+    procedure CheckCount(var value; info: PRttiInfo; count: cardinal);
+    var
+      original, binary, tmp: RawByteString;
+      buf: array[0..4] of byte;
+    begin
+      original := DynArraySave(value, info); // one item, one-byte count
+      Check(BinaryLoad(@value, original, info, [rkDynArray]));
+      ToVarUInt32(count, @buf[0]);
+      FastSetRawByteString(tmp, @buf, ToVarUInt32Length(count));
+      binary := copy(original, 1, 2) + tmp + copy(original, 4, MaxInt);
+      try
+        BinaryLoad(@value, binary, info, [rkDynArray]);
+        Check(false, 'invalid binary array count');
+      except
+        on E: EFastReader do
+          Check(DynArraySave(value, info) = original, 'reject before allocation');
+      end;
+    end;
+
+  begin
+    SetLength(a, 1); // empty string occupies just one encoded byte
+    CheckCount(a, TypeInfo(TRawUtf8DynArray), 2);
+    CheckCount(a, TypeInfo(TRawUtf8DynArray), cardinal(MaxInt) + 1);
+    SetLength(b, 1);
+    CheckCount(b, TypeInfo(TIntegerDynArray), 2);
   end;
 
   procedure TestCities;
@@ -1971,6 +3001,7 @@ begin
   h := TypeInfoToHash(TypeInfo(TAmountIDynArray));
   Check(h=$4051BAC,'TypeInfoToHash(TAmountIDynArray)');
   }
+  TestBinaryArrayBounds;
   Check(not IsRawUtf8DynArray(nil), 'IsRawUtf8DynArray0');
   Check(IsRawUtf8DynArray(TypeInfo(TRawUtf8DynArray)), 'IsRawUtf8DynArray1');
   Check(IsRawUtf8DynArray(TypeInfo(TRawUtf8DynArray1)), 'IsRawUtf8DynArray11');
@@ -2168,6 +3199,21 @@ begin
     Check(AI[i] = i);
   for i := 0 to 1999 do
     Check(AI[i + 50001] = 49000 - i);
+  AI2P.Init(TypeInfo(TIntegerDynArray), AI2, @count);
+  for i := 1 to 5 do
+    Check(AI2P.Add(i) = i - 1);
+  Check(AI2P.Capacity = 2000); // external count is less than length(AI2)
+  AIP.Clear;
+  AIP.AddDynArray(@AI2P, 2);
+  AIP.AddDynArray(@AI2P, 5);
+  AIP.AddDynArray(@AI2P, 6);
+  AIP.AddDynArray(@AI2P, 0, 0);
+  CheckEqual(AIP.SaveToJson, '[3,4,5]');
+  AIP.AddDynArray(@AI2P, 3, 10);
+  AIP.AddDynArray(@AI2P, 1, 2);
+  AIP.AddDynArray(@AI2P, -1); // = all items
+  CheckEqual(AIP.SaveToJson, '[3,4,5,4,5,2,3,1,2,3,4,5]');
+  CheckEqual(AIP.AddArray(AI2, -1), length(AI2));
   // validate TSynValidates (an array of classes is an array of PtrInt)
   AVP.Init(TypeInfo(TSynValidates), AV);
   for i := 0 to 1000 do
@@ -2417,8 +3463,8 @@ begin
       Check(Minor = i + 1);
       Check(Release = i + 2);
       Check(Build = i + 3);
-      Check(Main = IntToString(i + 1000));
-      Check(Detailed = IntToString(2000 - i));
+      Check(Main = mormot.core.text.IntToString(i + 1000));
+      Check(Detailed = mormot.core.text.IntToString(2000 - i));
       CheckSame(BuildDateTime, BUILDDATETIME);
       Check(BuildYear = i + 2011);
     end;
@@ -2553,7 +3599,7 @@ begin
     Fill(F2.V1, i * 2);
     F2.Value := i;
     Fill(F2.V2, i * 2 + 1);
-    F2.Text := IntToString(i);
+    F2.Text := mormot.core.text.IntToString(i);
     Check(AFP.Add(F2) = i);
   end;
   Check(AFP.Count = 1001);
@@ -2676,7 +3722,7 @@ begin
   ACities.Clear;
   for i := 0 to 10000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     Check(ACities.Add(City) = i);
@@ -2689,7 +3735,7 @@ begin
   CheckEqual(count, 0);
   for i := 0 to 100000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     Check(ACities.Add(City) = i);
@@ -2962,6 +4008,9 @@ type
     fYearOfBirth: Int64;
     fYearOfDeath: integer;
     fEnum: TEnum;
+    fCaption: RawUtf8;
+    function GetCaption: RawUtf8;
+    procedure SetCaption(const Value: RawUtf8);
     function GetEnum: TEnum;
     procedure SetEnum(const Value: TEnum);
   published // properties are in another order
@@ -2975,6 +4024,10 @@ type
       read fYearOfDeath write fYearOfDeath;
     property Enum: TEnum
       read GetEnum write SetEnum;
+    property Caption: RawUtf8
+      read GetCaption write fCaption;
+    property OwnCaption: RawUtf8
+      read fCaption write SetCaption;
   end;
 
   TPeopleR = packed record
@@ -3005,6 +4058,18 @@ type
      Nome: RawUtf8;
      Cpf: RawUtf8;
    end;
+
+function TPeople2.GetCaption: RawUtf8;
+begin
+  result := fCaption;
+  if result = '' then
+    result := fLastName; // default value
+end;
+
+procedure TPeople2.SetCaption(const Value: RawUtf8);
+begin
+  fCaption := Value;
+end;
 
 function TPeople2.GetEnum: TEnum;
 begin
@@ -3133,6 +4198,21 @@ begin
     CheckEqual(o1.LastName, o2.LastName);
     CheckEqual(o1.YearOfBirth, o2.YearOfBirth);
     CheckEqual(o1.YearOfDeath, o2.YearOfDeath);
+    // TRttiFilter on a property with a getter and a direct field write
+    fo := TRttiFilter.Create(TPeople2);
+    try
+      fo.AddClass('Caption', [TSynValidateNonVoidText, TSynFilterUpperCase]);
+      CheckEqual(o2.Caption, 'titi');
+      Check(fo.Validate(o2) = '', 'getter validate');
+      fo.Filter(o2);
+      CheckEqual(o2.Caption, 'TITI', 'getter filter');
+      CheckEqual(o2.LastName, 'titi');
+      // and the reverse: a direct field read and a setter
+      CheckEqual(Rtti.RegisterClass(o2).Props.Find('OwnCaption')^.
+        GetValueText(o2), 'TITI', 'setter');
+    finally
+      fo.Free;
+    end;
     // TRecordPeople <--> TOrmPeople record/class mapping
     p.YearOfBirth := -1;
     CheckEqual(p.YearOfBirth, -1);
@@ -3207,6 +4287,43 @@ begin
     CheckEqual(r.YearOfBirth, o2.YearOfBirth);
     CheckEqual(r.Unused, 0);
     Check(r.Enum = e4);
+    // Map() should replace what AutoMap defined, in both directions
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map('LastName', 'FirstName');
+    r.LastName := 'keep';
+    m.ToB(o2, @r);
+    CheckEqual(r.FirstName, 'titi', 'map1');
+    CheckEqual(r.LastName, 'keep', 'map2');
+    CheckEqual(m.Compare(o2, @r), 0, 'map3');
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map('FirstName', 'LastName');
+    r.LastName := 'new';
+    r.FirstName := 'keep';
+    m.ToA(o2, @r);
+    Check(o2.FirstName = 'new', 'map4');
+    CheckEqual(o2.LastName, 'titi', 'map5');
+    CheckEqual(m.Compare(o2, @r), 0, 'map6');
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map([
+      'LastName', '',            // ignored
+      '',         'YearOfBirth']);
+    r.LastName := 'keep';
+    r.YearOfBirth := 1;
+    m.ToB(o2, @r);
+    CheckEqual(r.LastName, 'keep', 'map7');
+    CheckEqual(r.YearOfBirth, 1, 'map8');
+    m.ToA(o2, @r);
+    CheckEqual(o2.LastName, 'titi', 'map9');
+    CheckEqual(o2.YearOfBirth, 1926, 'map10');
+    CheckEqual(m.Compare(o2, @r), 0, 'map11');
+    // an unknown name should not remove the mapping of the other direction
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map([
+      'RowID',    'YearOfBirth',
+      'LastName', 'Unknown']);
+    m.ToB(o2, @r);
+    CheckEqual(r.YearOfBirth, 1926, 'map12');
+    r.LastName := 'titi';
+    o2.LastName := '';
+    m.ToA(o2, @r);
+    CheckEqual(o2.LastName, 'titi', 'map13');
+    o2.FirstName := 'toto';
     // TPeople2 <--> TPeopleR class/record custom fields mapping with TRttiMap
     m.Init(TPeople2, TypeInfo(TPeopleR)).Map([
       'firstName',   'lastname', // inverted
@@ -3391,6 +4508,10 @@ var
   {$endif FPC}
   i: PtrInt;
   l: TSynList;
+  ol: TSynObjectListLocked;
+  snapshot: TPointerDynArray;
+  refs: array[0..4] of TBulkDeleteObject;
+  destroyed: integer;
 begin
   l := TSynList.Create;
   try
@@ -3414,9 +4535,71 @@ begin
      inc(i);
    end;
    {$endif HASITERATORS}
+   l.Clear;
+   for i := 0 to 5 do
+     l.Add(pointer(i));
+   snapshot := l.List;
+   CheckEqual(l.DeleteRange(-1, 1), 0);
+   CheckEqual(l.DeleteRange(4, 3), 0);
+   CheckEqual(l.DeleteSeveral([1, 1]), 0);
+   CheckEqual(l.DeleteSeveral([3, 1]), 0);
+   CheckEqual(l.DeleteSeveral([0, 6]), 0);
+   CheckEqual(l.DeleteSeveral([]), 0);
+   CheckEqual(l.Count, 6);
+   CheckEqual(l.DeleteSeveral([1, 4]), 2);
+   CheckEqual(l.Count, 4);
+   Check(l[0] = nil);
+   Check(l[1] = pointer(2));
+   Check(l[2] = pointer(3));
+   Check(l[3] = pointer(5));
+   for i := 0 to 5 do
+     Check(snapshot[i] = pointer(i));
+   snapshot := nil;
+   CheckEqual(l.DeleteRange(1, 2), 2);
+   Check(l[1] = pointer(5));
+   CheckEqual(l.DeleteSeveral([0, 1]), 2);
+   CheckEqual(l.Count, 0);
+   CheckEqual(l.Add(pointer(7)), 0);
   finally
     l.Free;
   end;
+  // positional methods also work on object lists, under the caller's lock
+  destroyed := 0;
+  ol := TSynObjectListLocked.Create(true);
+  try
+    for i := 0 to high(refs) do
+    begin
+      refs[i] := TBulkDeleteObject.Create;
+      refs[i].Destroyed := @destroyed;
+      ol.Add(refs[i]);
+    end;
+    ol.Safe.WriteLock;
+    try
+      CheckEqual(ol.DeleteSeveral([1, 5]), 0);
+      CheckEqual(destroyed, 0);
+      snapshot := ol.List;
+      CheckEqual(ol.DeleteSeveral([0, 2]), 2);
+      CheckEqual(destroyed, 2);
+      Check(ol[0] = pointer(refs[1]));
+      Check(ol[1] = pointer(refs[3]));
+      Check(snapshot[0] = pointer(refs[0])); // addresses only: objects were freed
+      Check(snapshot[2] = pointer(refs[2]));
+      snapshot := nil;
+      CheckEqual(ol.DeleteRange(1, 2, {dontfree=}true), 2);
+      CheckEqual(destroyed, 2);
+      refs[3].Free;
+      refs[4].Free;
+      CheckEqual(ol.Count, 1);
+      CheckEqual(ol.DeleteRange(0, 1), 1);
+      CheckEqual(ol.Count, 0);
+      CheckEqual(destroyed, 5);
+    finally
+      ol.Safe.WriteUnLock;
+    end;
+  finally
+    ol.Free;
+  end;
+  CheckEqual(destroyed, 5);
 end;
 
 procedure TTestCoreBase._GUID;
@@ -3427,6 +4610,7 @@ var
   g, g2: TGuid;
   h, h2: THash512Rec;
   pt: TRttiParserType;
+  rc: TRttiCustom;
 const
   Guid: TGuid = '{c9a646d3-9c61-4cb7-bfcd-ee2522c8f633}';
 begin
@@ -3444,6 +4628,12 @@ begin
   Check(IsEqualGuid(g2, Guid));
   Check(GuidToString(Guid) = '{C9A646D3-9C61-4CB7-BFCD-EE2522C8F633}');
   Check(IsEqualGuid(RawUtf8ToGuid(s), Guid));
+  // oldest Delphi can't compile TypeInfo(TGuid) -> use PT_INFO[ptGuid]
+  rc := Rtti.RegisterType(PT_INFO[ptGuid]);
+  Check(rc.ValueSetText(@g, s));
+  Check(IsEqualGuid(g, Guid));
+  Check(rc.ValueSetText(@g, ''), 'void');
+  Check(IsNullGuid(g));
   Check(TrimGuid(s));
   CheckEqual(s, 'c9a646d39c614cb7bfcdee2522c8f633');
   FillZero(g);
@@ -3703,11 +4893,12 @@ type
   TRunRedirectTest = class
   public
     Output: RawUtf8;
-    Calls: integer;
-    FirstCallEmpty, AbortOnText: boolean;
+    Calls, Bytes: integer;
+    FirstCallEmpty, AbortOnText, RaiseOnText: boolean;
     SeenPid: cardinal;
     ThreadIndex: PtrInt;
     function OnOutput(const text: RawByteString; pid: cardinal): boolean;
+    function OnCount(const text: RawByteString; pid: cardinal): boolean;
   end;
 
 function TRunRedirectTest.OnOutput(const text: RawByteString; pid: cardinal): boolean;
@@ -3720,6 +4911,173 @@ begin
   Output := Output + text;
   result := AbortOnText and
             (text <> '');
+end;
+
+function TRunRedirectTest.OnCount(const text: RawByteString; pid: cardinal): boolean;
+begin
+  inc(Calls);
+  inc(Bytes, length(text));
+  SeenPid := pid;
+  ThreadIndex := TSynLog.ThreadIndex;
+  if RaiseOnText then
+    raise ESynLogSilent.Create('test output callback failure');
+  result := false;
+end;
+
+// reuse the thread number recycling test for callback failure scenarios
+procedure TTestCoreBase.CheckExternalProcessCallbacks;
+const
+  DATA_SIZE = 1 shl 18; // above the normal pipe capacity
+  {$ifdef OSWINDOWS}
+  ECHO = 'cmd /c echo hi';
+  BOTH = 'cmd /d /c "type mormot-callback.tmp & ' +
+         'type mormot-callback.tmp >&2 & exit /b 3"';
+  {$else}
+  ECHO = 'echo hi';
+  BOTH = 'cat mormot-callback.tmp; cat mormot-callback.tmp >&2; exit 3';
+  {$endif OSWINDOWS}
+var
+  p: TExternalProcess;
+  r, e: TRunRedirectTest;
+  data: RawByteString;
+  fn: TFileName;
+  expected: TExternalProcessCallbackFailures;
+  i, code: integer;
+  ndx: PtrInt;
+begin
+  fn := WorkDir + 'mormot-callback.tmp';
+  SetLength(data, DATA_SIZE);
+  FillCharFast(pointer(data)^, DATA_SIZE, ord('x'));
+  if CheckFailed(FileFromString(data, fn), 'callback data') then
+    exit;
+  r := TRunRedirectTest.Create;
+  e := TRunRedirectTest.Create;
+  try
+    ndx := 0;
+    for i := 0 to 19 do
+    begin
+      // 17 short successful runs and 3 failure runs, no extra Start() calls
+      expected := [];
+      r.RaiseOnText := (i = 1) or (i = 3);
+      e.RaiseOnText := (i = 2) or (i = 3);
+      if r.RaiseOnText then
+        include(expected, epcfOutput);
+      if e.RaiseOnText then
+        include(expected, epcfError);
+      r.Calls := 0;
+      e.Calls := 0;
+      r.Bytes := 0;
+      e.Bytes := 0;
+      p := TExternalProcess.Create;
+      try
+        p.OnOutput := r.OnCount;
+        if expected = [] then
+        begin
+          if CheckFailed(p.Start(ECHO), 'threadnumber') then
+            exit;
+          CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
+          Check(p.CallbackFailures = [], 'no callback failure');
+        end
+        else
+        begin
+          p.OnError := e.OnCount;
+          if CheckFailed(p.Start(BOTH, '', WorkDir,
+              RUN_PROCESS - [roStderrMerge] + [roStderrPipe]), 'callbacks') then
+            exit;
+          code := p.WaitFor(10000);
+          if CheckFailed(code = 3, 'callback failure must not block child') then
+          begin
+            p.Kill; // fail quickly on regression, do not wait for graceful exit
+            exit;
+          end;
+          CheckEqual(p.ExitCode, 3, 'callback exitcode');
+          CheckEqual(p.WaitFor(0), 3, 'callback wait again');
+          Check(p.CallbackFailures = expected, 'callback failures');
+          if r.RaiseOnText then
+            CheckEqual(r.Calls, 1, 'failed stdout callback suppressed')
+          else
+            CheckEqual(r.Bytes, DATA_SIZE, 'healthy stdout drained');
+          if e.RaiseOnText then
+            CheckEqual(e.Calls, 1, 'failed stderr callback suppressed')
+          else
+            CheckEqual(e.Bytes, DATA_SIZE, 'healthy stderr drained');
+          CheckEqual(p.ReadAvailable, '', 'callback stdout not buffered');
+          CheckEqual(p.ReadErrorAvailable, '', 'callback stderr not buffered');
+        end;
+        Check(r.SeenPid = p.Pid, 'callback pid');
+      finally
+        p.Free;
+      end;
+      if i = 0 then
+        ndx := r.ThreadIndex;
+    end;
+    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
+  finally
+    e.Free;
+    r.Free;
+    DeleteFile(fn);
+  end;
+end;
+
+procedure TTestCoreBase.CheckStdinContent;
+const
+  {$ifdef OSWINDOWS}
+  ECHO = 'cmd /d /c type mormot-stdin.tmp & findstr "^"';
+  QUIT = 'cmd /c exit';
+  SLEEP = 'ping -n 30 127.0.0.1';
+  {$else}
+  ECHO = 'cat mormot-stdin.tmp; cat';
+  QUIT = 'true';
+  SLEEP = 'sleep 30';
+  {$endif OSWINDOWS}
+var
+  p: TExternalProcess;
+  data: RawByteString;
+  i: integer;
+  tix: Int64;
+begin
+  SetLength(data, 1 shl 18); // above any pipe capacity
+  for i := 0 to length(data) - 1 do
+    case i and 63 of
+      62: data[i + 1] := #13;
+      63: data[i + 1] := #10;
+    else
+      data[i + 1] := AnsiChar(65 + i mod 26);
+    end;
+  FileFromString(data, WorkDir + 'mormot-stdin.tmp');
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(ECHO, '', WorkDir, RUN_PROCESS + [roStdinPipe]), 'duplex');
+    CheckEqual(p.WaitFor(15000), 0, 'write before read');
+    Check(p.ReadAvailable = data + data, 'complete output and echoed input');
+  finally
+    p.Free;
+    DeleteFile(WorkDir + 'mormot-stdin.tmp');
+  end;
+  // the remaining tests intentionally close a pipe with a pending write
+  if fOwner.MultiThread
+     {$ifdef OSPOSIX} or IsDebuggerPresent {$endif} then
+    exit; // SIGPIPE may stop the debugger even when ignored by the RTL
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(QUIT, '', '', RUN_PROCESS + [roStdinPipe]), 'unread input');
+    CheckEqual(p.WaitFor(5000), 0, 'closed input');
+  finally
+    p.Free;
+  end;
+  tix := GetTickCount64;
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(SLEEP, '', '', RUN_PROCESS + [roStdinPipe]), 'idle reader');
+    SleepHiRes(50); // allow the stdin pipe to fill
+    p.Terminate(0);
+  finally
+    p.Free;
+  end;
+  Check(GetTickCount64 - tix < 5000, 'cancel with pending input');
 end;
 
 {$ifdef OSPOSIX}
@@ -3809,6 +5167,28 @@ begin
   result := GetInteger(pointer(s));
 end;
 
+{$ifdef OSANDROID}
+// the shell may ignore SIGPIPE by itself (e.g. some vendor mksh), and toybox
+// commands like cat reset it: check the "SigIgn:" mask of awk instead
+// - returns 1 if SIGPIPE is ignored, 0 if not, -1 if no valid mask was found
+function ChildIgnoresSigPipe(const status: RawUtf8): integer;
+var
+  i: PtrInt;
+  p: PUtf8Char;
+  mask: Int64;
+begin
+  result := -1;
+  i := PosEx('SigIgn:', status);
+  if i = 0 then
+    exit;
+  p := @PByteArray(status)[i + 6];
+  while p^ in [#9, ' '] do
+    inc(p);
+  if HexDisplayToInt64(PAnsiChar(p), mask) then
+    result := ord(mask and (Int64(1) shl (SIGPIPE - 1)) <> 0);
+end;
+{$endif OSANDROID}
+
 procedure TTestCoreBase.DoRunRedirect(Dummy: TObject);
 var
   r: TRunRedirectTest;
@@ -3827,12 +5207,16 @@ var
     options: TRunOptions = RUN_CMD; const env: TRunArg = '';
     const wrkdir: TFileName = '');
   begin
+    if OSVersion32.os = osAlpine then
+      NotifyProgress(['Run ', cmd]);
     start := GetTickCount64;
     output := RunRedirect(cmd, @exitcode, nil, 10000, true, env, wrkdir, options);
+    if OSVersion32.os = osAlpine then
+      NotifyProgress([exitcode]);
     CheckEqual(exitcode, expectedexitcode, cmd);
     CheckEqual(output, expected, cmd);
     // should return as soon as the child exited, not after waitfordelayms
-    CheckUtf8(GetTickCount64 - start < 5000, cmd);
+    CheckUtf8(GetTickCount64 - start < 5000, 'timeout %', [cmd]);
   end;
 
 begin
@@ -3860,8 +5244,15 @@ begin
   CheckEqual(StringToUtf8(GetCurrentDir), StringToUtf8(cwd), 'wrkdir');
   // the child should not inherit an ignored SIGPIPE, e.g. from a server
   SigPipeIntercept;
-  Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
-  if not IsDebuggerPresent then
+  {$ifdef OSANDROID}
+  output := RunRedirect('awk /SigIgn/ /proc/self/status', @exitcode);
+  CheckEqual(exitcode, 0, 'sigign');
+  CheckEqual(ChildIgnoresSigPipe(output), 0, 'sigign');
+  {$else}
+  if not IsDebuggerPresent and not fOwner.MultiThread then
+    Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
+  {$endif OSANDROID}
+  if not IsDebuggerPresent and not fOwner.MultiThread then
   begin
     {$ifdef FPC}
     // a signal received by the calling thread should not abort the redirection
@@ -3914,14 +5305,17 @@ procedure TTestCoreBase.DoTExternalProcess(Sender: TObject);
 var
   p, b: TExternalProcess;
   r: TRunRedirectTest;
-  data, s, dir, tool: RawUtf8;
+  data, s, dir: RawUtf8;
+  {$ifndef OSANDROID}
+  tool: RawUtf8;
+  {$endif OSANDROID}
   cwd: TFileName;
   start: Int64;
   bg, pid, hfd: cint;
   fds: TFilDes;
   files, i: integer;
-  ndx: PtrInt;
 begin
+  CheckStdinContent;
   // basic execution with stdout and exit code
   p := TExternalProcess.Create;
   try
@@ -3984,7 +5378,10 @@ begin
     p.Free;
   end;
   // full duplex: Write() blocks until cat output is read by the thread
-  SetLength(data, 4 shl 20);
+  if fOwner.MultiThread then
+    SetLength(data, 256 shl 10)
+  else
+    SetLength(data, 4 shl 20);
   for i := 1 to length(data) do
     data[i] := AnsiChar(i * 7);
   p := TExternalProcess.Create;
@@ -4012,27 +5409,7 @@ begin
     p.Free;
     r.Free;
   end;
-  // the background thread releases its TSynLog thread number when it ends
-  r := TRunRedirectTest.Create;
-  try
-    ndx := 0;
-    for i := 0 to 19 do
-    begin
-      p := TExternalProcess.Create;
-      try
-        p.OnOutput := r.OnOutput;
-        Check(p.Start('echo hi'), 'threadnumber');
-        CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
-      finally
-        p.Free;
-      end;
-      if i = 0 then
-        ndx := r.ThreadIndex;
-    end;
-    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
-  finally
-    r.Free;
-  end;
+  CheckExternalProcessCallbacks;
   // explicit arguments are neither parsed nor given to the shell
   p := TExternalProcess.Create;
   try
@@ -4042,6 +5419,7 @@ begin
   finally
     p.Free;
   end;
+  {$ifndef OSANDROID} // no /bin/sh, and app data files are not executable (W^X)
   // the executable is searched in the PATH of the child environment
   dir := StringToUtf8(TemporaryFileName);
   Check(CreateDir(Utf8ToString(dir)), 'dir');
@@ -4058,6 +5436,7 @@ begin
   end;
   DeleteFile(Utf8ToString(tool));
   RemoveDir(Utf8ToString(dir));
+  {$endif OSANDROID}
   // wrkdir is applied to the child process only
   cwd := GetCurrentDir;
   dir := '/';
@@ -4224,18 +5603,24 @@ begin
       p.Free;
     end;
   end;
+  if fOwner.MultiThread or IsDebuggerPresent then
+    exit; // deliberate SIGPIPE/EPIPE and process-wide leak checks
   // the child should not inherit an ignored SIGPIPE, e.g. from a server
   SigPipeIntercept;
   p := TExternalProcess.Create;
   try
+    {$ifdef OSANDROID}
+    Check(p.Start('awk /SigIgn/ /proc/self/status'), 'sigpipe');
+    CheckEqual(p.WaitFor(10000), 0, 'sigpipe');
+    CheckEqual(ChildIgnoresSigPipe(p.ReadAvailable), 0, 'sigpipe');
+    {$else}
     Check(p.Start('kill -PIPE $$; echo alive'), 'sigpipe');
     CheckEqual(p.WaitFor(10000), -SIGPIPE, 'sigpipe');
     CheckEqual(p.ReadAvailable, '', 'sigpipe');
+    {$endif OSANDROID}
   finally
     p.Free;
   end;
-  if IsDebuggerPresent then
-    exit; // those last tests are not debugger friendly
   // writing to an ended process returns false, and raises no SIGPIPE
   p := TExternalProcess.Create;
   try
@@ -4250,8 +5635,6 @@ begin
   finally
     p.Free;
   end;
-  if fOwner.MultiThread then
-    exit; // another thread is likely to open handles
   // no handle nor zombie leak
   files := OpenedHandles;
   pid := 0;
@@ -4348,10 +5731,24 @@ var
   start: Int64;
   pid: cardinal;
   files, i, timeout: integer;
-  ndx: PtrInt;
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
+  // native Windows command-line quoting (also used for SCM service paths)
+  Check(WinQuoteCommandArg('') = '""', 'empty');
+  Check(WinQuoteCommandArg('plain') = '"plain"', 'always quote');
+  Check(WinQuoteCommandArg('plain', false) = 'plain', 'optional quote');
+  Check(WinQuoteCommandArg('', false) = '""', 'optional empty');
+  Check(WinQuoteCommandArg('a b', false) = '"a b"', 'space');
+  Check(WinQuoteCommandArg('a'#9'b', false) = '"a'#9'b"', 'tab');
+  Check(WinQuoteCommandArg('q"x') = '"q\"x"', 'quote');
+  Check(WinQuoteCommandArg('q\"x') = '"q\\\"x"', 'backslash before quote');
+  Check(WinQuoteCommandArg('c:\d\') = '"c:\d\\"', 'trailing backslash');
+  Check(WinQuoteCommandArg('c:\d\', false) = 'c:\d\', 'unquoted path');
+  Check(WinQuoteCommandArg('e f\', false) = '"e f\\"', 'quoted path');
+  Check(WinQuoteCommandArg('NAME=a b\') = '"NAME=a b\\"', 'definition');
+  if not (wsWine in WindowsSpecs) then // findstr limination
+    CheckStdinContent;
   // basic execution with stdout and exit code - no shell on Windows
   p := TExternalProcess.Create;
   try
@@ -4402,7 +5799,11 @@ begin
   if not (wsWine in WindowsSpecs) then // findstr limination
   begin
     // full duplex: Write() blocks until findstr output is read by the thread
-    for i := 1 to 300000 do
+    if fOwner.MultiThread then
+      files := 25000
+    else
+      files := 300000;
+    for i := 1 to files do
       Append(data, ['line ', i, #13#10]);
     p := TExternalProcess.Create;
     try
@@ -4430,27 +5831,7 @@ begin
     p.Free;
     r.Free;
   end;
-  // the background thread releases its TSynLog thread number when it ends
-  r := TRunRedirectTest.Create;
-  try
-    ndx := 0;
-    for i := 0 to 19 do
-    begin
-      p := TExternalProcess.Create;
-      try
-        p.OnOutput := r.OnOutput;
-        Check(p.Start('cmd /c echo hi'), 'threadnumber');
-        CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
-      finally
-        p.Free;
-      end;
-      if i = 0 then
-        ndx := r.ThreadIndex;
-    end;
-    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
-  finally
-    r.Free;
-  end;
+  CheckExternalProcessCallbacks;
   // explicit arguments are quoted as CommandLineToArgvW() expects: cmd
   // "echo" shows the command line as it was received
   p := TExternalProcess.Create;
@@ -4587,6 +5968,8 @@ begin
       p.Free;
     end;
   end;
+  if fOwner.MultiThread then
+    exit; // other threads may create handles, as in the POSIX test
   // no handle leak
   files := OpenedHandles;
   for i := 1 to 100 do
@@ -4682,6 +6065,60 @@ begin
     CheckEqual(f, 'file.txt');
     Check(c.Get('t', t));
     CheckEqual(t, 1);
+    // a flag may be parsed as either an option or a parameter
+    c.Clear;
+    c.CaseSensitiveNames := false;
+    c.RawParams := CsvToRawUtf8DynArray(
+      '--RUN config.json --preprocess --define NAME=value', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := c.ArgU(0);
+    CheckEqual(f, '');
+    Check(c.Flag('&run', f));
+    CheckEqual(f, 'config.json');
+    Check(c.Flag('preprocess', f));
+    Check(not c.Flag('check', f));
+    CheckEqual(f, 'config.json');
+    CheckEqual(c.Param('define'), 'NAME=value');
+    CheckEqual(length(c.Args), 0);
+    CheckEqual(length(c.Options), 1);
+    CheckEqual(length(c.Names), 2);
+    CheckEqual(c.DetectUnknown, '');
+    // a positional value or an explicit parameter value is also supported
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('config.json --run', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := c.ArgU(0);
+    Check(c.Flag('run', f));
+    CheckEqual(f, 'config.json');
+    CheckEqual(c.DetectUnknown, '');
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('-r=config.json', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := '';
+    Check(c.Flag(['r', 'run'], f));
+    CheckEqual(f, 'config.json');
+    CheckEqual(c.DetectUnknown, '');
+    // a second occurrence or value is left for DetectUnknown
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('--run --run config.json', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := '';
+    Check(c.Flag('run', f));
+    CheckEqual(c.DetectUnknown, 'Unexpected --run config.json parameter'#10);
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('first --run second', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := c.ArgU(0);
+    Check(c.Flag('run', f));
+    CheckEqual(f, 'first');
+    CheckEqual(c.DetectUnknown, 'Unexpected --run second parameter'#10);
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('--run=', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := '';
+    Check(c.Flag('run', f));
+    CheckEqual(f, '');
+    CheckEqual(c.DetectUnknown, 'Unexpected --run  parameter'#10);
     // regression for #654: positional argument after a parameter
     c.Clear;
     c.RawParams := CsvToRawUtf8DynArray(
@@ -5176,6 +6613,37 @@ begin
     check(match.Match('abxcy123d'));
     check(not match.Match('abcyd'));
     check(not match.Match('abxcyde'));
+    match.Prepare('?', false, reuse);
+    check(match.Match('a'));
+    check(not match.Match(''));
+    check(not match.Match('ab'));
+    match.Prepare('*.[ch]', false, reuse);
+    check(match.Match('.c'));
+    check(match.Match('a.c'));
+    check(match.Match('ab.cd.h'));
+    check(not match.Match('ls'));
+    check(not match.Match('c'));
+    check(not match.Match('a.o'));
+    check(not match.Match('a.cc'));
+    match.Prepare('disk*[0-9]', false, reuse);
+    check(match.Match('disk1'));
+    check(match.Match('disk12'));
+    check(match.Match('disk a1'));
+    check(not match.Match('disk'));
+    check(not match.Match('disk1a'));
+    match.Prepare('[a-z]*~', false, reuse);
+    check(match.Match('a~'));
+    check(match.Match('a.pas~'));
+    check(not match.Match('a'));
+    check(not match.Match('a.pas'));
+    match.Prepare('[0-9]*?', false, reuse);
+    check(match.Match('12'));
+    check(match.Match('123'));
+    check(not match.Match('1'));
+    match.Prepare('[0-9]**', false, reuse);
+    check(match.Match('1'));
+    check(match.Match('12'));
+    check(not match.Match('a1'));
     match.Prepare(
       '************************************************' +
       '************************************************' +
@@ -5204,6 +6672,13 @@ begin
     Check(IsMatch('[a-z0-9]?[A-Z0-9]', V, true) = isword);
     Check(IsMatch('[A-Z0-9]*', V, true) = isword);
   end;
+  // SearchNoRange must retry after '*' even with ARM64 tagged pointers
+  V := 'test0' + RawUtf8(StringOfChar('0', 3)) + '.dbs';
+  Check(IsMatchs('test0*.dbs', V, false));
+  Check(IsMatchs('*.txt;test0*.dbs', V, false, ';'));
+  match.Prepare('test0*.dbs', false, true);
+  Check(match.Match(V));
+  Check(not match.Match('test0000.txt'));
 end;
 
 procedure TTestCoreBase._TExprParserMatch;
@@ -5257,6 +6732,14 @@ begin
         ['2', '57 2 3 4 1', '2 3', '41', '4 3', '3 5"7', '1 4 57', '1 4 6']);
     Test('1 - ( 4 & ( 5* + 6* ) )', ['1', '1 2 3', '2 1', '1 4', '1 57', '1 6'],
         ['2', '57 2 3 4 1', '2 3', '41', '4 3', '3 5"7', '1 4 57', '1 4 6']);
+    Test('ab+cD*', ['ab', 'x ab', 'cD', 'cDe'], ['AB', 'x Ab', 'cd', 'CDE']);
+  finally
+    s.Free;
+  end;
+  s := TExprParserMatch.Create({casesensitive=}false);
+  try
+    Test('ab+cD*', ['ab', 'x ab', 'cD', 'cDe', 'AB', 'x Ab', 'cd', 'CDE'],
+                   ['abc', 'c', 'x']);
   finally
     s.Free;
   end;
@@ -6024,10 +7507,21 @@ begin
   CheckEqual(bswap16($0001), $0100, 'bswap16');
   CheckEqual(bswap32($00010203), $03020100, 'bswap32');
   CheckEqual(Int64(bswap64($0001020304050607)), $0706050403020100, 'bswap64');
+  Check(Assigned(ByteScanIndex), 'ByteScanIndex dispatch');
+  CheckEqual(ByteScanIndexPas(pointer(i8), 100, 100), -1);
+  CheckEqual(ByteScanIndexPas(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(pointer(i8), 100, 100), -1);
   CheckEqual(ByteScanIndex(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(@i8[1], 100, 0), -1, 'aligned read');
   CheckEqual(ByteScanIndex(@i8[1], 100, 1), 0, 'unaligned read');
+  CheckEqual(ByteScanIndex(pointer(i8), 0, 0), -1, 'no byte');
+  CheckEqual(ByteScanIndex(nil, 0, 0), -1, 'nil');
+  {$ifdef CPUARM3264}
+  CheckEqual(ByteScanIndex(pointer(i8), -1, 0), -1, 'negative count');
+  CheckEqual(ByteScanIndex(nil, 1, 0), -1, 'nil positive count');
+  CheckEqual(ByteScanIndexPas(pointer(i8), -1, 0), -1, 'fallback negative');
+  CheckEqual(ByteScanIndexPas(nil, 1, 0), -1, 'fallback nil');
+  {$endif CPUARM3264}
   for i := 0 to n - 1 do
     Check(ByteScanIndex(pointer(i8), n, i) = i and 255);
   SetLength(i16, n);
@@ -6051,6 +7545,23 @@ begin
   i32 := nil;
   DeduplicateInteger(i32);
   CheckEqual(i32, nil);
+  CheckEqual(DeduplicateInteger(PIntegerArray(nil), 0), 0);
+  SetLength(i32, 6);
+  i32[0] := 3;
+  i32[1] := -1;
+  i32[2] := 3;
+  i32[3] := 2;
+  i32[4] := -1;
+  i32[5] := 123; // beyond the logical count
+  CheckEqual(DeduplicateInteger(PIntegerArray(pointer(i32)), 1), 1);
+  CheckEqual(i32[0], 3);
+  CheckEqual(DeduplicateInteger(PIntegerArray(pointer(i32)), 5), 3);
+  CheckEqual(length(i32), 6);
+  CheckEqual(i32[0], -1);
+  CheckEqual(i32[1], 2);
+  CheckEqual(i32[2], 3);
+  CheckEqual(i32[5], 123);
+  i32 := nil;
   SetLength(i32, 2);
   i32[0] := 1;
   QuickSortInteger(i32);
@@ -6604,6 +8115,93 @@ var
   Timer: TPrecisionTimer;
 begin
   HasFP80 := SizeOf(TSynExtended) <> SizeOf(double); // FP80 has full precision
+  i := 0;
+  // validate ToInteger / ToCardinal exact 32-bit conversion
+  Check(ToInteger('+123', i) and (i = 123));
+  Check(ToInteger('-123', i) and (i = -123));
+  Check(ToInteger('- 123', i) and (i = -123));
+  Check(ToInteger('  +123', i) and (i = 123));
+  Check(ToInteger('-0', i) and (i = 0));
+  Check(not ToInteger('', i));
+  Check(not ToInteger(' ', i));
+  Check(not ToInteger('-', i));
+  Check(not ToInteger('+', i));
+  Check(not ToInteger('12a', i));
+  Check(not ToInteger('-12a', i));
+  Check(ToInteger('12a', i, true) and (i = 12));
+  Check(ToInteger('-12a', i, true) and (i = -12));
+  Check(not ToInteger('2147483648a', i, true));
+  Check(not ToInteger('-2147483649a', i, true));
+  Check(ToInteger('2147483647', i));
+  CheckEqual(i, high(integer));
+  Check(ToInteger('-2147483648', i));
+  CheckEqual(i, low(integer));
+  Check(not ToInteger('2147483648', i));
+  Check(not ToInteger('-2147483649', i));
+  Check(not ToInteger('4294967297', i));
+  juint := 10;
+  Check(ToCardinal('0', juint));
+  CheckEqual(juint, 0);
+  Check(not ToCardinal('12a', juint));
+  CheckEqual(juint, 0); // not tolerant by default
+  Check(not ToCardinal('12.5', juint));
+  CheckEqual(juint, 0);
+  Check(ToCardinal('12a', juint, 0, {tolerant=}true));
+  CheckEqual(juint, 12); // tolerant by opt-in
+  Check(ToCardinal('1.2', juint, 0, {tolerant=}true));
+  CheckEqual(juint, 1);
+  Check(not ToCardinal('abc', juint));
+  Check(not ToCardinal('99', juint, 100));
+  juint := 0;
+  Check(ToCardinal('100', juint, 100));
+  CheckEqual(juint, 100);
+  Check(ToCardinal('4294967294', juint));
+  CheckEqual(juint, high(cardinal) - 1);
+  Check(ToCardinal('4294967295', juint));
+  CheckEqual(juint, high(cardinal));
+  Check(not ToCardinal('4294967296', juint));
+  Check(not ToCardinal('4294967297', juint));
+  // regular GetCardinalDef PtrUInt conversion - use 42 as universal marker
+  Check(GetCardinalDef('0', 42) = 0);
+  Check(GetCardinalDef('123', 42) = 123);
+  Check(GetCardinalDef('000123', 42) = 123);
+  Check(GetCardinalDef(' 123', 42) = 123);
+  Check(GetCardinalDef(#9#13#10'123', 42) = 123);
+  // tolerant parsing by design
+  Check(GetCardinalDef('12a', 42) = 12);
+  Check(GetCardinalDef('123 ', 42) = 123);
+  Check(GetCardinalDef('123.456', 42) = 123);
+  Check(GetCardinalDef('123ms', 42) = 123);
+  Check(GetCardinalDef('1e3', 42) = 1);
+  Check(GetCardinalDef('0abc', 42) = 0);
+  // default value on invalid input
+  Check(GetCardinalDef(nil, 42) = 42);
+  Check(GetCardinalDef('', 42) = 42);
+  Check(GetCardinalDef(' ', 42) = 42);
+  Check(GetCardinalDef('abc', 42) = 42);
+  Check(GetCardinalDef('-1', 42) = 42);
+  Check(GetCardinalDef('+1', 42) = 42);
+  // native unsigned boundaries
+  Check(GetCardinalDef('2147483648', 42) = $80000000);
+  Check(GetCardinalDef('4294967295', 42) = $ffffffff);
+  Check(GetCardinalDef('4294967295abc', 42) = $ffffffff);
+  {$ifdef CPU64}
+  Check(GetCardinalDef('4294967296', 42) = PtrUInt($100000000));
+  Check(GetCardinalDef('9223372036854775808', 42) = PtrUInt($8000000000000000));
+  Check(GetCardinalDef('18446744073709551615', 42) = high(PtrUInt));
+  Check(GetCardinalDef('18446744073709551615abc', 42) = high(PtrUInt));
+  {$endif CPU64}
+  // native arithmetic overflow at high(PtrUInt)
+  {$ifdef CPU64}
+  Check(GetCardinalDef('18446744073709551616', 42) = 42);
+  Check(GetCardinalDef('18446744073709551617', 42) = 42);
+  Check(GetCardinalDef('18446744073709551616abc', 42) = 42);
+  {$else}
+  Check(GetCardinalDef('4294967296', 42) = 42);
+  Check(GetCardinalDef('4294967297', 42) = 42);
+  Check(GetCardinalDef('4294967296abc', 42) = 42);
+  {$endif CPU64}
+  Check(GetCardinalDef('999999999999999999999999999', 42) = 42);
   a := '';
   AppendShortCardinal(0, a);
   check(a = '0');
@@ -7374,6 +8972,10 @@ begin
   CheckEqual(length(a), SizeOf(Int64) * 2);
   for i := 1 to length(a) do
     Check(a[1] = 'f');
+  CheckEqual(ParseHex0x('0xffffffff'), High(cardinal));
+  CheckEqual(ParseHex0x('0x100000000'), High(cardinal));
+  CheckEqual(ParseHex0x('123456789a', true), High(cardinal));
+  CheckEqual(ParseHex0x('00000000fffffffe;ext', true), $fffffffe);
   CheckEqual(ParseHex0x('0x3f',   {no0x=}false), $3f, '3f');
   CheckEqual(ParseHex0x('0x3ff',  {no0x=}false), $3ff, '3ff');
   CheckEqual(ParseHex0x(' 0x3ff', {no0x=}false), $3ff, '3ff2');
@@ -7460,7 +9062,7 @@ begin
     Check(SysUtils.IntToStr(k) = u);
     Check(IsAnsiCompatible(s));
     Check(Int64ToUtf8(k) = s);
-    Check(IntToString(k) = u);
+    Check(mormot.core.text.IntToString(k) = u);
     Check(format('%d', [k]) = u);
     Check(FormatUtf8('%', [k]) = s);
     Check(FormatSql('?', [], [k]) = ':(' + s + '):');
@@ -7763,6 +9365,47 @@ end;
 
 procedure TTestCoreBase.Utf8Slow(Context: TObject);
 
+  {$ifdef OSPOSIX}
+  procedure IcuCaseMappingTest;
+  const
+    // U+0130 and U+00DF expand with full mapping; also test Deseret surrogates
+    LOW_SRC: array[0..6] of word = ($41, $130, $130, $d801, $dc00, $5a, $dead);
+    LOW_DST: array[0..6] of word = ($61, $69, $69, $d801, $dc28, $7a, $dead);
+    UP_SRC:  array[0..6] of word = ($61, $df, $df, $d801, $dc28, $7a, $dead);
+    UP_DST:  array[0..6] of word = ($41, $df, $df, $d801, $dc00, $5a, $dead);
+    SIGMA_SRC: array[0..1] of word = ($039f, $03a3);
+    SIGMA_DST: array[0..1] of word = ($03bf, $03c2);
+  var
+    w: array[0..6] of word;
+    s: RawUtf8;
+  begin
+    if not icu.IsAvailable then
+      exit;
+    // check the exact-fit success path (ICU returns a negative warning)
+    CheckEqual(UpperCaseUnicode('acmeZ'), 'ACMEZ');
+    CheckEqual(LowerCaseUnicode('ACMEz'), 'acmez');
+    // preserve the contextual full mapping of final sigma
+    CheckEqual(LowerCaseUnicode(RawUnicodeToUtf8(PWideChar(@SIGMA_SRC), 2)),
+      RawUnicodeToUtf8(PWideChar(@SIGMA_DST), 2), 'ICU final sigma');
+    // check the returned length, converted data and untouched trailing sentinel
+    MoveFast(LOW_SRC, w, SizeOf(w));
+    CheckEqual(Unicode_InPlaceLower(PWideChar(@w), 6), 6, 'ICU lower length');
+    Check(CompareMem(@w, @LOW_DST, SizeOf(w)), 'ICU lower buffer');
+    CheckEqual(LowerCaseUnicode(RawUnicodeToUtf8(PWideChar(@LOW_SRC), 6)),
+      RawUnicodeToUtf8(PWideChar(@LOW_DST), 6), 'ICU lower expansion');
+    MoveFast(UP_SRC, w, SizeOf(w));
+    CheckEqual(Unicode_InPlaceUpper(PWideChar(@w), 6), 6, 'ICU upper length');
+    Check(CompareMem(@w, @UP_DST, SizeOf(w)), 'ICU upper buffer');
+    CheckEqual(UpperCaseUnicode(RawUnicodeToUtf8(PWideChar(@UP_SRC), 6)),
+      RawUnicodeToUtf8(PWideChar(@UP_DST), 6), 'ICU upper expansion');
+    // force the heap-allocated temporary buffer path too
+    s := RawUtf8OfChar('a', 4096) + RawUnicodeToUtf8(PWideChar(@UP_SRC), 6);
+    CheckEqual(UpperCaseUnicode(s),
+      RawUtf8OfChar('A', 4096) + RawUnicodeToUtf8(PWideChar(@UP_DST), 6),
+      'ICU upper expansion on heap');
+  end;
+  {$endif OSPOSIX}
+
   procedure CaseFoldingTest;
   const
     _CASEFOLDINGTESTS: array[0..23] of word =
@@ -7934,6 +9577,10 @@ const
   UTF8_UCS4: array[0..11] of cardinal = ($01, $81, $801, $fff, $ffff, $10000,
     UNICODE_MAX, UNICODE_MAX + 1, $1000000, $2000000, $10000000, $7f000000);
 begin
+  {$ifdef DELPHIPOSIX} // see #881
+  CheckEqual(Unicode_CodePage, DefaultSystemCodePage);
+  CheckEqual(CurrentAnsiConvert.CodePage, DefaultSystemCodePage);
+  {$endif DELPHIPOSIX}
   // Trim*() functions
   CheckEqual(TrimU(''), '');
   CheckEqual(TrimU('a'), 'a');
@@ -8180,6 +9827,9 @@ begin
   CheckEqual(U, '/var/');
   {$endif OSWINDOWS}
   CaseFoldingTest;
+  {$ifdef OSPOSIX}
+  IcuCaseMappingTest;
+  {$endif OSPOSIX}
   for i := 0 to high(ROWIDS) do
     Check(isRowID(ROWIDS[i]) = (i < 8));
   U := 'old1,old2,old3';
@@ -8216,7 +9866,7 @@ begin
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'ONTWTH'), 0);
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'TWONTW'), 1);
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'TWTHON'), 2);
-  CheckEqual(IdemPCharSep('one','one|two|three'), -1);
+  CheckEqual(IdemPCharSep('one','one|two|three|'), -1);
   CheckEqual(IdemPCharSep('one','ONE|TWO|THREE|'), 0);
   CheckEqual(IdemPCharSep('one','ZERO|ONE|TWO|THREE|'), 1);
   CheckEqual(IdemPCharSep('One','ONE|'), 0);
@@ -8980,6 +10630,31 @@ begin
   U1 := 'ab' + U + 'c';
   Check(Utf8TruncateToUnicodeLength(U1, 4));
   CheckEqual(U1, 'ab' + U, 'surrogates fit');
+  // reaching the UTF-16 limit is not necessarily a truncation (#862)
+  Check(not Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab' + U);
+  U1 := U + 'ab';
+  Check(not Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, U + 'ab');
+  U1 := U;
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, U);
+  U2 := HexToUtf8('c3a4');
+  U1 := 'a' + U2;
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, 'a' + U2);
+  U1 := U2 + 'a';
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, U2 + 'a');
+  U1 := 'a' + U2 + 'b';
+  Check(Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, 'a' + U2);
+  U2 := HexToUtf8('e282ac');
+  U1 := 'a' + U2;
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, 'a' + U2);
+  Check(not Utf8TruncateToUnicodeLength(U1, 3));
+  CheckEqual(U1, 'a' + U2);
   U1 := 'ab' + U + 'c';
   Check(Utf8TruncateToUnicodeLength(U1, 3));
   CheckEqual(U1, 'ab', 'no partial surrogates');
@@ -8992,6 +10667,22 @@ begin
   U1 := 'ab' + copy(U, 1, 2);
   Check(Utf8TruncateToUnicodeLength(U1, 3), 'Incomplete sequence at end of string');
   CheckEqual(U1, 'ab');
+  // zero UTF-16 limit
+  U1 := '';
+  Check(not Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := 'abc';
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := 'abc';
+  Check(Utf8TruncateToUnicodeLength(U1, -1));
+  CheckEqual(U1, '');
+  U1 := 'abc' + U;
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := U;
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
   // byte truncation must preserve any complete UTF-8 codepoint (#848)
   CheckByteTruncate('', '', 0);
   CheckByteTruncate('', '', 1);
@@ -9049,6 +10740,16 @@ begin
     CheckEqual(length(Ucs4), 1);
     CheckEqual(Ucs4[0], UTF8_UCS4[i]);
   end;
+  CheckEqual(Ucs4sToUtf8([]), '');
+  CheckEqual(Ucs4sToUtf8([$41, 0, $e9, $20ac, $1f600]),
+    HexToUtf8('4100C3A9E282ACF09F9880'));
+  RawUcs4ToUtf8(@UTF8_UCS4[0], length(UTF8_UCS4), U);
+  CheckEqual(Ucs4sToUtf8(UTF8_UCS4), U);
+  // force TSynTempAdder heap allocation and reallocation
+  SetLength(Ucs4, 4096);
+  for i := 0 to high(Ucs4) do
+    Ucs4[i] := $1f600;
+  CheckEqual(Ucs4sToUtf8(Ucs4), RawUcs4ToUtf8(Ucs4));
   FastSetString(U, @CHINESE_TEXT, 9);
   CheckEqual(StrLen(pointer(U)), 9);
   SU := Utf8ToSynUnicode(U);
@@ -9161,6 +10862,14 @@ begin
   Check(UnQuoteSqlStringVar('"one "" two', U) = nil);
   Check(not IsValidEmail(''));
   Check(IsValidEmail('test@synopse.info'));
+  Check(not IsValidEmail(PUtf8Char(nil)));
+  Check(not IsValidEmail('a@b.de, c@d.de'));
+  Check(not IsValidEmail('a@b.de '));
+  Check(not IsValidEmail('a@b.de>x'));
+  Check(not IsValidEmail('a@b.de'#13#10'x'));
+  Check(not IsValidEmail('a@b.de'#10'x'));
+  Check(not IsValidEmail('a@b.de'#9));
+  Check(not IsValidEmail('a@b.de;'));
   Check(not IsValidEmail('test @synopse.info'));
   Check(not IsValidEmail('test@ synopse.info'));
   Check(not IsValidEmail('test@synopse'));
@@ -10102,6 +11811,18 @@ procedure TTestCoreBase.Iso8601DateAndTime;
     CheckUtf8(not noTime, S);
   end;
 
+  procedure TestNumber(const Number, Expected: RawUtf8);
+  var
+    dt: TDateTimeDynArray;
+  begin
+    CheckEqual(DateTimeToIso8601Text(UnixTimeAnyToDateTime(Number)), Expected);
+    // the main use case is a TDateTime stored as a number in some JSON
+    CheckUtf8(DynArrayLoadJson(dt, Join(['[', Number, ']']),
+      TypeInfo(TDateTimeDynArray)), Number);
+    if CheckEqual(length(dt), 1, Number) then
+      CheckEqual(DateTimeToIso8601Text(dt[0]), Expected, Number);
+  end;
+
 var
   i: integer;
   D, D2: TDateTime;
@@ -10355,6 +12076,25 @@ begin
       true, 'T', true), '2026-01-01T12:00:23.123');
   CheckEqual(DateTimeToIso8601(Iso8601ToDateTime('2026-01-01T12:00:23.123456Z'),
       true, 'T', true), '2026-01-01T12:00:23.123');
+  // TDateTime from a JSON number: days, Unix seconds or Unix milliseconds
+  TestNumber('null', '');
+  TestNumber('42005', '2015-01-01');
+  TestNumber('42005.5', '2015-01-01T12:00:00');
+  TestNumber('1767225600', '2026-01-01');
+  TestNumber('1767225600000', '2026-01-01');
+  TestNumber('1420070400', '2015-01-01');
+  TestNumber('1420070400000', '2015-01-01');
+  TestNumber('631152000', '1990-01-01');
+  TestNumber('631152000000', '1990-01-01');
+  // each unit is recognized up to year 9999
+  CheckEqual(DateTimeToUnixTime(DATETIME_MAXIMAL + 1) - 1, UNIXTIME_MAXIMAL);
+  CheckEqual(DateTimeToUnixMSTime(DATETIME_MAXIMAL + 1) - 1,
+    UNIXTIMEMS_MAXIMAL);
+  TestNumber('2958465', '9999-12-31');
+  TestNumber('2958466', '1970-02-04T05:47:46');
+  TestNumber('253402300799', '9999-12-31T23:59:59');
+  TestNumber('253402300800', '1978-01-11T21:31:40');
+  TestNumber('253402300799999', '9999-12-31T23:59:59');
 end;
 
 {$R ..\src\mormot.tz.res} // validate our Win11-generated resource file
@@ -11861,6 +13601,9 @@ begin
     Check(Process(0, 'test@synopse.info', Msg));
     Check(Msg = '');
     Msg := '';
+    Check(not Process(0, 'a@b.de, c@d.de', Msg));
+    Check(Msg <> '');
+    Msg := '';
     Check(not Process(0, 'test@ synopse.info', Msg));
     Check(Msg <> '');
     Msg := '';
@@ -12029,19 +13772,6 @@ begin
   {$endif OSWINDOWS}
 end;
 
-type
-  /// TStream returning only a few bytes per Read, as a slow network source
-  // - used by TTestCoreBase.MultiPartDecoder to validate the incremental
-  // decoding of any content split at unpredictable positions
-  TTrickleStream = class(TStreamWithNoSeek)
-  protected
-    fData: RawByteString;
-    fMax: PtrInt;
-  public
-    constructor Create(const aData: RawByteString; aMax: PtrInt); reintroduce;
-    function Read(var Buffer; Count: Longint): Longint; override;
-  end;
-
 constructor TTrickleStream.Create(const aData: RawByteString; aMax: PtrInt);
 begin
   inherited Create;
@@ -12068,13 +13798,15 @@ end;
 
 const
   // test data shared by TTestCoreBase.MimeTypes and MultiPartDecoder
-  MIM: array[0 .. 27 * 2 - 1] of RawUtf8 = (
+  MIM: array[0 .. 36 * 2 - 1] of RawUtf8 = (
     'png',      'image/png',
     'PNg',      'image/png',
     'gif',      'image/gif',
     'tif',      'image/tiff',
     'tiff',     'image/tiff',
     'heic',     'image/heic',
+    'avif',     'image/avif',
+    'avi',      'video/x-msvideo',
     'jpg',      'image/jpeg',
     'JPG',      'image/jpeg',
     'jpeg',     'image/jpeg',
@@ -12090,7 +13822,14 @@ const
     'pdf',      'application/pdf',
     'PDF',      'application/pdf',
     'Json',     JSON_CONTENT_TYPE,
+    'woff',     'font/woff',
+    'woff2',    'font/woff2',
+    'ttf',      'font/ttf',
+    'otf',      'font/otf',
+    'jxl',      'image/jxl',
+    'webm',     'video/webm',
     'webp',     'image/webp',
+    'webmanifest', 'application/manifest+json',
     'manifest', 'text/cache-manifest',
     'appcache', 'text/cache-manifest',
     'h264',     'video/H264',
@@ -12405,6 +14144,19 @@ begin
   Check(not IsContentTypeTextU('image/X-ICO'));
 end;
 
+const
+  BADHEADER: array[0 .. 9] of RawUtf8 = (
+    '',
+    'Content-Disposition: form-data; name="a',
+    'Content-Disposition: form-data; name="a"; filename="b',
+    'Content-Disposition: file; name="a',
+    'Content-Disposition: file; name="a"; filename="b',
+    'Content-Disposition: file; filename="b',
+    'Content-Type: text/plain',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: form-data; name="a"',
+    'X-Unknown: value');
+
 procedure TTestCoreBase.MultiPartDecoder;
 var
   i, j, n: integer;
@@ -12568,6 +14320,14 @@ const
     'data'#13#10'--xyz'#13,                  // eof within the final crlf
     'data'#13#10'--xyz-');                   // eof within the final --
 begin
+  // issue #842: truncated headers should return false, not raise an exception
+  for i := 0 to high(BADHEADER) do
+  begin
+    mp2 := nil;
+    CheckUtf8(not MultiPartFormDataDecode('multipart/form-data; boundary=x',
+      '--x'#13#10 + BADHEADER[i], mp2), BADHEADER[i]);
+    CheckEqual(length(mp2), 0);
+  end;
   // mime multipart encoding, and round-trip with the incremental decoder
   for rfc2388 := false to true do
   begin
@@ -12655,6 +14415,32 @@ begin
     st.Free;
     for i := 0 to high(fn) do
       check(DeleteFile(fn[i]));
+  end;
+  // An empty in-memory file must not absorb the following attachment.
+  st := THttpMultiPartStream.Create;
+  try
+    st.AddFileContent('notes', 'notes.txt', '');
+    st.AddFileContent('report', 'report.txt', 'report data');
+    st.Flush;
+    dec := THttpMultiPartDecoder.CreateFromContentType(st, st.MultipartContentType);
+    try
+      if Check(dec.NextPart, 'empty file') then
+      begin
+        CheckEqual(dec.FileName, 'notes.txt');
+        CheckEqual(ReadAll(dec.Content), '', 'empty file content');
+      end;
+      if Check(dec.NextPart, 'next file') then
+      begin
+        CheckEqual(dec.FileName, 'report.txt');
+        CheckEqual(ReadAll(dec.Content), 'report data');
+      end;
+      Check(not dec.NextPart);
+      Check(dec.Close);
+    finally
+      dec.Free;
+    end;
+  finally
+    st.Free;
   end;
   // incremental decoding of a huge section using a small work buffer, with
   // '--xyz' delimiter near-misses so that the scanner has to handle
@@ -13308,6 +15094,166 @@ procedure TTestCoreBase.Debugging;
     end;
   end;
 
+  procedure SystemCpuUsage;
+  var
+    info: TProcessInfo;
+    idl, krn, usr: single;
+    i, k, u: Int64;
+  begin
+    if not RetrieveSystemTimes(i, k, u) then
+      exit; // no system monitoring API on this system
+    info.Init;
+    {$ifdef OSWINDOWS}
+    Check(info.Start, 'start1'); // PerSystem() needs two Start calls on Windows
+    SleepHiRes(50);
+    Check(info.Start, 'start2');
+    {$endif OSWINDOWS}
+    Check(info.PerSystem(idl, krn, usr), 'persystem');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    {$ifndef OSWINDOWS}
+    // on POSIX, returns the values since boot: KernelTime includes IdleTime
+    CheckSame(idl, (i * 100) / (k + u), 1, 'idle');
+    {$endif OSWINDOWS}
+  end;
+
+  procedure ProcessCpuAndMemory;
+  {$ifdef OSLINUXANDROID}
+  const
+    PIDSTAT = '123 (my ) exe)'#10') S 1 2 3 0 -1 0 0 0 0 0 ' +
+      '4294967301 4294967302 0 0 0 0 0 0 123 ';
+  {$endif OSLINUXANDROID}
+  var
+    pid: cardinal;
+    k1, u1, k2, u2, pk, pu: Int64;
+    work, virt: cardinal;
+    info: TProcessInfo;
+    data: TSystemUseData;
+    idl, krn, usr: single;
+    su: TSystemUse;
+    {$ifdef OSLINUXANDROID}
+    stat: RawUtf8;
+    idleTicks: Int64;
+    {$endif OSLINUXANDROID}
+
+    procedure Spin(ms: integer); // consume some user CPU time
+    var
+      start, dummy: Int64;
+    begin
+      start := GetTickCount64;
+      dummy := 0;
+      repeat
+        inc(dummy);
+        DoPause;
+      until GetTickCount64 - start >= ms;
+      Check(dummy <> 0);
+    end;
+
+  begin
+    {$ifdef OSLINUXANDROID}
+    // deterministic /proc fixtures, including values above High(cardinal)
+    stat := 'cpu 4294967301 7 11 4294967302 13 17 19 23 900 800'#10 +
+      'cpu0 1 2 3 4'#10;
+    Check(ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'proc stat');
+    CheckEqual(u1, Int64(4294967301) + 7, 'user+nice');
+    CheckEqual(idleTicks, Int64(4294967302) + 13 + 23, 'idle+iowait+steal');
+    CheckEqual(k1, idleTicks + 11 + 17 + 19, 'kernel+idle+irq+softirq');
+    stat := 'cpu 1 2 3 4'#10'cpu0 11 12 13 14';
+    Check(ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'old kernel');
+    CheckEqual(idleTicks, 4);
+    CheckEqual(k1, 7);
+    CheckEqual(u1, 3);
+    stat := 'cpu 1 2 3'#10'cpu0 11 12 13 14';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'truncated');
+    CheckEqual(idleTicks or k1 or u1, 0, 'zero on error');
+    stat := 'cpu 18446744073709551616 0 0 1';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'overflow');
+    stat := 'cpu 9223372036854775807 1 0 1';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'sum overflow');
+    stat := 'cpu 18446744073709551615 0 0 2';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1),
+      'unsigned counter overflow');
+    stat := 'cpu 184467440737095516150 0 0 2';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1),
+      'unsigned decimal overflow');
+    stat := PIDSTAT + '65536 3'#10;
+    Check(ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'pid stat');
+    CheckEqual(u1, Int64(4294967301));
+    CheckEqual(k1, Int64(4294967302));
+    CheckEqual(virt, 64);
+    CheckEqual(work, 12);
+    stat := PIDSTAT + '5497558138880 18446744073709551615'#10;
+    Check(ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'large vm');
+    CheckEqual(virt, high(cardinal), 'vsz saturation');
+    CheckEqual(work, high(cardinal), 'rss saturation');
+    stat := PIDSTAT + '65536';
+    Check(not ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'no rss');
+    CheckEqual(k1 or u1 or work or virt, 0, 'zero on error');
+    stat := PIDSTAT + '65536 -1';
+    Check(not ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'negative rss');
+    {$endif OSLINUXANDROID}
+    pid := GetCurrentProcessId;
+    {$ifdef OSBSDDARWIN}
+    Check(not RetrieveProcessInfo(pid, k1, u1, work, virt), 'not implemented');
+    {$else}
+    Check(RetrieveProcessInfo(pid, k1, u1, work, virt), 'self');
+    Check(work > 0, 'workkb');
+    Check(virt > 0, 'virtkb');
+    {$ifdef OSLINUX}
+    Check(virt >= work, 'vsz>=rss');
+    {$endif OSLINUX}
+    if fOwner.MultiThread then
+      exit; // spining is not expected for quick tests
+    Spin(100);
+    Check(RetrieveProcessInfo(pid, k2, u2, work, virt), 'self2');
+    Check(k2 + u2 > k1 + u1, 'cpu time');
+    Check(not RetrieveProcessInfo($7ffffff0, k1, u1, work, virt), 'no pid');
+    // TProcessInfo
+    Check(info.Init, 'init');
+    {$ifdef OSWINDOWS}
+    Check(not info.PerSystem(idl, krn, usr), 'no Start');
+    {$else}
+    Check(info.PerSystem(idl, krn, usr), 'since boot');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    {$endif OSWINDOWS}
+    Check(info.Start, 'start');
+    pk := 0;
+    pu := 0;
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
+    Check(pk + pu > 0, 'prev');
+    Spin(200);
+    Check(info.Start, 'start2');
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
+    Check(data.Kernel + data.User > 0, 'percent');
+    Check(data.WorkKB > 0, 'data.workkb');
+    Check(info.PerSystem(idl, krn, usr), 'persystem');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    {$ifdef OSLINUXANDROID}
+    pk := high(Int64);
+    pu := high(Int64);
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'counter reset');
+    CheckSame(data.Kernel + data.User, 0, 0.001, 'rebase');
+    Check(not info.PerProcess(0, nil, data, pk, pu), 'no process');
+    CheckEqual(pk or pu, 0, 'reset missing process');
+    {$endif OSLINUXANDROID}
+    // TSystemUse with aProcessID=0 as current process
+    su := TSystemUse.Create(10);
+    try
+      su.OnTimerExecute(nil);
+      Spin(200);
+      su.OnTimerExecute(nil);
+      Check(su.Percent > 0, 'su.percent');
+      Check(su.KB > 0, 'su.kb');
+      {$ifdef OSLINUXANDROID}
+      data := su.Data;
+      CheckEqual(su.KB, data.WorkKB, 'rss only');
+      {$endif OSLINUXANDROID}
+      CheckEqual(length(su.History), 2, 'su.history');
+    finally
+      su.Free;
+    end;
+    {$endif OSBSDDARWIN}
+  end;
+
 var
   tmp: TBuffer2K;
   dst, up: PUtf8Char;
@@ -13319,6 +15265,16 @@ var
   len: integer;
   //sock: TNetSocket;
 begin
+  // validate #852
+  {$ifdef OSPOSIX}
+  Check(ValidHandle(THandle(0)));
+  Check(ValidHandle(THandle(1)));
+  Check(ValidHandle(THandle(2)));
+  Check(not ValidHandle(THandle(-1)));
+  {$if SizeOf(THandle) = 8} // Delphi POSIX is weird
+  Check(not ValidHandle(THandle($00000000FFFFFFFF)));
+  {$ifend}
+  {$endif OSPOSIX}
   // validate UserAgentParse()
   Check(not UserAgentParse('toto (mozilla)', n, v, os));
   Check(UserAgentParse('myprogram/3.1.0.2W', n, v, os));
@@ -13478,6 +15434,9 @@ begin
     '"TObjectList(00AF8D60)","TFileVersion(00ADC0B0)","TDebugFile(00ACC990)"]}'#13#10 +
     '20110407 12040915  -    SQLite3Commons.TRestServer.Uri (14163) 10.020.006',
     40641.464653);
+  // validate #910 and associates
+  SystemCpuUsage;
+  ProcessCpuAndMemory;
 end;
 
 procedure TTestCoreBase._TSynNameValue;
@@ -13485,6 +15444,7 @@ const
   MAX = 10000;
 var
   nv: TSynNameValue;
+  items: TSynNameValueItemDynArray;
   i: integer;
   v: RawUtf8;
   tmp: TSynTempBuffer;
@@ -13541,6 +15501,32 @@ begin
   check(nv.InitFromJson('{a:10,b:"bee"}', false));
   checkEqual(nv.Count, 2);
   checkEqual(nv.AsCsv('=', ';'), 'a=10;b=bee;');
+  // legacy binary data may have duplicate (case-insensitive) names
+  SetLength(items, 4);
+  items[0].Name := 'a';
+  items[0].Value := 'drop';
+  items[1].Name := 'b';
+  items[1].Value := 'keep';
+  items[2].Name := 'A';
+  items[2].Value := 'drop';
+  items[3].Name := 'c';
+  items[3].Value := 'drop';
+  nv.BlobData := DynArraySave(items, TypeInfo(TSynNameValueItemDynArray));
+  CheckEqual(nv.Count, 4);
+  CheckEqual(nv.DeleteByValue('drop', 2), 2); // includes a later duplicate
+  CheckEqual(nv.Count, 2);
+  CheckEqual(nv.Find('a'), 0);
+  CheckEqual(nv.Find('b'), 1);
+  CheckEqual(nv.Find('c'), -1);
+  // deleting the indexed duplicate must make the other one findable
+  items[2].Value := 'survivor';
+  nv.BlobData := DynArraySave(items, TypeInfo(TSynNameValueItemDynArray));
+  CheckEqual(nv.DeleteByValue('drop', MaxInt), 2);
+  CheckEqual(nv.Count, 2);
+  CheckEqual(nv.Find('a'), 1);
+  CheckEqual(nv.Value('a'), 'survivor');
+  CheckEqual(nv.DeleteByValue('survivor'), 1);
+  CheckEqual(nv.Find('a'), -1);
 end;
 
 procedure TTestCoreBase.TSynUniqueIdentifierSlow(Sender: TObject);
@@ -13908,6 +15894,12 @@ var
   b: byte;
   sdk: TSDKey;
 begin
+  /// exercise dictionary bulk removal with and without timeouts
+  DoTSynDictionaryDeleteSeveral;
+  /// exercise dictionary expiration and callback fallback
+  DoTSynDictionaryDeleteDeprecated;
+  /// keep duplicate keys loaded from JSON or binary, even after expiration
+  DoTSynDictionaryLoadDuplicates;
   rnd := ThreadRandom; // use the TLecuyer of this thread
   SetDict;
   try
@@ -14460,6 +16452,8 @@ procedure TTestCoreBase.WindowsSpecificApi;
 
 var
   nfo: TWinProcessInfo;
+  krn, usr: Int64;
+  work, virt: cardinal;
 begin
   // validate Windows API error code recognition
   CheckEqualShort(WinApiErrorShort(122), 'ERROR_INSUFFICIENT_BUFFER');
@@ -14505,6 +16499,14 @@ begin
   Check(nfo.AvailableInfo = [wpaiPID..wpaiImagePath], 'AvailableInfo');
   CheckEqual(nfo.PID, GetCurrentProcessId, 'PID');
   Check(nfo.AffinityMask <> 0, 'AffinityMask');
+  // RetrieveProcessInfo() should always set its memory output parameters
+  Check(RetrieveProcessInfo(GetCurrentProcessId, krn, usr, work, virt), 'self');
+  Check(work <> 0, 'self work');
+  work := 12345;
+  virt := 12345;
+  Check(not RetrieveProcessInfo($7ffffff0, krn, usr, work, virt), 'no pid');
+  CheckEqual(work, 0, 'no pid work');
+  CheckEqual(virt, 0, 'no pid virt');
 end;
 
 {$endif OSWINDOWS}

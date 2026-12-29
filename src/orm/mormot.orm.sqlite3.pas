@@ -300,6 +300,7 @@ type
     function MainEngineUpdate(TableModelIndex: integer; ID: TID;
       const SentData: RawUtf8): boolean; override;
     function MainEngineDelete(TableModelIndex: integer; ID: TID): boolean; override;
+    function CanBulkBatchDelete(TableModelIndex: integer): boolean; override;
     function MainEngineDeleteWhere(TableModelIndex: integer;
       const SqlWhere: RawUtf8; const IDs: TIDDynArray): boolean; override;
     function MainEngineRetrieveBlob(TableModelIndex: integer; aID: TID;
@@ -1466,7 +1467,9 @@ begin
     end;
   end;
   if InternalExecute(sql, true, nil, nil, nil, PInt64(@result)) then
-    InternalUpdateEvent(oeAdd, TableModelIndex, result, SentData, nil, nil);
+    InternalUpdateEvent(oeAdd, TableModelIndex, result, SentData, nil, nil)
+  else
+    result := 0;
 end;
 
 procedure InternalRTreeIn(Context: TSqlite3FunctionContext;
@@ -1602,6 +1605,11 @@ begin
   end;
 end;
 
+function TRestOrmServerDB.CanBulkBatchDelete(TableModelIndex: integer): boolean;
+begin
+  result := true;
+end;
+
 function TRestOrmServerDB.MainEngineDelete(TableModelIndex: integer;
   ID: TID): boolean;
 begin
@@ -1631,8 +1639,7 @@ begin
     // notify BEFORE deletion
     for i := 0 to high(IDs) do
       InternalUpdateEvent(oeDelete, TableModelIndex, IDs[i], '', nil, nil);
-    if IdemPChar(pointer(SqlWhere), 'LIMIT ') or
-       IdemPChar(pointer(SqlWhere), 'ORDER BY ') then
+    if IdemPCharSep(pointer(SqlWhere), 'LIMIT |ORDER BY |') >= 0 then
       // LIMIT is not handled by SQLite3 when built from amalgamation
       // see http://www.sqlite.org/compile.html#enable_update_delete_limit
       sql := Int64DynArrayToCsv(pointer(IDs), length(IDs), 'RowID IN (', ')')
@@ -2032,17 +2039,18 @@ begin
         try
           GetAndPrepareStatement(sql, true);
           try
-            if fStatement^.Step <> SQLITE_ROW then
-              exit;
             size := 0;
-            for f := 0 to high(BlobFields) do
+            if fStatement^.Step = SQLITE_ROW then
             begin
-              SQlite3ValueToSqlVar(fStatement^.FieldValue(f), data);
-              BlobFields[f].SetFieldSqlVar(Value, data); // OK for all blobs
-              inc(size, SqlVarLength(data));
+              for f := 0 to high(BlobFields) do
+              begin
+                SQlite3ValueToSqlVar(fStatement^.FieldValue(f), data);
+                BlobFields[f].SetFieldSqlVar(Value, data); // OK for all blobs
+                inc(size, SqlVarLength(data));
+              end;
+              result := true;
             end;
             GetAndPrepareStatementRelease(nil, KB(size));
-            result := true;
           except
             on E: Exception do
               GetAndPrepareStatementRelease(E);
@@ -2344,6 +2352,8 @@ begin
   inherited RollBack(SessionID); // reset TRestOrmServerDB.fTransactionActive flag
   try
     DB.RollBack; // will call DB.Lock
+    // Add/Update may have cached uncommitted rows from several tables
+    fCache.Flush; // keep the per-table and per-ID cache settings
   except
     on ESqlite3Exception do
       ; // just catch exception
@@ -2362,7 +2372,10 @@ begin
     DB.TransactionBegin; // will call DB.Lock
   except
     on ESqlite3Exception do
+    begin
+      inherited RollBack(SessionID);
       result := false;
+    end;
   end;
 end;
 
@@ -2819,6 +2832,9 @@ end;
 
 function TRestOrmServerDB.InternalBatchDirectOne(Encoding: TRestBatchEncoding;
   RunTableIndex: integer; const Fields: TFieldBits; Sent: PUtf8Char): TID;
+var
+  options: TRestBatchOptions;
+  lastid: TID;
 begin
   // called a second time with the proper Sent JSON, returning added ID
   // same logic than MainEngineAdd() but with no memory allocation
@@ -2838,6 +2854,24 @@ begin
           self, Fields, Sent, fModel.TableProps[RunTableIndex].Props);
         exit;
       end;
+  end;
+  // a multi-INSERT shares one set of columns for all its rows
+  if (Encoding <> encSimple) and
+     (fBatch^.SimpleFieldsCount <> 0) and
+     not IsEqual(fBatch^.SimpleFields, Fields) then
+  begin
+    options := fBatch^.Options;
+    lastid := fBatch^.IDMax;
+    InternalBatchStop;
+    InternalBatchStart(Encoding, options);
+    if lastid > 0 then
+    begin
+      // INSERT OR IGNORE may leave gaps, and a trigger may add higher IDs
+      fBatch^.IDMax := TableMaxID(fModel.Tables[RunTableIndex]);
+      if (fBatch^.IDMax >= 0) and
+         (fBatch^.IDMax < lastid) then
+        fBatch^.IDMax := lastid;
+    end;
   end;
   // compute ID from Max(ID) if was not set by encPostHexID
   PrepareBatchAdd(self, RunTableIndex, result);

@@ -370,6 +370,8 @@ type
     procedure ClearServiceList; override;
     function AddServiceInternal(aService: TServiceFactory): PtrInt; override;
     // here aFakeInstance are TInterfacedObjectFakeServer instances (not owned)
+    procedure ReleaseFakeCallbacks(aConnectionID: TRestConnectionID;
+      aSessionID: cardinal);
     procedure FakeCallbackAdd(aFakeInstance: TObject);
     procedure FakeCallbackRemove(aFakeInstance: TObject);
     function GetFakeCallbacksCount: integer;
@@ -408,14 +410,16 @@ type
     procedure ClientFakeCallbackRelease(Ctxt: TRestServerUriContext);
     /// low-level method called from client root/cacheflush/_replaceconn_ URI
     // - returns the number of SOA callbacks changed
-    // - would also modify any active connection
-    function ClientReplaceConnectionID(old, new: TRestConnectionID): integer;
+    // - with Ctxt supplied, only restore callbacks from its own session
+    // - an explicit unregister is final, even if the service kept a reference
+    function ClientReplaceConnectionID(old, new: TRestConnectionID;
+      Ctxt: TRestServerUriContext = nil): integer;
     /// purge a fake callback from the internal list
     // - called e.g. by ClientFakeCallbackRelease() or
     // RemoveFakeCallbackOnConnectionClose()
     procedure RemoveFakeCallback(FakeObj: TObject; {TInterfacedObjectFakeServer}
       Ctxt: TRestServerUriContext);
-    /// purge all fake callbacks on a given connection
+    /// release callbacks, or suspend them until reconnection or session expiry
     procedure RemoveFakeCallbackOnConnectionClose(aConnectionID: TRestConnectionID);
     /// class method able to check if a given server-side callback event fake
     // instance has been released on the client side
@@ -783,7 +787,8 @@ function TServiceFactoryServer.DoInstanceGC(Tix10: cardinal; Final: boolean): Pt
 var
   obj: TInterfacedObject;
   pending: TPointerDynArray;
-  pendingcount: integer; // PtrArrayAdd() expects integer, not PtrInt
+  ndx: TIntegerDynArray;
+  n: integer; // not PtrInt
   i: PtrInt;
 begin
   result := 0;
@@ -796,25 +801,26 @@ begin
        (fInstanceGCDeprecatedTix10 = Tix10) then
       exit;
     fInstanceGCDeprecatedTix10 := Tix10;
-    pendingcount := 0;
-    for i := fInstanceGC.Count - 1 downto 0 do // downto for proper Delete(i)
+    n := 0;
+    for i := 0 to fInstanceGC.Count - 1 do
     begin
       obj := fInstanceGC.List[i];
       if Final or
          (obj.RefCount = 1) then
-      begin
-        PtrArrayAdd(pending, obj, pendingcount); // free outside GC lock
-        fInstanceGC.Delete(i); // remove from list
-      end;
+        AddInteger(ndx, n, i);
     end;
+    if n = 0 then
+      exit;
+    SetLength(pending, n);
+    for i := 0 to n - 1 do
+      pending[i] := fInstanceGC.List[ndx[i]];
+    fInstanceGC.DeleteSeveral(pointer(ndx), n);
   finally
     fInstanceGC.Safe.WriteUnLock;
   end;
-  if pendingcount = 0 then
-    exit;
-  // the instances are actually released outside of fInstanceGC.Safe lock
-  result := pendingcount;
-  for i := 0 to result - 1 do
+  // release from last to first and outside fInstanceGC.Safe lock
+  result := n;
+  for i := n - 1 downto 0 do
     InstanceFree(pending[i]); // may run in a background thread - intercept except
   fRestServer.InternalLog('%.DoInstanceGC=% for I% %',
     [ClassType, result, InterfaceUri, ToText(fInstanceCreation)^]);
@@ -891,24 +897,39 @@ end;
 function TServiceFactoryServer.DoInstanceGCSession(aSessionID: cardinal): integer;
 var
   i: PtrInt;
-  p: PServiceFactoryServerInstance;
+  n: integer; // not PtrInt
+  ndx: TIntegerDynArray;
 begin
   result := 0;
   fInstances.Safe.WriteLock;
   try
-    for i := fInstances.Count - 1 downto 0 do // downto for proper Delete(i)
-    begin
-      p := @fInstance[i];
-      if p^.Session <> aSessionID then
-        continue;
-      fInstanceGC.Add(p^.Instance); // delayed release
-      fInstances.DynArray.Delete(i);
-      inc(result);
+    n := 0;
+    for i := 0 to fInstances.Count - 1 do
+      if fInstance[i].Session = aSessionID then
+        AddInteger(ndx, n, i);
+    if n = 0 then
+      exit;
+    // keep the existing lock order and prevent release before compaction
+    fInstanceGC.Safe.WriteLock;
+    try
+      try
+        for i := n - 1 downto 0 do // preserve the previous queue order
+        begin
+          fInstanceGC.Add(fInstance[ndx[i]].Instance);
+          inc(result);
+        end;
+      finally
+        // if Add() raised, remove only the successfully queued suffix
+        if result <> 0 then
+          fInstances.DynArray.DeleteSeveral(@ndx[n - result], result);
+      end;
+    finally
+      fInstanceGC.Safe.WriteUnLock;
     end;
   finally
     fInstances.Safe.WriteUnLock;
   end;
-  // eventually released on next fInstanceGCDeprecatedTix32 round
+  // eventually released on next fInstanceGCDeprecatedTix10 round
 end;
 
 function TServiceFactoryServer.Get(out Obj): boolean;
@@ -1638,7 +1659,10 @@ type
     fLowLevelConnectionID: TRestConnectionID;
     fLowLevelConnectionOpaque: PRestServerConnectionOpaque;
     fService: TServiceFactoryServer;
+    fPreviousConnectionID: TRestConnectionID;
+    fSession: cardinal; // non-zero only for secure, restorable callbacks
     fReleasedOnClientSide: boolean;
+    fDisconnected: boolean;
     fRaiseExceptionOnInvokeError: boolean;
     fFakeInterface: pointer;
     fOpaque: pointer;
@@ -1663,6 +1687,11 @@ begin
     opt := [];
   fServer := aRequest.Server;
   fService := aRequest.Service as TServiceFactoryServer;
+  if (aRequest.Session > CONST_AUTHENTICATION_NOT_USED) and
+     ([llfWebsockets, llfSecured] <=
+       aRequest.Call^.LowLevelConnectionFlags) and
+     (aRequest.InHeader[REST_HEADER_RESTORE_CALLBACKS] = '1') then
+    fSession := aRequest.Session;
   fLowLevelConnectionID := aRequest.Call^.LowLevelConnectionID;
   fLowLevelConnectionOpaque := aRequest.Call^.LowLevelConnectionOpaque;
   fFakeID := aFakeID;
@@ -1703,6 +1732,15 @@ begin
     EServiceException.RaiseUtf8(
       '%(%) does not support callbacks for I%',
       [fServer, fServer.Model.Root, aMethod.InterfaceDotMethodName]);
+  if fDisconnected then
+  begin
+    // skip notifications while offline: a synchronous call requires a reply
+    result := aMethod.ArgsOutputValuesCount = 0;
+    if not result and
+       (aErrorMsg <> nil) then
+      aErrorMsg^ := 'WebSocket callback temporarily disconnected';
+    exit;
+  end;
   if fReleasedOnClientSide then
   begin
     // there is no client side to call any more
@@ -1857,6 +1895,7 @@ begin
   if (f = nil) or
      (aSessionID <= CONST_AUTHENTICATION_NOT_USED) then
     exit;
+  ReleaseFakeCallbacks(0, aSessionID);
   n := PDALen(PAnsiChar(f) - _DALEN)^ + _DAOFF;
   repeat
     s := pointer(f^.Service);
@@ -1959,7 +1998,8 @@ begin
       fake := fFakeCallbacks.List[i];
       if not fake.fReleasedOnClientSide then
       begin
-        connectionID := fake.fLowLevelConnectionID;
+        if not fake.fDisconnected then
+          connectionID := fake.fLowLevelConnectionID;
         callbackID := fake.FakeID;
         if Assigned(OnCallbackReleasedOnServerSide) then
           OnCallbackReleasedOnServerSide(self, fake, fake.fFakeInterface);
@@ -2001,6 +2041,7 @@ begin
   if fake = nil then
     exit;
   fake.fReleasedOnClientSide := true;
+  fake.fDisconnected := false;
   if Assigned(OnCallbackReleasedOnClientSide) then
     OnCallbackReleasedOnClientSide(self, fake, fake.fFakeInterface);
   if (fake.fService.fInterface.MethodIndexCallbackReleased >= 0) and
@@ -2037,6 +2078,12 @@ end;
 
 procedure TServiceContainerServer.RemoveFakeCallbackOnConnectionClose(
   aConnectionID: TRestConnectionID);
+begin
+  ReleaseFakeCallbacks(aConnectionID, 0);
+end;
+
+procedure TServiceContainerServer.ReleaseFakeCallbacks(
+  aConnectionID: TRestConnectionID; aSessionID: cardinal);
 var
   call: TRestUriParams;
   ctxt: TRestServerUriContext;
@@ -2056,9 +2103,23 @@ begin
       for i := fFakeCallbacks.Count - 1 downto 0 do // backward for safety
       begin
         fake := fFakeCallbacks.List[i];
-        if (fake.fLowLevelConnectionID = aConnectionID) and
-           not fake.fReleasedOnClientSide then
-          RemoveFakeCallback(fake, ctxt);
+        if fake.fReleasedOnClientSide then
+          continue;
+        if aSessionID <> 0 then
+        begin
+          if fake.fSession <> aSessionID then
+            continue;
+        end
+        else if fake.fLowLevelConnectionID <> aConnectionID then
+          continue
+        else if fake.fSession <> 0 then
+        begin
+          // keep the application's subscription, never the old socket
+          fake.fDisconnected := true;
+          fake.fLowLevelConnectionOpaque := nil;
+          continue;
+        end;
+        RemoveFakeCallback(fake, ctxt);
       end;
     finally
       fFakeCallbacks.Safe.WriteUnLock;
@@ -2211,27 +2272,11 @@ begin
     result := nil;
 end;
 
-function FakeCallbackReplaceID(list: PPointer; n: integer;
-  old, new: TRestConnectionID): integer;
-var
-  fake: TInterfacedObjectFakeServer;
-begin
-  result := 0;
-  if n <> 0 then
-    repeat
-      fake := list^;
-      inc(list);
-      if fake.fLowLevelConnectionID = old then
-      begin
-        fake.fLowLevelConnectionID := new;
-        inc(result);
-      end;
-      dec(n);
-    until n = 0;
-end;
-
 function TServiceContainerServer.ClientReplaceConnectionID(
-  old, new: TRestConnectionID): integer;
+  old, new: TRestConnectionID; Ctxt: TRestServerUriContext): integer;
+var
+  i: PtrInt;
+  fake: TInterfacedObjectFakeServer;
 begin
   result := 0;
   if (fFakeCallbacks = nil) or
@@ -2239,12 +2284,31 @@ begin
      (new <= 0) or
      (old = new) then
     exit;
-  fFakeCallbacks.Safe.ReadOnlyLock;
+  fFakeCallbacks.Safe.WriteLock;
   try
-    result := FakeCallbackReplaceID(pointer(fFakeCallbacks.List),
-      fFakeCallbacks.Count, old, new);
+    for i := 0 to fFakeCallbacks.Count - 1 do
+    begin
+      fake := fFakeCallbacks.List[i];
+      // the reply may have been lost after a successful replacement
+      if (fake.fLowLevelConnectionID <> old) and
+         ((Ctxt = nil) or
+          (fake.fPreviousConnectionID <> old)) then
+        continue;
+      if Ctxt <> nil then
+      begin
+        if (fake.fSession = 0) or
+           (fake.fSession <> Ctxt.Session) or
+           fake.fReleasedOnClientSide then
+          continue;
+        fake.fPreviousConnectionID := old;
+        fake.fLowLevelConnectionOpaque := Ctxt.Call^.LowLevelConnectionOpaque;
+      end;
+      fake.fLowLevelConnectionID := new;
+      fake.fDisconnected := false;
+      inc(result);
+    end;
   finally
-    fFakeCallbacks.Safe.ReadOnlyUnLock;
+    fFakeCallbacks.Safe.WriteUnLock;
   end;
 end;
 
