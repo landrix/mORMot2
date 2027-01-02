@@ -3536,7 +3536,7 @@ type
   TFileStreamNoWriteError = class(TFileStreamEx)
   public
     /// open for writing, potentially with alternate unlocked file names
-    // - use fmCreate if aFileName does not exists, or fmOpenWrite otherwise
+    // - atomically open or create the file without truncating existing content
     // - on error, will try up to aAliases alternate '<filename>-locked<#>.<ext>'
     constructor CreateAndRenameIfLocked(
       var aFileName: TFileName; aAliases: integer = 3);
@@ -4119,6 +4119,7 @@ function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
 /// return the system-wide time usage information
 // - under Windows, is a wrapper around GetSystemTimes() kernel API call
 // - will use /proc/stat on Linux, or kern.cp_time sysctl on BSD
+// - returns false on Android, if /proc/stat access is denied to applications
 // - returned KernelTime includes IdleTime, as with GetSystemTimes() WinAPI
 // - on Linux, IdleTime includes iowait and steal (CPU unavailable to the guest),
 // and KernelTime also accounts for irq and softirq; guest is already in user/nice
@@ -6871,6 +6872,54 @@ implementation
   {$include mormot.core.os.windows.inc}
 {$endif OSWINDOWS}
 
+// aarch64 shared crc32/crc32c static linking for POSIX or Windows
+// - defined in this unit and not mormot.core.base since CpuFeatures may be
+// eventually set from mormot.core.os InitializeSpecificUnit
+
+{$ifdef ARMV8STATIC}
+
+{$ifdef FPC}
+  {$ifdef OSLINUXANDROID}
+    {$L ..\..\static\aarch64-linux\armv8.o}
+  {$else}
+    {$L ..\..\static\aarch64-win64\armv8.o}
+  {$endif OSLINUXANDROID}
+  // Delphi links the EC archive as per-function external 'lib.a' name 'func'
+{$endif FPC}
+
+function crc32carm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32carm64'{$endif};
+function crc32arm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32arm64'{$endif};
+function crc32cby4arm64(crc, value: cardinal): cardinal;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32cby4arm64'{$endif};
+procedure crc32blockarm64(crc128, data128: PBlock128);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blockarm64'{$endif};
+procedure crc32blocksarm64(crc128, data128: PBlock128; count: integer);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blocksarm64'{$endif};
+
+procedure InitArmV8Crc;
+const
+  probe: cardinal = 1;
+begin
+  if ahcCrc32 in CpuFeatures then
+    try
+      // probe instruction availability only; known-answer tests are external
+      crc32cby4arm64(0, 1);
+      crc32arm64(0, @probe, SizeOf(probe));
+      crc32           := @crc32arm64;
+      crc32c          := @crc32carm64;
+      crc32cby4       := @crc32cby4arm64;
+      crcblock        := @crc32blockarm64;
+      crcblocks       := @crc32blocksarm64;
+      DefaultHasher   := @crc32carm64;
+      InterningHasher := @crc32carm64;
+    except
+      exclude(CpuFeatures, ahcCrc32);
+    end;
+end;
+{$endif ARMV8STATIC}
+
 
 { ****************** Some Cross-System Type and Constant Definitions }
 
@@ -8415,7 +8464,7 @@ var
 
   function CanOpenWrite: boolean;
   begin
-    h := FileOpen(aFileName, fmOpenReadWrite or fmShareRead);
+    h := FileOpenOrCreateForLog(aFileName);
     result := ValidHandle(h);
     if not result then
       err := GetLastSystemError;
@@ -8425,27 +8474,24 @@ begin // used e.g. by TSynLog.CreateLogWriter
   h := INVALID_HANDLE_VALUE;
   err := seSuccess;
   if not CanOpenWrite then
-    if FileExists(aFileName) then
+  begin
+    fn := aFileName; // keep original file name for locked ChangeFileExt()
+    ext := ExtractExt(aFileName);
+    for retry := 1 to aAliases do
     begin
-      fn := aFileName; // keep original file name for locked ChangeFileExt()
-      ext := ExtractExt(aFileName);
-      for retry := 1 to aAliases do
+      if err = seBusy then
       begin
-        if err = seBusy then
-        begin
-          // file was locked: wait a little for a background process and retry
-          SleepHiRes(50);
-          if CanOpenWrite then
-            break;
-        end;
-        // file can't be opened: try '<filename>-locked<#>.<ext>' alternatives
-        aFileName := ChangeFileExt(fn, '-locked' + IntToStr(retry) + ext);
+        // file was locked: wait a little for a background process and retry
+        SleepHiRes(50);
         if CanOpenWrite then
           break;
       end;
-    end
-    else
-      h := FileCreate(aFileName, fmShareRead); // likely to raise EOSException
+      // try opening or creating '<filename>-locked<#>.<ext>'
+      aFileName := ChangeFileExt(fn, '-locked' + IntToStr(retry) + ext);
+      if CanOpenWrite then
+        break;
+    end;
+  end;
   CreateFromHandle(h, aFileName); // raise EOSException on invalid h
 end;
 
@@ -14432,6 +14478,9 @@ begin
   GlobalCriticalSection.Init;
   ConsoleCriticalSection.Init;
   // main initialization sub-functions
+  {$ifdef ARMV8STATIC}
+  InitArmV8Crc;
+  {$endif ARMV8STATIC}
   InitializeSpecificUnit; // in mormot.core.os.posix/windows.inc files
   InitializeProcessInfo;  // cross-platform info - e.g. User/Host + Executable
   // setup some constants

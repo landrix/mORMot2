@@ -984,7 +984,7 @@ begin
   if (Dest = '') or
      (Time = 0) then
     exit;
-  h := FileOpen(Dest, fmOpenWrite);
+  h := FileOpen(Dest, fmOpenWriteShared); // may be read by another thread
   if not ValidHandle(h) then
     exit;
   UnixTimeToFileTime(Time, ft);
@@ -1298,6 +1298,18 @@ begin
   else
    result := CreateFileW(W32(aFileName, tmp), FILE_ACCESS[aMode and 3],
       FileShare(aMode), nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+end;
+
+// atomically open or create without truncating another writer's log
+function FileOpenOrCreateForLog(const aFileName: TFileName): THandle;
+var
+  tmp: TW32Temp;
+begin
+  if aFileName = '' then
+    result := INVALID_HANDLE_VALUE
+  else
+    result := CreateFileW(W32(aFileName, tmp), GENERIC_READ or GENERIC_WRITE,
+      FILE_SHARE_READ, nil, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
 end;
 
 function FileSetDateFrom(const Dest: TFileName; SourceHandle: THandle): boolean;
