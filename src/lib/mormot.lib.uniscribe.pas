@@ -419,9 +419,12 @@ type
   end;
 
   /// Windows GDI implementation of IFontEnumerator
-  TGdiFontEnumerator = class(TInterfacedObject, IFontEnumerator)
+  TGdiFontEnumerator = class(TInterfacedObject, IFontEnumerator,
+    IFontNameResolver)
   public
     procedure EnumTrueTypeFonts(var List: TRawUtf8DynArray);
+    function ListedFontName(const Name: RawUtf8): RawUtf8;
+    function CharSetFontName(CharSet: byte): RawUtf8;
   end;
 
 /// the face GDI resolves a whole LOGFONT to, nil on failure
@@ -900,6 +903,98 @@ begin
   DeleteDC(dc);
   // a font installed by AddFontMemResourceEx is not enumerated
   AddRegisteredFontNames(List);
+end;
+
+function TGdiFontEnumerator.ListedFontName(const Name: RawUtf8): RawUtf8;
+var
+  lf: TLogFontW;
+  dc: HDC;
+  face: SynUnicode;
+  names: TRawUtf8DynArray;
+begin
+  result := '';
+  face := Utf8ToSynUnicode(Name);
+  if (face = '') or // would enumerate all fonts
+     (length(face) >= LF_FACESIZE) then
+    exit;
+  FillChar(lf, SizeOf(lf), 0);
+  lf.lfCharSet := DEFAULT_CHARSET;
+  Move(pointer(face)^, lf.lfFaceName[0], length(face) * SizeOf(WideChar));
+  names := nil;
+  dc := CreateCompatibleDC(0);
+  EnumFontFamiliesExW(dc, lf, @EnumFontsProcW, LPARAM(@names), 0);
+  DeleteDC(dc);
+  if names <> nil then
+    result := names[0];
+end;
+
+type
+  TCharSetFonts = record
+    Names: TRawUtf8DynArray;
+    CodePageBit: cardinal;
+  end;
+  PCharSetFonts = ^TCharSetFonts;
+
+// keeps the fonts made for the code page: through linked fonts GDI lists e.g.
+// Ebrima for Korean, and Malgun Gothic Semilight states the code pages of
+// Chinese, Japanese and Korean, but lacks the ideograph U+4E2D
+function EnumCharSetFontsProcW(var LogFont: ENUMLOGFONTEXW;
+  var TextMetric: NEWTEXTMETRICEXW;
+  FontType: integer; lParam: LPARAM): integer; stdcall;
+var
+  sig: ^FONTSIGNATURE;
+begin
+  result := 1; // continue enumeration
+  if FontType <> TRUETYPE_FONTTYPE then
+    exit; // no NEWTEXTMETRICEXW
+  sig := @TextMetric.{$ifdef FPC}ntmeFontSignature{$else}ntmFontSig{$endif};
+  if sig^.fsCsb[0] and $1f0000 = PCharSetFonts(PtrUInt(lParam))^.CodePageBit then
+    result := EnumFontsProcW(LogFont, TextMetric, FontType,
+      PtrInt(@PCharSetFonts(PtrUInt(lParam))^.Names));
+end;
+
+function TGdiFontEnumerator.CharSetFontName(CharSet: byte): RawUtf8;
+var
+  lf: TLogFontW;
+  dc: HDC;
+  font, old: HGDIOBJ;
+  name: array[0 .. LF_FACESIZE - 1] of WideChar;
+  fonts: TCharSetFonts;
+begin
+  result := '';
+  case CharSet of // the fsCsb bits of FONTSIGNATURE
+    THAI_CHARSET:
+      fonts.CodePageBit := 1 shl 16;
+    SHIFTJIS_CHARSET:
+      fonts.CodePageBit := 1 shl 17;
+    GB2312_CHARSET:
+      fonts.CodePageBit := 1 shl 18;
+    HANGEUL_CHARSET:
+      fonts.CodePageBit := 1 shl 19;
+    CHINESEBIG5_CHARSET:
+      fonts.CodePageBit := 1 shl 20;
+  else
+    exit;
+  end;
+  FillChar(lf, SizeOf(lf), 0);
+  lf.lfCharSet := CharSet;
+  dc := CreateCompatibleDC(0);
+  EnumFontFamiliesExW(dc, lf, @EnumCharSetFontsProcW, LPARAM(@fonts), 0);
+  if fonts.Names <> nil then
+  begin
+    // without a face name GDI selects its own font for the charset
+    lf.lfOutPrecision := OUT_TT_ONLY_PRECIS;
+    font := CreateFontIndirectW(lf);
+    old := SelectObject(dc, font);
+    name[0] := #0;
+    GetTextFaceW(dc, LF_FACESIZE, @name);
+    SelectObject(dc, old);
+    DeleteObject(font);
+    RawUnicodeToUtf8(@name, StrLenW(@name), result);
+    if FindRawUtf8(fonts.Names, result) < 0 then
+      result := fonts.Names[0];
+  end;
+  DeleteDC(dc);
 end;
 
 

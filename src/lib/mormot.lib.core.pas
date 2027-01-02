@@ -257,6 +257,21 @@ type
     procedure EnumTrueTypeFonts(var List: TRawUtf8DynArray);
   end;
 
+  /// the names a system knows its fonts by
+  // - an optional interface of an IFontEnumerator, whose EnumTrueTypeFonts
+  // adds one name per font
+  IFontNameResolver = interface
+    ['{5B0C7C1E-6E0D-4F0B-9A55-3D1B7C2E8F46}']
+    /// the name EnumTrueTypeFonts lists the font Name with
+    // - e.g. on a Chinese Windows for 'Microsoft YaHei', listed in Chinese
+    // - returns '' if the system has no such font
+    function ListedFontName(const Name: RawUtf8): RawUtf8;
+    /// the name of the font the system selects for a Chinese, Japanese,
+    // Korean or Thai charset, or of another one with its characters
+    // - returns '' if no font has them, and for any other charset
+    function CharSetFontName(CharSet: byte): RawUtf8;
+  end;
+
   /// shape Unicode text with the OpenType rules of a font
   // - for complex scripts and right-to-left text: Arabic, Hebrew, Indic...
   IFontShaper = interface
